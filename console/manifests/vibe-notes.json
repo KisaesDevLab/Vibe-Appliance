@@ -1,0 +1,210 @@
+{
+  "schemaVersion": 1,
+  "slug": "vibe-notes",
+  "displayName": "Vibe Notes",
+  "_doc": "Source of truth: appliance/ in KisaesDevLab/Vibe-Notes. One container, one public hostname: desktops always use it, also on the LAN. The desktop installer is in the image.",
+  "description": "Secure messages between the people in your firm, with a Windows desktop app. Message text and files are encrypted on each PC.",
+  "logo": "vibe-notes.svg",
+  "image": {
+    "server": "ghcr.io/kisaesdevlab/vibe-notes",
+    "defaultTag": "latest"
+  },
+  "subdomain": "notes",
+  "ports": {
+    "server": 3110
+  },
+  "rootServedOnly": true,
+  "requires": ["identity"],
+  "requiredApps": ["vibe-auth"],
+  "sso": {
+    "capable": true,
+    "redirectPaths": ["/auth/oidc/callback"],
+    "logoutPaths": ["/auth/oidc/backchannel"],
+    "edgeGate": false,
+    "internalUrl": "http://vibe-notes:3110",
+    "breakglassService": "vibe-notes",
+    "breakglassIdentifier": "vibe-breakglass",
+    "breakglassCommand": ["node", "server/dist/auth-cli.mjs", "breakglass", "ensure", "--json"],
+    "recreate": ["vibe-notes"],
+    "minBroker": "1.0.20"
+  },
+  "routing": {
+    "default_upstream": "vibe-notes:3110",
+    "clientIpHeader": "CF-Connecting-IP",
+    "matchers": [
+      {
+        "name": "live",
+        "path": "/api/v1/ws",
+        "upstream": "vibe-notes:3110",
+        "streaming": true
+      }
+    ]
+  },
+  "depends": ["postgres"],
+  "env": {
+    "required": [
+      {
+        "name": "NODE_ENV",
+        "from": "static:production"
+      },
+      {
+        "name": "DATABASE_URL",
+        "from": "database-url"
+      },
+      {
+        "name": "PUBLIC_URL",
+        "from": "subdomain-url"
+      },
+      {
+        "name": "ALLOWED_ORIGIN",
+        "from": "subdomain-url",
+        "doc": "Not read by the app: lib/identity.sh registers the app with Vibe Auth at this address."
+      },
+      {
+        "name": "DATA_DIR",
+        "from": "static:/data/vibe-notes"
+      },
+      {
+        "name": "TRUST_CF_CONNECTING_IP",
+        "from": "static:true",
+        "doc": "Safe only because Caddy sets that header itself here and the app has no emergency port."
+      },
+      {
+        "name": "VN_ESCROW_WRAP_KEY",
+        "from": "generated:base64-32bytes",
+        "secret": true,
+        "doc": "Opens the firm recovery key. Back it up with the database: without it, forgotten PINs and exports can never be recovered."
+      }
+    ],
+    "optional": [
+      {
+        "name": "VIBE_APP_SUBDOMAIN",
+        "doc": "Operator override for this app's subdomain label. Empty = the manifest default (notes).",
+        "ui": {
+          "tier": 1,
+          "category": "Network",
+          "label": "Subdomain",
+          "helpText": "The <subdomain> in <subdomain>.<your-domain> that the desktop app connects to. Leave blank for notes. Changing it later means every PC has to sign in again.",
+          "input": "text",
+          "appliance": "per-app",
+          "validate": "regex:^([a-z0-9][a-z0-9-]*)?$",
+          "postSaveJob": "routing-reconcile"
+        }
+      },
+      {
+        "name": "EMAIL_PROVIDER",
+        "from": "appliance:EMAIL_PROVIDER",
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "EMAIL_FROM",
+        "from": "appliance:EMAIL_FROM",
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "RESEND_API_KEY",
+        "from": "appliance:RESEND_API_KEY",
+        "secret": true,
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "POSTMARK_SERVER_TOKEN",
+        "from": "appliance:POSTMARK_SERVER_TOKEN",
+        "secret": true,
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "EMAILIT_API_KEY",
+        "from": "appliance:EMAILIT_API_KEY",
+        "secret": true,
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "SMTP_HOST",
+        "from": "appliance:SMTP_HOST",
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "SMTP_PORT",
+        "from": "appliance:SMTP_PORT",
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "SMTP_USER",
+        "from": "appliance:SMTP_USER",
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "SMTP_PASSWORD",
+        "from": "appliance:SMTP_PASSWORD",
+        "secret": true,
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "SMS_PROVIDER",
+        "from": "appliance:SMS_PROVIDER",
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "TEXTLINK_API_URL",
+        "from": "appliance:TEXTLINK_API_URL",
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "TEXTLINK_API_KEY",
+        "from": "appliance:TEXTLINK_API_KEY",
+        "secret": true,
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "TWILIO_ACCOUNT_SID",
+        "from": "appliance:TWILIO_ACCOUNT_SID",
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "TWILIO_AUTH_TOKEN",
+        "from": "appliance:TWILIO_AUTH_TOKEN",
+        "secret": true,
+        "doc": "Set once for all apps under Email & SMS. Not in the env template: a blank line there would override it."
+      },
+      {
+        "name": "TWILIO_FROM_NUMBER",
+        "doc": "Sending number in E.164 form. This or TWILIO_MESSAGING_SERVICE_SID.",
+        "ui": {
+          "tier": 1,
+          "category": "Email & SMS",
+          "label": "Twilio from number",
+          "helpText": "Only if your texts go through Twilio, e.g. +15551234567. Leave blank if you use a messaging service SID.",
+          "input": "text",
+          "appliance": "per-app"
+        }
+      },
+      {
+        "name": "TWILIO_MESSAGING_SERVICE_SID",
+        "doc": "Twilio messaging service SID. This or TWILIO_FROM_NUMBER.",
+        "ui": {
+          "tier": 1,
+          "category": "Email & SMS",
+          "label": "Twilio messaging service SID",
+          "helpText": "Starts with MG. Leave blank if you set a from number.",
+          "input": "text",
+          "appliance": "per-app"
+        }
+      }
+    ]
+  },
+  "database": {
+    "name": "vibe_notes",
+    "user": "vibenotes"
+  },
+  "firstLogin": {
+    "type": "setup-wizard",
+    "url": "/",
+    "note": "Sign in with Vibe Auth as an admin, then add people. Only people you add can sign in on the desktop."
+  },
+  "health": "/health",
+  "license": {
+    "name": "VibeMyFirm Community License 1.0",
+    "url": "https://vibemyfirm.com/licenses/community-1.0"
+  }
+}
