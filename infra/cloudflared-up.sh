@@ -309,7 +309,7 @@ if [[ -z "$CF_TUNNEL_PUBLISH" ]]; then
              tick at least one app under "Apps to publish", click
              Provision tunnel.
     2. Hand-edit $VIBE_ENV_APPLIANCE (root-only) and add a line like:
-             CLOUDFLARE_TUNNEL_PUBLISH=tb,connect
+             CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks
        Use comma-separated app slugs. Each slug must match a manifest
        in $APPLIANCE_DIR/console/manifests/ AND be enabled in state.json.
 HELP

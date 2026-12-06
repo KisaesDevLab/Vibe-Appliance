@@ -1,5 +1,5 @@
 # Apps this appliance used to ship and no longer does: one slug per line,
-# then a TAB and a short note for the log. Read by bootstrap.sh
+# then whitespace (a TAB) and a short note for the log. Read by bootstrap.sh
 # (_retire_removed_apps). Blank lines and # comments are ignored.
 #
 # A box that still has one of these marked enabled in state.json gets it

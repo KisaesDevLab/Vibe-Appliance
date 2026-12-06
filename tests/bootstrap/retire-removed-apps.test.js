@@ -21,7 +21,7 @@ function fnBody(src, name) {
 }
 
 // apps: { slug: { enabled, manifest } }; retired: lines for retired-apps.txt
-function setup(apps, retired) {
+function setup(apps, retired, applianceEnv) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-retire-'));
   const man = path.join(root, 'appliance', 'console', 'manifests');
   fs.mkdirSync(man, { recursive: true });
@@ -29,9 +29,10 @@ function setup(apps, retired) {
   const state = { apps: {} };
   for (const [slug, a] of Object.entries(apps)) {
     if (a.manifest) fs.writeFileSync(path.join(man, `${slug}.json`), JSON.stringify({ slug }));
-    state.apps[slug] = { enabled: a.enabled, status: 'running' };
+    state.apps[slug] = { enabled: a.enabled, status: 'running', ...(a.retired ? { retired: a.retired } : {}) };
   }
   fs.writeFileSync(path.join(root, 'state.json'), JSON.stringify(state));
+  if (applianceEnv != null) fs.writeFileSync(path.join(root, 'appliance.env'), applianceEnv);
   fs.writeFileSync(path.join(root, 'appliance', 'lib', 'retired-apps.txt'),
     '# comment\n\n' + retired.join('\n') + '\n');
   return root;
@@ -48,8 +49,10 @@ state_standby_mode() { return 1; }
 prune_orphans() { echo "prune" >> "$calls"; }
 _state_app_set() { echo "state $*" >> "$calls"; }
 enable_app() { echo "enable $1" >> "$calls"; }
-VIBE_STATE_FILE="${root}/state.json"; APPLIANCE_DIR="${root}/appliance"; VIBE_LOG_DIR="${root}"; VIBE_DIR="${root}"
+secrets_set_kv_appliance() { echo "setenv $1=$2" >> "$calls"; }
+VIBE_STATE_FILE="${root}/state.json"; APPLIANCE_DIR="${root}/appliance"; VIBE_LOG_DIR="${root}"; VIBE_DIR="${root}"; VIBE_ENV_APPLIANCE="${root}/appliance.env"
 ${fnBody(src, '_retire_removed_apps')}
+${fnBody(src, '_retire_unregister_identity')}
 ${fnBody(src, '_enable_apps_by_level')}
 ${fnBody(src, 'phase_apps')}
 phase_apps
@@ -102,10 +105,27 @@ test('the shipped retired-apps list names only apps whose manifest is gone', () 
     .split('\n').filter((l) => l.trim() && !l.trimStart().startsWith('#'));
   assert.ok(lines.length > 0);
   for (const l of lines) {
-    const slug = l.split('\t')[0].trim();
+    const slug = l.trim().split(/\s+/)[0];
+    assert.match(slug, /^[a-z0-9-]+$/, `not a slug: ${JSON.stringify(l)}`);
     assert.ok(!fs.existsSync(path.join(REPO, 'console', 'manifests', `${slug}.json`)),
       `${slug} is listed as retired but still has a manifest`);
     assert.ok(!fs.existsSync(path.join(REPO, 'apps', `${slug}.yml`)),
       `${slug} is listed as retired but still has a compose overlay`);
   }
+});
+
+test('rolling back to a release that ships the app again re-enables it', () => {
+  const root = setup({ 'vibe-back': { enabled: false, manifest: true, retired: 'removed' } }, []);
+  const { calls, state } = run(root);
+  assert.equal(state.apps['vibe-back'].enabled, true);
+  assert.equal(state.apps['vibe-back'].retired, undefined);
+  assert.ok(calls.includes('enable vibe-back'), calls.join(' | '));
+});
+
+test('a retired slug is taken out of the tunnel publish list; a space-separated list line works', () => {
+  const root = setup({ 'vibe-gone': { enabled: true, manifest: false }, 'vibe-tb': { enabled: true, manifest: true } },
+    ['vibe-gone   note with spaces'], 'X=1\nCLOUDFLARE_TUNNEL_PUBLISH=vibe-gone,vibe-tb\n');
+  const { calls, state } = run(root);
+  assert.equal(state.apps['vibe-gone'].retired, 'note with spaces');
+  assert.ok(calls.includes('setenv CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb'), calls.join(' | '));
 });
