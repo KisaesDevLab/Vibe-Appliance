@@ -23,9 +23,14 @@ MyBooks treats it as <code>both</code>.</p>
 
 <p><strong>What staff see</strong></p>
 <ul>
-<li>The MyBooks login page shows <strong>Sign in with &lt;your firm&gt;</strong> above
-MyBooks's own email and password, and any passkey or magic-link sign-in you have turned on. All
-of those keep working, including when Vibe Auth is down.</li>
+<li>Firm staff sign in on their own page: <strong><code>…/mybooks/login/firm</code></strong>
+(the app's address followed by <code>login/firm</code>). Have staff bookmark it. It shows
+<strong>Sign in with &lt;your firm&gt;</strong> and a link to the MyBooks password sign-in.
+Signing out of a firm sign-in returns there.</li>
+<li>The usual MyBooks login page (<code>…/mybooks/login</code>) does not show the firm button, so
+client and tenant users who sign in there aren't confused by it. It keeps MyBooks's own email
+and password, and any passkey or magic-link sign-in you have turned on. All of those keep working
+for staff too, including when Vibe Auth is down.</li>
 <li>A staff member whose Vibe Auth email matches their MyBooks account signs in to that account,
 with the role they already have in MyBooks. Roles are never changed by single sign-on.</li>
 <li>Someone new to MyBooks gets an account on their first sign-in only if MyBooks has a single
