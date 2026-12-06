@@ -252,7 +252,12 @@ const bucketPair = async (b: Box) => {
   // An endpoint nothing listens on: the role record cannot be read.
   setPairing(b.store, { mode: "bucket", peerNodeId: "c".repeat(32), repoPassword: "pw-pw-pw-pw", pairedAt: new Date().toISOString(), bucket: { endpoint: "http://127.0.0.1:1", bucket: "b", prefix: "", keyId: "k", key: "kkkkkkkk" } });
   // No nightly copy during these tests: the bucket is unreachable on purpose.
+  // The recorded drill only covers the first tick (that tick's
+  // #resumeInterrupted clears it as interrupted), so also record tonight's
+  // copy as already made. Without it, any run after captureAt (02:30) starts
+  // a real copy to the dead bucket on the second tick and hangs.
   b.store.set("operation", "drill");
+  b.store.set("lastCapture", { snapshotId: "test", at: new Date().toISOString(), ok: true });
   await b.rt.rebuild();
 };
 
