@@ -1821,11 +1821,11 @@ _wait_for_extra_health() {
   # reaches Python as an illegal escape and the expression dies silently
   # (empty output → the probe is skipped, which is exactly the failure
   # this function exists to prevent). Plain join, plain quotes.
-  targets="$(_manifest_field "$manifest" '"\n".join(" ".join([e["name"], e["upstream"], e["path"]]) for e in (data.get("health_extra") or []))')"
+  targets="$(_manifest_field "$manifest" '"\n".join(" ".join([e["name"], e["upstream"], e["path"], "advisory" if e.get("advisory") else "required"]) for e in (data.get("health_extra") or []))')"
   [[ -n "$targets" ]] || return 0
 
-  local name upstream path deadline rc=0
-  while read -r name upstream path; do
+  local name upstream path kind deadline rc=0
+  while read -r name upstream path kind; do
     [[ -n "$name" ]] || continue
     log_step "waiting for $slug/$name health" upstream="$upstream" path="$path"
     deadline=$(( $(date +%s) + 60 ))
@@ -1836,6 +1836,12 @@ _wait_for_extra_health() {
       fi
       sleep 3
     done
+    if [[ "$kind" == "advisory" ]]; then
+      # advisory: the app degrades without this tier, so it must not fail
+      # the enable (or, in update.sh, roll back a good update).
+      log_warn "$slug/$name did not answer http://${upstream}${path} within 60s; $slug runs without it until it recovers" diagnose="sudo docker logs --tail 50 ${upstream%:*}"
+      continue
+    fi
     log_error "$slug/$name did not answer http://${upstream}${path} within 60s"
     log_error "         Diagnose: sudo docker logs --tail 50 ${upstream%:*}"
     rc=1

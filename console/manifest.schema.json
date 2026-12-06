@@ -480,6 +480,7 @@
           "name":     { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$", "maxLength": 40 },
           "upstream": { "type": "string", "pattern": "^[a-z0-9.-]+:[0-9]+$" },
           "path":     { "type": "string", "pattern": "^/.*$", "maxLength": 200 },
+          "advisory": { "type": "boolean", "default": false, "description": "true when the app degrades rather than fails without this tier: enable and update warn instead of failing or rolling back, and doctor.sh warns instead of failing." },
           "doc":      { "type": "string", "maxLength": 400 }
         }
       }
