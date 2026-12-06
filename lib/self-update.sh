@@ -48,6 +48,21 @@ STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 FROM_SHA=""
 TO_SHA=""
 
+# _retired_slugs — one slug per line for every app state.json marks
+# retired (disabled by bootstrap's _retire_removed_apps). Empty on any error.
+_retired_slugs() {
+  python3 - "${VIBE_DIR}/state.json" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    apps = json.load(open(sys.argv[1])).get("apps") or {}
+except Exception:
+    sys.exit(0)
+for slug, e in sorted(apps.items()):
+    if isinstance(e, dict) and e.get("retired") and not e.get("enabled"):
+        print(slug)
+PYEOF
+}
+
 # write_status <state> <phase> <message> [error]
 #
 # Atomic (tmp + mv) because the console polls this file every couple of
@@ -67,16 +82,7 @@ write_status() {
     while IFS= read -r slug; do
       [[ "$slug" =~ ^[a-z0-9-]+$ ]] || continue
       rollback+=" && sudo bash ${APPLIANCE_DIR}/lib/enable-app.sh ${slug}"
-    done < <(python3 -c '
-import json, sys
-try:
-    apps = json.load(open(sys.argv[1])).get("apps") or {}
-except Exception:
-    sys.exit(0)
-for slug, e in sorted(apps.items()):
-    if isinstance(e, dict) and e.get("retired") and not e.get("enabled"):
-        print(slug)
-' "${VIBE_DIR}/state.json" 2>/dev/null)
+    done < <(_retired_slugs)
   fi
   local tmp="${STATUS_FILE}.tmp.$$"
   RUN_ID="$RUN_ID" STATE="$state" PHASE="$phase" MSG="$message" ERR="$error" \
