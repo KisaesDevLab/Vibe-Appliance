@@ -555,6 +555,350 @@
           { "value": "false", "label": "Open" }
         ]
       }
+    },
+    {
+      "name": "EMAIL_PROVIDER",
+      "value": "none",
+      "doc": "Outbound email provider for every app that sends email (sign-in links, notifications, alerts). Nothing is emailed until it is configured.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "Email provider",
+        "helpText": "Used by every app that sends email. Pick a provider, fill the credentials, click Test, then Save.",
+        "input": "dropdown",
+        "appliance": "shared",
+        "validate": "enum",
+        "testEndpoint": "/api/v1/admin/test/email",
+        "options": [
+          {
+            "value": "none",
+            "label": "None (no outbound email)"
+          },
+          {
+            "value": "resend",
+            "label": "Resend"
+          },
+          {
+            "value": "postmark",
+            "label": "Postmark"
+          },
+          {
+            "value": "emailit",
+            "label": "EmailIt"
+          },
+          {
+            "value": "smtp",
+            "label": "SMTP server"
+          }
+        ]
+      }
+    },
+    {
+      "name": "EMAIL_FROM",
+      "doc": "From address used for outbound email. Must be verified with the chosen provider.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "From address",
+        "helpText": "e.g. noreply@firm.com — must be verified with your email provider's sending-domain settings.",
+        "input": "text",
+        "appliance": "shared",
+        "validate": "email",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": [
+            "resend",
+            "postmark",
+            "emailit",
+            "smtp"
+          ]
+        }
+      }
+    },
+    {
+      "name": "RESEND_API_KEY",
+      "secret": true,
+      "doc": "Resend API key. Visible at https://resend.com/api-keys.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "Resend API key",
+        "helpText": "Starts with re_. Generate at https://resend.com/api-keys (Sending Access scope is enough).",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "resend"
+        }
+      }
+    },
+    {
+      "name": "POSTMARK_SERVER_TOKEN",
+      "secret": true,
+      "doc": "Postmark server token. Visible at https://account.postmarkapp.com under Servers → Credentials.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "Postmark server token",
+        "helpText": "Per-server token (UUID-shaped). Find at https://account.postmarkapp.com under Servers → API Tokens. Use a token from a Transactional Stream — Broadcast tokens are rejected for one-off sends.",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "postmark"
+        }
+      }
+    },
+    {
+      "name": "EMAILIT_API_KEY",
+      "secret": true,
+      "doc": "EmailIt API key. Visible at https://emailit.com under API keys.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "EmailIt API key",
+        "helpText": "Starts with em_ (live or test). Create one at https://emailit.com under workspace Settings → API. Test keys land in the v2 sandbox; live keys deliver real mail.",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "emailit"
+        }
+      }
+    },
+    {
+      "name": "SMTP_HOST",
+      "doc": "SMTP server hostname (e.g. smtp.example.com).",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "SMTP host",
+        "helpText": "Hostname only (no scheme), e.g. smtp.gmail.com or mail.example.com.",
+        "input": "text",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "smtp"
+        }
+      }
+    },
+    {
+      "name": "SMTP_PORT",
+      "value": "587",
+      "doc": "SMTP port. 587 (STARTTLS) is most common; 465 for implicit TLS.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "SMTP port",
+        "helpText": "587 for STARTTLS (most providers). 465 for implicit TLS. 25 is plain SMTP and usually blocked outbound on cloud hosts.",
+        "input": "number",
+        "appliance": "shared",
+        "validate": "number-range:1:65535",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "smtp"
+        }
+      }
+    },
+    {
+      "name": "SMTP_USER",
+      "doc": "SMTP authentication username.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "SMTP username",
+        "helpText": "Often the same as the From address. Gmail/Workspace requires an App Password — your account password won't authenticate.",
+        "input": "text",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "smtp"
+        }
+      }
+    },
+    {
+      "name": "SMTP_PASSWORD",
+      "secret": true,
+      "doc": "SMTP authentication password.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "SMTP password",
+        "helpText": "Provider password or App Password (Gmail, Outlook, etc.). The Test button does a TCP-connect probe to verify host:port reachability — actual credential validation happens on first send.",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "smtp"
+        }
+      }
+    },
+    {
+      "name": "SMS_PROVIDER",
+      "value": "none",
+      "doc": "Outbound SMS provider for apps that send text messages (two-factor codes, notifications). Optional; email is the primary delivery path.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "SMS provider",
+        "helpText": "Optional. Email is the primary delivery path; SMS is a backup. Twilio is the canonical cloud provider; TextLink is a budget cloud SMS service that delivers through your own Android phone (the phone acts as the SIM).",
+        "input": "dropdown",
+        "appliance": "shared",
+        "validate": "enum",
+        "testEndpoint": "/api/v1/admin/test/sms",
+        "options": [
+          {
+            "value": "none",
+            "label": "None (SMS 2FA disabled)"
+          },
+          {
+            "value": "twilio",
+            "label": "Twilio"
+          },
+          {
+            "value": "textlink",
+            "label": "TextLink"
+          }
+        ]
+      }
+    },
+    {
+      "name": "TWILIO_AUTH_TOKEN",
+      "secret": true,
+      "doc": "Twilio auth token, paired with TWILIO_ACCOUNT_SID below.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "Twilio auth token",
+        "helpText": "32-character hex token paired with the Account SID. Find at https://console.twilio.com under Account → API keys & tokens (the primary auth token).",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "SMS_PROVIDER"
+        ],
+        "showIf": {
+          "SMS_PROVIDER": "twilio"
+        }
+      }
+    },
+    {
+      "name": "TWILIO_ACCOUNT_SID",
+      "doc": "Twilio Account SID (starts with AC...).",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "Twilio account SID",
+        "helpText": "34 chars, starts with AC. Same dashboard as the auth token. Subaccount SIDs work — pair with that subaccount's auth token.",
+        "input": "text",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "SMS_PROVIDER"
+        ],
+        "showIf": {
+          "SMS_PROVIDER": "twilio"
+        }
+      }
+    },
+    {
+      "name": "TEXTLINK_API_URL",
+      "value": "https://textlinksms.com",
+      "doc": "TextLink API base URL. Default https://textlinksms.com works for the hosted service. Override only if you run a self-hosted TextLink Bridge.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "TextLink API base URL",
+        "helpText": "Leave the default (https://textlinksms.com) unless you run TextLink Bridge on your own infrastructure. The /api/send-sms path is appended automatically.",
+        "input": "text",
+        "appliance": "shared",
+        "validate": "url",
+        "dependsOnFields": [
+          "SMS_PROVIDER"
+        ],
+        "showIf": {
+          "SMS_PROVIDER": "textlink"
+        }
+      }
+    },
+    {
+      "name": "TEXTLINK_API_KEY",
+      "secret": true,
+      "doc": "API key from your TextLink account. Sent as Authorization: Bearer <key>.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "TextLink API key",
+        "helpText": "Generate in the TextLink web console under API. Test sends a real SMS to the number you supply (uses one credit). The phone running the TextLink Android app must be online for delivery.",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "SMS_PROVIDER"
+        ],
+        "showIf": {
+          "SMS_PROVIDER": "textlink"
+        }
+      }
+    },
+    {
+      "name": "BACKUP_DESTINATION_TYPE",
+      "value": "none",
+      "doc": "Where Duplicati ships encrypted backups. Effectively required for production use: without it no backup leaves this box.",
+      "ui": {
+        "tier": 1,
+        "category": "Backup",
+        "label": "Backup destination",
+        "helpText": "Encrypted backups of /opt/vibe/data and /opt/vibe/env. Configure the destination here, then complete authentication inside the Duplicati UI on its own subdomain.",
+        "input": "dropdown",
+        "appliance": "shared",
+        "validate": "enum",
+        "testEndpoint": "/api/v1/admin/test/backup",
+        "options": [
+          {
+            "value": "none",
+            "label": "None (no off-box backups)"
+          },
+          {
+            "value": "s3",
+            "label": "Amazon S3"
+          },
+          {
+            "value": "b2",
+            "label": "Backblaze B2"
+          },
+          {
+            "value": "sftp",
+            "label": "SFTP / rsync.net"
+          },
+          {
+            "value": "local",
+            "label": "Local path (USB / mounted volume)"
+          }
+        ]
+      }
     }
   ]
 }

@@ -119,3 +119,23 @@ test('settings.js reads no status field the script does not write', () => {
       `settings.js reads status."${k}" but self-update.sh never writes it`);
   }
 });
+
+// An app the update retired (bootstrap's _retire_removed_apps) is not
+// brought back by the OLDER release's bootstrap after a rollback, so the
+// rollback command must re-enable it by name.
+test('the rollback command re-enables apps the update retired', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  const start = src.indexOf('\n_retired_slugs() {');
+  assert.ok(start >= 0, '_retired_slugs not found in self-update.sh');
+  const fn = src.slice(start + 1, src.indexOf('\n}\n', start) + 3);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-su-ret-'));
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ apps: {
+    'vibe-connect': { enabled: false, retired: 'removed' },
+    'vibe-tb': { enabled: true },
+    'vibe-old': { enabled: true, retired: 'restored since' },
+  } }));
+  const out = execFileSync('bash', ['-c', `VIBE_DIR="${dir}"\n${fn}\n_retired_slugs`], { encoding: 'utf8' });
+  assert.deepEqual(out.trim().split('\n'), ['vibe-connect']);
+  assert.match(src, /rollback\+=" && sudo bash \$\{APPLIANCE_DIR\}\/lib\/enable-app\.sh \$\{slug\}"/);
+  assert.match(src, /done < <\(_retired_slugs\)/);
+});

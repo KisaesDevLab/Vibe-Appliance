@@ -6050,7 +6050,7 @@ app.get('/api/v1/admin/anthropic-models', requireAdmin, async (_req, res) => {
 // pay ~10% of the input price for this block. Keep it stable — every
 // edit invalidates the cache.
 const ANALYZE_LOG_SYSTEM_PROMPT = [
-  'You are the diagnostic assistant for the Vibe Appliance — a Docker-Compose-based meta-installer that runs a family of accounting apps (vibe-tb, vibe-mybooks, vibe-connect, vibe-tax-research, vibe-payroll, vibe-calculators, vibe-tx-converter, vibe-1099, vibe-1040, vibe-ai-router, vibe-printer) on a single Ubuntu 24.04 host alongside Tailscale, Caddy, Portainer, Cockpit, and Duplicati.',
+  'You are the diagnostic assistant for the Vibe Appliance — a Docker-Compose-based meta-installer that runs a family of accounting apps (vibe-tb, vibe-mybooks, vibe-tax-research, vibe-payroll, vibe-calculators, vibe-tx-converter, vibe-1099, vibe-1040, vibe-ai-router, vibe-printer) on a single Ubuntu 24.04 host alongside Tailscale, Caddy, Portainer, Cockpit, and Duplicati.',
   '',
   'Your audience is a NOVICE CPA, not a sysadmin. You are READ-ONLY ADVICE. You never executed anything; you cannot execute anything. The operator runs commands themselves via Cockpit Terminal or SSH after reading your suggestion.',
   '',
@@ -6387,7 +6387,7 @@ app.post('/api/v1/admin/test/email', requireAdmin, testRateLimit, async (req, re
     }
     return res.json({
       ok: true,
-      message: `SMTP server ${host}:${port} is reachable. Credentials are not validated by this probe — they're tested on the first real send. Trigger any feature that emails (e.g. Vibe-Connect magic link) to confirm end-to-end.`,
+      message: `SMTP server ${host}:${port} is reachable. Credentials are not validated by this probe — they're tested on the first real send. Trigger any feature that emails (e.g. a password-reset email) to confirm end-to-end.`,
     });
   }
 
@@ -6592,7 +6592,7 @@ app.post('/api/v1/admin/test/backup', requireAdmin, testRateLimit, async (req, r
   if (dest === 'none') {
     return res.json({
       ok: true,
-      message: 'No destination selected — Duplicati will not run automated backups, and Vibe-Connect will block new vault uploads after 30 days.',
+      message: 'No destination selected — Duplicati will not run automated backups, so no copy of your data leaves this box.',
     });
   }
   // Probe the Duplicati container — destination credentials are

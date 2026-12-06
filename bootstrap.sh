@@ -1153,6 +1153,118 @@ _enable_apps_by_level() {
   _finish_level
 }
 
+# _retire_removed_apps
+#   An app listed in lib/retired-apps.txt whose manifest is gone, but which
+#   state.json still marks enabled, is marked disabled (enabled=false,
+#   status=stopped, retired=<note>), and its slug is dropped from
+#   CLOUDFLARE_TUNNEL_PUBLISH. Without this, every bootstrap, doctor run and
+#   Standby drill/promote keeps trying to run an app the appliance no longer
+#   ships, and a tunnel re-provision fails on the unknown slug. Its Vibe Auth
+#   registration is dropped later, once Vibe Auth is up
+#   (_retire_unregister_identity). Data, env file and database are kept.
+#   Idempotent: a second run finds nothing enabled to retire.
+#   Reverse: the self-update rollback command (lib/self-update.sh,
+#   rollback_cmd) re-enables every app carrying a "retired" note after the
+#   older release's bootstrap, since that older bootstrap does not have this
+#   step. And if a later release ships the app again, this step re-enables
+#   it (a "retired" note whose manifest exists again). Its tunnel publishing
+#   is not restored: tick it again in the Cloudflare Tunnel wizard.
+_retire_removed_apps() {
+  local list="${APPLIANCE_DIR}/lib/retired-apps.txt"
+  [[ -f "$list" && -f "$VIBE_STATE_FILE" ]] || return 0
+  local out
+  out="$(python3 - "$VIBE_STATE_FILE" "$list" "${APPLIANCE_DIR}/console/manifests" "${VIBE_ENV_APPLIANCE:-${VIBE_DIR:-/opt/vibe}/env/appliance.env}" <<'PYEOF'
+import json, sys, os, datetime, fcntl
+path, list_path, manifests_dir, appliance_env = sys.argv[1:5]
+def shipped(slug):
+    return os.path.exists(os.path.join(manifests_dir, slug + ".json"))
+notes = {}
+with open(list_path) as f:
+    for line in f:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split(None, 1)   # slug, then any whitespace, then the note
+        notes[parts[0]] = (parts[1].strip() if len(parts) > 1 else "") or "removed from the appliance"
+_lk = open(path + ".lock", "w")
+fcntl.flock(_lk.fileno(), fcntl.LOCK_EX)
+try:
+    with open(path) as f:
+        s = json.load(f)
+except ValueError as e:
+    print("state.json is MALFORMED (%s) - not retiring removed apps this run." % e, file=sys.stderr)
+    sys.exit(0)
+apps = s.get("apps") or {}
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+changed = False
+for slug, note in notes.items():
+    e = apps.get(slug)
+    if not isinstance(e, dict) or not e.get("enabled") or shipped(slug):
+        continue  # never retire an app that still has a manifest
+    e.update(enabled=False, status="stopped", retired=note, updatedAt=now)
+    print("retired\t" + slug)
+    changed = True
+# Rolled back to a release that ships it again: undo the retire.
+for slug, e in apps.items():
+    if isinstance(e, dict) and e.get("retired") and shipped(slug):
+        e.pop("retired", None)
+        e.update(enabled=True, status="stopped", updatedAt=now)
+        print("restored\t" + slug)
+        changed = True
+if changed:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+# The tunnel's publish list must not name an app that is gone.
+try:
+    with open(appliance_env) as f:
+        for line in f:
+            if line.startswith("CLOUDFLARE_TUNNEL_PUBLISH="):
+                cur = line.split("=", 1)[1].strip().strip("'\"")
+                items = [x.strip() for x in cur.split(",") if x.strip()]
+                keep = [x for x in items if not (x in notes and not shipped(x))]
+                if keep != items:
+                    print("publish\t" + ",".join(keep) + "\t" + ",".join(x for x in items if x not in keep))
+except OSError:
+    pass
+PYEOF
+)" || return 0
+  local kind slug rest
+  while IFS=$'\t' read -r kind slug rest; do
+    case "$kind" in
+      retired)
+        RETIRED_SLUGS+=("$slug")
+        log_warn "app $slug is no longer part of the appliance — marked disabled and its containers removed; its data, settings and database are kept" \
+          slug="$slug" \
+          hint="Nothing was deleted: its data in ${VIBE_DIR:-/opt/vibe}/data/apps/${slug}, its settings in ${VIBE_DIR:-/opt/vibe}/env/${slug}.env and its database are kept. Export anything you need from them, or ask your support contact before removing them."
+        ;;
+      restored)
+        log_info "app $slug is shipped again (rollback?) — re-enabling it" slug="$slug"
+        ;;
+      publish)
+        # slug holds the new list here, rest the slugs taken out.
+        secrets_set_kv_appliance CLOUDFLARE_TUNNEL_PUBLISH "$slug" \
+          && log_warn "the Cloudflare Tunnel no longer publishes ${rest} (no longer part of the appliance)" \
+               hint="If no app is left to publish, the next tunnel re-provision stops and asks you to pick apps: Configuration → Network → Cloudflare Tunnel." \
+          || log_warn "could not take ${rest} out of CLOUDFLARE_TUNNEL_PUBLISH; edit ${VIBE_ENV_APPLIANCE:-/opt/vibe/env/appliance.env} by hand"
+        ;;
+    esac
+  done <<<"$out"
+}
+
+# _retire_unregister_identity
+#   Drops the Vibe Auth registration of every app retired this run. Runs
+#   after the re-enable, when Vibe Auth (if enabled) is up. Never fatal.
+_retire_unregister_identity() {
+  local slug
+  [[ -f "${APPLIANCE_DIR}/lib/identity.sh" ]] || return 0
+  for slug in "${RETIRED_SLUGS[@]}"; do
+    bash "${APPLIANCE_DIR}/lib/identity.sh" unregister "$slug" >/dev/null 2>&1 \
+      || log_warn "could not drop the Vibe Auth registration of retired app $slug; it is harmless, or remove it with: sudo vibe identity unregister $slug"
+  done
+}
+
 phase_apps() {
   log_set_phase "apps"
 
@@ -1165,6 +1277,12 @@ phase_apps() {
     log_info "this box is a standby — apps are not re-enabled (promote from the Standby panel to make it live)"
     return 0
   fi
+
+  # Apps the appliance no longer ships (lib/retired-apps.txt) stop being
+  # "enabled" before the re-enable below, which would otherwise warn about
+  # their missing manifest on every run.
+  RETIRED_SLUGS=()
+  _retire_removed_apps
 
   # Re-enable apps the operator marked enabled. Skip ones with
   # status=failed: those failed before, would fail again on the same
@@ -1270,6 +1388,12 @@ PYEOF
 
   if [[ -z "$slugs" ]]; then
     log_info "no apps marked enabled — skipping app re-enable step"
+    # A just-retired app was the last one enabled: its containers still need
+    # the sweep that normally runs after the re-enable below.
+    if (( ${#RETIRED_SLUGS[@]} )); then
+      _retire_unregister_identity
+      prune_orphans || log_warn "orphan sweep failed; run: sudo vibe prune-orphans --dry-run"
+    fi
     return 0
   fi
 
@@ -1308,6 +1432,7 @@ PYEOF
   # project against core + EVERY enabled app, so what it removes is a real
   # leftover: a disabled app whose containers survived, or a service an update
   # renamed or dropped. Never fatal.
+  (( ${#RETIRED_SLUGS[@]} )) && _retire_unregister_identity
   log_step "removing orphan containers left by earlier installs"
   prune_orphans || log_warn "orphan sweep failed; run: sudo vibe prune-orphans --dry-run"
 }

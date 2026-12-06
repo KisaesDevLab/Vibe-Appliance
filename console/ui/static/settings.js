@@ -4204,19 +4204,10 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         const parsed = Date.parse(ts);
         const days = Number.isFinite(parsed) ? Math.floor((Date.now() - parsed) / 86400000) : null;
         const human = Number.isFinite(parsed) ? new Date(parsed).toLocaleString() : ts;
-        let connectGate = '';
-        // Vibe-Connect blocks vault uploads after 30 days without a
-        // backup. Surface the countdown when the data is fresh enough
-        // to compute, so operators see the deadline before it bites.
-        if (days != null && days >= 0) {
-          const remaining = 30 - days;
-          if (remaining <= 0)        connectGate = ' Vibe-Connect vault uploads are now BLOCKED (30-day stale-backup gate tripped).';
-          else if (remaining <= 7)   connectGate = ` ${remaining} day(s) until Vibe-Connect blocks new vault uploads.`;
-        }
         lastLine.style.color = (days != null && days > 30) ? 'var(--bad)'
                              : (days != null && days > 7)  ? 'var(--warn)'
                              : 'var(--text-muted)';
-        lastLine.textContent = `Last backup: ${human} (${data.last_backup.jobs} job(s) configured).${connectGate}`;
+        lastLine.textContent = `Last backup: ${human} (${data.last_backup.jobs} job(s) configured).`;
       } else if (data.probe_error) {
         lastLine.style.color = 'var(--text-muted)';
         lastLine.textContent = 'Last-backup status unavailable (' + data.probe_error + '). Open Duplicati for backup history.';

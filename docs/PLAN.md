@@ -31,7 +31,6 @@ Vibe-Appliance/
 ├── apps/
 │   ├── vibe-tb.yml              # per-app compose overlay (uses GHCR images)
 │   ├── vibe-mybooks.yml
-│   ├── vibe-connect.yml
 │   ├── vibe-tax-research.yml
 │   ├── vibe-payroll.yml
 │   ├── vibe-calculators.yml
@@ -488,7 +487,7 @@ The pre-update DB backup is the safety net. Every novice-broken update I've seen
 
 The five forks-in-the-road from earlier, now resolved:
 
-1. **Vibe-Connect license: ELv2.** Same as Vibe-MyBooks, for consistency. Requires a one-PR change to the Vibe-Connect repo (replace "Proprietary, internal use" wording in the README, add a `LICENSE` file with the Elastic License 2.0 text). This is the only external blocker on the appliance shipping with Vibe-Connect included; the rest of the appliance work doesn't depend on it.
+1. *(Resolved; Vibe-Connect was removed from the appliance 2026-12-06, and Vibe Practice Management (vibe-time-billing) the same day when its development halted. Kept for history.)* **Vibe-Connect license: ELv2.** Same as Vibe-MyBooks, for consistency. Requires a one-PR change to the Vibe-Connect repo (replace "Proprietary, internal use" wording in the README, add a `LICENSE` file with the Elastic License 2.0 text). This is the only external blocker on the appliance shipping with Vibe-Connect included; the rest of the appliance work doesn't depend on it.
 
 2. **HTTP-01 per-subdomain is the default cert path; DNS-01 is opt-in.** Reversed from an earlier draft. The DNS-01 wildcard story required maintaining a custom xcaddy build with the Cloudflare plugin baked in, and that build broke the appliance twice on upstream Go-module drift (`zapslog.HandlerOptions` rename in zap; vanished `caddy:2.8-builder-alpine` tag). The official `caddy:2-alpine` image plus HTTP-01 covers the common case (5–7 subdomains, well under LE rate limits) with zero custom-image maintenance. Operators who genuinely need wildcard certs (firewalled :80, many subdomains) opt into `caddy/Dockerfile.cloudflare` — preserved but not bootstrapped. See §4.1.
 

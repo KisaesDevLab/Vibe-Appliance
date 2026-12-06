@@ -2778,3 +2778,21 @@ Append to this list as phases complete. Format:
     different one; `docs/STANDBY_TWO_BOX_TEST.md`. Linux container: appliance
     suite 470/470, Standby suite 126/126, units pass `systemd-analyze verify`.
     Not run under real systemd or against Cloudflare.
+- 2026-12-06: Vibe Connect and Vibe Practice Management (`vibe-time-billing`) removed; Vibe Notes first sign-in corrected.
+  - **Removed.** Manifests, compose overlays, env templates, setup guides and
+    emergency ports (5178/5179, 5181/5182). Connect's manifest was the only
+    declaration of the appliance-wide Email & SMS settings and
+    `BACKUP_DESTINATION_TYPE`; they now live in `console/manifests/_appliance.json`.
+  - **Boxes that had them enabled.** `lib/retired-apps.txt` lists retired
+    slugs. Bootstrap's `phase_apps` marks such an app disabled before the
+    re-enable (also on a Vibe Standby promote, which runs bootstrap), and the
+    orphan sweep removes its containers, its slug leaves
+    `CLOUDFLARE_TUNNEL_PUBLISH`, and its Vibe Auth registration is dropped.
+    Data folder, env file and database are kept. The self-update rollback
+    command re-enables retired apps after the older bootstrap runs.
+  - **Vibe Notes.** First sign-in is the `vibe-breakglass` account at
+    `/login/local` (a Vibe Auth sign-in never creates a Notes account). Same
+    change still needed upstream in `KisaesDevLab/Vibe-Notes` `appliance/`.
+  - **Verified.** Linux container: appliance suite 511/511; rollback command checked against a fake state.json.
+  - **Not verified.** No fresh Ubuntu host; the retire step was tested with
+    the real bootstrap functions against a fixture state.json only.
