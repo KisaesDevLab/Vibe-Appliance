@@ -505,7 +505,7 @@ test('settings-save picks the reconcile job from the manifest, for any declared 
       .split(/\r?\n/).filter(Boolean);
   };
   assert.deepEqual(jobs([{ scope: 'appliance', key: 'HOST_TAG', value: 'office2' }]), ['routing-reconcile']);
-  assert.deepEqual(jobs([{ scope: 'per-app:vibe-time-billing', key: 'VIBE_APP_SUBDOMAIN_PORTAL', value: 'clients' }]),
+  assert.deepEqual(jobs([{ scope: 'per-app:vibe-recap', key: 'VIBE_APP_SUBDOMAIN_WATCH', value: 'clients' }]),
     ['routing-reconcile']);
   assert.deepEqual(jobs([{ scope: 'per-app:vibe-tb', key: 'VIBE_APP_SUBDOMAIN', value: 'books' }]),
     ['routing-reconcile']);
@@ -522,9 +522,9 @@ test('settings-save picks the reconcile job from the manifest, for any declared 
       .split(/\r?\n/).filter(Boolean);
   };
   assert.deepEqual(scopes([
-    { scope: 'per-app:vibe-time-billing', key: 'VIBE_APP_SUBDOMAIN_PORTAL', value: 'clients' },
+    { scope: 'per-app:vibe-recap', key: 'VIBE_APP_SUBDOMAIN_WATCH', value: 'clients' },
     { scope: 'appliance', key: 'DDNS_INTERVAL_MIN', value: '10' },
-  ]), ['per-app:vibe-time-billing'], 'only the app whose host label changed');
+  ]), ['per-app:vibe-recap'], 'only the app whose host label changed');
   assert.deepEqual(scopes([{ scope: 'appliance', key: 'HOST_TAG', value: 'office2' }]), ['appliance']);
   const save = fs.readFileSync(path.join(REPO, 'lib', 'settings-save.sh'), 'utf8');
   assert.match(save, /_settings_job_scan "\$payload_file" routing-scopes/,

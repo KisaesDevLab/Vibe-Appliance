@@ -14,3 +14,4 @@
 # Only list an app here when its manifest is deleted. A slug listed here
 # whose manifest still exists is left alone.
 vibe-connect	removed from the appliance 2026-12-06
+vibe-time-billing	Vibe Practice Management, development halted; removed from the appliance 2026-12-06
