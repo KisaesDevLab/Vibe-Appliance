@@ -2786,11 +2786,13 @@ Append to this list as phases complete. Format:
   - **Boxes that had them enabled.** `lib/retired-apps.txt` lists retired
     slugs. Bootstrap's `phase_apps` marks such an app disabled before the
     re-enable (also on a Vibe Standby promote, which runs bootstrap), and the
-    orphan sweep removes its containers. Data folder, env file and database
-    are kept.
+    orphan sweep removes its containers, its slug leaves
+    `CLOUDFLARE_TUNNEL_PUBLISH`, and its Vibe Auth registration is dropped.
+    Data folder, env file and database are kept. The self-update rollback
+    command re-enables retired apps after the older bootstrap runs.
   - **Vibe Notes.** First sign-in is the `vibe-breakglass` account at
     `/login/local` (a Vibe Auth sign-in never creates a Notes account). Same
     change still needed upstream in `KisaesDevLab/Vibe-Notes` `appliance/`.
-  - **Verified.** Linux container: appliance suite 509/509.
+  - **Verified.** Linux container: appliance suite 511/511; rollback command checked against a fake state.json.
   - **Not verified.** No fresh Ubuntu host; the retire step was tested with
     the real bootstrap functions against a fixture state.json only.

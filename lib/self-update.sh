@@ -60,6 +60,23 @@ write_status() {
   local rollback=""
   if [[ -n "$FROM_SHA" ]]; then
     rollback="cd ${APPLIANCE_DIR} && sudo git reset --hard ${FROM_SHA} && sudo bash ${APPLIANCE_DIR}/bootstrap.sh"
+    # Apps this update retired (bootstrap's _retire_removed_apps marks them
+    # disabled with a "retired" note). The older release's bootstrap does not
+    # know to bring them back, so the rollback names their re-enable too.
+    local slug
+    while IFS= read -r slug; do
+      [[ "$slug" =~ ^[a-z0-9-]+$ ]] || continue
+      rollback+=" && sudo bash ${APPLIANCE_DIR}/lib/enable-app.sh ${slug}"
+    done < <(python3 -c '
+import json, sys
+try:
+    apps = json.load(open(sys.argv[1])).get("apps") or {}
+except Exception:
+    sys.exit(0)
+for slug, e in sorted(apps.items()):
+    if isinstance(e, dict) and e.get("retired") and not e.get("enabled"):
+        print(slug)
+' "${VIBE_DIR}/state.json" 2>/dev/null)
   fi
   local tmp="${STATUS_FILE}.tmp.$$"
   RUN_ID="$RUN_ID" STATE="$state" PHASE="$phase" MSG="$message" ERR="$error" \

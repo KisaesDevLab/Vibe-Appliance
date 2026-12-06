@@ -1163,11 +1163,12 @@ _enable_apps_by_level() {
 #   registration is dropped later, once Vibe Auth is up
 #   (_retire_unregister_identity). Data, env file and database are kept.
 #   Idempotent: a second run finds nothing enabled to retire.
-#   Reverse: rolling back to a release that still ships the app brings its
-#   manifest back, and this same step then re-enables it (an app carrying a
-#   "retired" note whose manifest exists again), so the re-enable below
-#   starts it. Its tunnel publishing is not restored: tick it again in the
-#   Cloudflare Tunnel wizard.
+#   Reverse: the self-update rollback command (lib/self-update.sh,
+#   rollback_cmd) re-enables every app carrying a "retired" note after the
+#   older release's bootstrap, since that older bootstrap does not have this
+#   step. And if a later release ships the app again, this step re-enables
+#   it (a "retired" note whose manifest exists again). Its tunnel publishing
+#   is not restored: tick it again in the Cloudflare Tunnel wizard.
 _retire_removed_apps() {
   local list="${APPLIANCE_DIR}/lib/retired-apps.txt"
   [[ -f "$list" && -f "$VIBE_STATE_FILE" ]] || return 0
