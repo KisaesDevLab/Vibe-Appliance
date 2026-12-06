@@ -199,8 +199,8 @@
   },
   "firstLogin": {
     "type": "setup-wizard",
-    "url": "/",
-    "note": "Sign in with Vibe Auth as an admin, then add people. Only people you add can sign in on the desktop."
+    "url": "/login/local",
+    "note": "Signing in with Vibe Auth never creates a Notes account, so the first sign-in is the emergency admin: open the URL below and sign in as vibe-breakglass. Its password is in /opt/vibe/CREDENTIALS.txt (VIBE_BREAKGLASS_PASSWORD_VIBE_NOTES); it is created when Notes registers with Vibe Auth during Enable. Then add people, an admin first. Only people you add can sign in, on the web or the Windows desktop app. Domain mode only: Notes lives at notes.<domain> and has no LAN port."
   },
   "health": "/health",
   "license": {
