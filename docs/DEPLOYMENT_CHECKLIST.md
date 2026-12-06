@@ -6,6 +6,9 @@ the v1 ship gate — has never been run.** This runbook makes that first
 end-to-end droplet test turnkey. Treat a clean pass of §7 (failure drills)
 and §9 (sign-off) as the gate before pointing a real CPA at it.
 
+**Releasing v0.5.0?** Run §10 too: it covers what changed since v0.4.0,
+including upgrading a box that is already on v0.4.0.
+
 Everything here is doable by one operator with a droplet, a domain, and
 ~30–45 minutes. Copy the boxes into an issue and tick them.
 
@@ -45,7 +48,7 @@ Everything here is doable by one operator with a droplet, a domain, and
 
 ```bash
 # Domain mode, HTTP-01 (port 80 reachable):
-curl -fsSL https://install.kisaes.com/vibe.sh | sudo bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/KisaesDevLab/Vibe-Appliance/main/bootstrap.sh | sudo bash -s -- \
   --mode domain --domain firm.example --email admin@firm.example
 
 # Add --tailscale --tailscale-authkey tskey-... to also expose over a tailnet.
@@ -153,7 +156,6 @@ GHCR and update-ready (audited 2026-07-24):
 |---|---|---|---|---|
 | vibe-tb | vibe-tb-server | vibe-tb-client | — | ✅ |
 | vibe-mybooks | vibe-mybooks-api | vibe-mybooks-web | — | ✅ |
-| vibe-connect | vibe-connect-server | vibe-connect-client | — | ✅ |
 | vibe-payroll | vibe-payroll-api | vibe-payroll-web | — | ✅ |
 | vibe-tax-research | vibe-tax-api | vibe-tax-web | — | ✅ |
 | vibe-calculators | vibe-calculators-server | vibe-calculators-client | — | ✅ |
@@ -163,7 +165,8 @@ GHCR and update-ready (audited 2026-07-24):
 | vibe-ai-router | vibe-ai-router | — | — | ✅ |
 | vibe-printer | vibe-printer | — | — | ✅ (v0.1.0) |
 
-(`vibe-glm-ocr` and `vibe-shield` were removed from the appliance — 2026-07-24.)
+(`vibe-glm-ocr` and `vibe-shield` were removed from the appliance — 2026-07-24;
+`vibe-connect` and `vibe-time-billing` — 2026-12-06.)
 
 `vibe-ai-router` runs **two containers from that one image**, split by
 `ROUTER_ROLE`: `vibe-ai-router` (gateway, `:8220`, internal-only `/v1`) and
@@ -189,6 +192,80 @@ alone being healthy is not enough.
       a fresh host and reaches working apps without contacting Kurt.**
       ← this is the real gate.
 - [ ] Append `Phase 9 verified <date> on <hosts>` to `docs/PHASES.md`.
+
+## 10. v0.5.0 release gate (what changed since v0.4.0)
+
+v0.4.0 (2026-10-06) is the last tag. Everything below has passed the
+automated suites (console 512/512 and Standby 163/163, in a Linux container) but
+has **never run on a real host**. Do §1–§9 on a fresh droplet first, then
+these. Tick them before tagging v0.5.0.
+
+### 10.1 Upgrade a box that is already on v0.4.0 (existing customers)
+
+This is the path every current customer takes, so it matters more than a
+fresh install.
+
+- [ ] Fresh droplet, install **v0.4.0** (clone, `git checkout v0.4.0`,
+      `sudo ./bootstrap.sh --mode lan`). Enable Vibe-TB, MyBooks and
+      **Vibe Connect** (so the retire step has something to retire).
+- [ ] Put a little data in TB and MyBooks (one client, one entry).
+- [ ] /admin → **Update the appliance** (self-update) to `main`.
+      `/opt/vibe/logs/self-update.status.json` ends `ok`.
+- [ ] Vibe Connect shows as **stopped, retired** on the Apps page, not as an
+      error. Its env file, data folder and database are still there.
+- [ ] TB and MyBooks data is unchanged; `vibe doctor` is green.
+- [ ] Run the `rollback_cmd` from the status file → box is back on v0.4.0
+      **and Vibe Connect is running again**. Self-update forward again.
+- [ ] Re-run `sudo /opt/vibe/appliance/bootstrap.sh` once more → no changes
+      (idempotency).
+
+### 10.2 Firewall (new: setup turns UFW on)
+
+- [ ] On the fresh install, `sudo ufw status` shows active with SSH (22),
+      80 and 443 allowed. **Open a second SSH session before you log out of
+      the first** — if SSH is locked out, that is a release blocker.
+- [ ] On the upgraded v0.4.0 box, UFW is turned on once and SSH still works.
+- [ ] `--no-firewall` on a re-run leaves UFW alone and is remembered.
+
+### 10.3 Single sign-on (Vibe Auth)
+
+- [ ] Enable Vibe Auth, then MyBooks. Firm staff sign in at `/login/firm`
+      through Vibe Auth; the break-glass local login still works.
+- [ ] Vibe Portal staff sign-in through Vibe Auth.
+- [ ] Vibe Tax Research: sign-in through Vibe Auth. A user **without MFA**
+      is refused (MFA-AMR is on by default); with MFA they get in.
+      `/admin/queues/` opens for an admin and is refused for a non-admin.
+- [ ] Vibe Notes: first sign-in works; enabling it without its required
+      apps shows the plain "needs …" message, not an error.
+
+### 10.4 Vibe Backup (needs Vibe-Backup PR #1 merged and a `v*` tag)
+
+The compose file pulls `vibe-backup:${APP_TAG:-latest}`, so the image a
+customer gets is whatever the last Vibe-Backup release published.
+
+- [ ] With a real Backblaze B2 bucket: setup wizard → first backup → restore
+      one file from the B2 copy.
+- [ ] Add a second disk to the droplet (DO volume) mounted for
+      `/var/lib/vibe-backup-local`: the local folder turns **on** by itself.
+      On a box without the second disk it stays off; if forced on, the
+      panel says "on the appliance's own disk".
+- [ ] Rotate the B2 key from the panel; old printed recovery kit is flagged
+      stale at the next B2 health check (at most ~15 minutes apart) after
+      the old key is deleted in Backblaze.
+- [ ] Start over (wipe and re-setup) from the panel.
+
+### 10.5 Vibe Standby
+
+- [ ] Work through `docs/STANDBY_TWO_BOX_TEST.md` on two test boxes,
+      including the practice drill and a promote. About half a day.
+
+### 10.6 Tag
+
+- [ ] §1–§9 and §10.1–§10.5 ticked, or each gap written down as a known
+      limitation in `docs/RELEASE_v1.md`.
+- [ ] `git tag -a v0.5.0` on main and push the tag. (If PR #24, the public
+      release channel, has merged by then, follow `docs/RELEASING.md`
+      instead; releases must be signed before the repo goes private.)
 
 ---
 
