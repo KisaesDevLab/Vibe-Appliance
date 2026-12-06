@@ -42,6 +42,7 @@ enable_app() {
   echo "end $1" >> "$calls"
 }
 VIBE_STATE_FILE="${root}/state.json"; APPLIANCE_DIR="${root}/appliance"; VIBE_LOG_DIR="${root}"
+${fnBody(src, '_retire_removed_apps')}
 ${fnBody(src, '_enable_apps_by_level')}
 ${fnBody(src, 'phase_apps')}
 phase_apps
@@ -86,6 +87,7 @@ log_set_phase() { :; }; log_info() { :; }; log_step() { :; }; log_ok() { :; }; l
 state_standby_mode() { return 1; }; prune_orphans() { :; }; _state_app_set() { :; }
 enable_app() { echo "start $1" >> "$calls"; sleep 1; echo "end $1" >> "$calls"; }
 VIBE_STATE_FILE="${root}/state.json"; APPLIANCE_DIR="${root}/appliance"; VIBE_LOG_DIR="${root}"
+${fnBody(src, '_retire_removed_apps')}
 ${fnBody(src, '_enable_apps_by_level')}
 ${fnBody(src, 'phase_apps')}
 phase_apps
