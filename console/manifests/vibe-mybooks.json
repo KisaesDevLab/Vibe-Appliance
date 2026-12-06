@@ -25,8 +25,26 @@
   "routing": {
     "default_upstream": "vibe-mybooks-web:5173",
     "matchers": [
-      { "name": "api", "path": "/api/*", "upstream": "vibe-mybooks-api:3001" }
+      { "name": "api",         "path": "/api/*",       "upstream": "vibe-mybooks-api:3001" },
+      { "name": "auth_oidc",   "path": "/auth/oidc/*", "upstream": "vibe-mybooks-api:3001" },
+      { "name": "auth_status", "path": "/auth/status", "upstream": "vibe-mybooks-api:3001" },
+      { "name": "auth_me",     "path": "/auth/me",     "upstream": "vibe-mybooks-api:3001" },
+      { "name": "auth_settings",     "path": "/auth/settings",   "upstream": "vibe-mybooks-api:3001" },
+      { "name": "auth_settings_sub", "path": "/auth/settings/*", "upstream": "vibe-mybooks-api:3001" }
     ]
+  },
+
+  "requires": ["identity"],
+  "sso": {
+    "capable": true,
+    "redirectPaths": ["/auth/oidc/callback"],
+    "logoutPaths": ["/auth/oidc/backchannel"],
+    "publicPaths": [],
+    "edgeGate": false,
+    "internalUrl": "http://vibe-mybooks-api:3001",
+    "breakglassService": "vibe-mybooks-api",
+    "breakglassCommand": ["node", "packages/sso/bin/breakglass.mjs", "breakglass", "ensure", "--json"],
+    "recreate": ["vibe-mybooks-api"]
   },
 
   "depends": ["postgres", "redis"],

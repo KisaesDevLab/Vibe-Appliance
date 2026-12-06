@@ -1,0 +1,56 @@
+<!-- Extra section for the vibe-mybooks guide: firm single sign-on (Vibe Auth).
+     Facts sourced from Vibe-MyBooks packages/sso (KisaesDevLab/Vibe-MyBooks#291),
+     this manifest's sso block, and lib/identity.sh. -->
+<h3>Firm single sign-on (Vibe Auth)</h3>
+<p>MyBooks can offer <strong>Sign in with your firm</strong>, so staff use the same
+Vibe Auth sign-in, with MFA, as your other Vibe apps. It needs a MyBooks release with
+single sign-on support, and Vibe Auth enabled and set up (see the <strong>Vibe Auth
+setup guide</strong>). Nothing changes for anyone until you connect MyBooks.</p>
+
+<p><strong>Turn it on</strong></p>
+<ol>
+<li>In the admin console's <strong>Single sign-on (Vibe Auth)</strong> panel, click
+<strong>Register</strong> on the MyBooks card (or run
+<code>sudo vibe identity register vibe-mybooks</code>). MyBooks restarts.</li>
+<li>Set the card's sign-in mode to <strong>both</strong>.</li>
+</ol>
+<div class="callout--warn callout">
+<p><strong>Expected warning: “break-glass not ready”.</strong> MyBooks has no
+<code>vibe-breakglass</code> account and needs none: its own sign-in always stays on as the
+backup. For the same reason MyBooks never runs in <code>oidc_only</code>; if that mode is set,
+MyBooks treats it as <code>both</code>.</p>
+</div>
+
+<p><strong>What staff see</strong></p>
+<ul>
+<li>Firm staff sign in on their own page: <strong><code>…/mybooks/login/firm</code></strong>
+(the app's address followed by <code>login/firm</code>). Have staff bookmark it. It shows
+<strong>Sign in with &lt;your firm&gt;</strong> and a link to the MyBooks password sign-in.
+Signing out of a firm sign-in returns there.</li>
+<li>The usual MyBooks login page (<code>…/mybooks/login</code>) does not show the firm button, so
+client and tenant users who sign in there aren't confused by it. It keeps MyBooks's own email
+and password, and any passkey or magic-link sign-in you have turned on. All of those keep working
+for staff too, including when Vibe Auth is down.</li>
+<li>A staff member whose Vibe Auth email matches their MyBooks account signs in to that account,
+with the role they already have in MyBooks. Roles are never changed by single sign-on.</li>
+<li>Someone new to MyBooks gets an account on their first sign-in only if MyBooks has a single
+company (or a default company is set with <code>VIBE_OIDC_DEFAULT_TENANT</code> in MyBooks's
+environment); otherwise <strong>invite them from the Team page first</strong>
+(otherwise they see a “Sign-in failed” page that tells them an owner may need to invite them). A new account's role
+comes from their Vibe Auth group:
+<table><thead><tr><th>Vibe Auth group</th><th>MyBooks role</th></tr></thead><tbody>
+<tr><td><code>vibe-partner</code>, <code>vibe-admin</code>, <code>vibe-it</code></td><td>owner</td></tr>
+<tr><td><code>vibe-manager</code></td><td>accountant</td></tr>
+<tr><td><code>vibe-staff</code></td><td>bookkeeper</td></tr>
+</tbody></table>
+It has no MyBooks password; <strong>Forgot password</strong> sets one if they ever need the
+backup.</li>
+<li>Signing out of MyBooks ends only the MyBooks session; the firm sign-in, shared with the other
+apps, stays. Ending someone's sessions in Vibe Auth signs them out of MyBooks too.</li>
+<li>MFA comes from Vibe Auth. MyBooks's own two-factor check runs only on its own sign-in.
+A MyBooks platform administrator who signs in through Vibe Auth keeps their full rights.</li>
+</ul>
+
+<p><strong>Not affected:</strong> client users and the MyBooks client portal sign in exactly as
+before. Single sign-on is for firm staff only; a client's email can't be used with it.
+Locked or deactivated MyBooks accounts stay locked out whichever way they sign in.</p>
