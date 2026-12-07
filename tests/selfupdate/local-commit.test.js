@@ -117,3 +117,33 @@ test('a genuinely conflicting local commit fails without stranding the repo', ()
   assert.equal(git(fx.app, 'status', '--porcelain').trim(), '');
   assert.match(git(fx.app, 'log', '--oneline'), /host override/);
 });
+
+// An extra file nobody tracks (an operator's .bak beside the original)
+// is not overwritten by an update, so it must not block one. It used to:
+// every update refused with a bare "working tree dirty" line naming
+// nothing, on a real box, for two months.
+test('an extra untracked file does not block the update, and is left in place', () => {
+  const fx = fixture('extra', null);
+  fs.writeFileSync(path.join(fx.app, 'prune-orphans.sh.bak-20260928'), 'old copy\n');
+  const status = runSelfUpdate(fx);
+
+  assert.equal(status.state, 'success');
+  assert.ok(fs.existsSync(path.join(fx.app, 'prune-orphans.sh.bak-20260928')), 'the file is kept');
+  const log = fs.readFileSync(path.join(fx.logs, 'self-update.log'), 'utf8');
+  assert.match(log, /extra files not tracked by git \(left as they are\): prune-orphans\.sh\.bak-20260928/);
+});
+
+test('an edited tracked file still blocks, and the refusal names it', () => {
+  const fx = fixture('edited', null);
+  fs.writeFileSync(path.join(fx.app, 'bootstrap.sh'), '#!/usr/bin/env bash\n# hand edit\nexit 0\n');
+  const status = runSelfUpdate(fx);
+
+  assert.equal(status.state, 'failed');
+  assert.equal(status.phase, 'preflight');
+  assert.match(status.error || '', /bootstrap\.sh/);
+  assert.doesNotMatch(status.error || '', /reset --hard/);
+  const log = fs.readFileSync(path.join(fx.logs, 'self-update.log'), 'utf8');
+  assert.match(log, /refusing: these appliance files were edited locally: bootstrap\.sh/);
+  assert.match(log, /fix: /);
+  assert.match(fs.readFileSync(path.join(fx.app, 'bootstrap.sh'), 'utf8'), /hand edit/, 'the edit is kept');
+});
