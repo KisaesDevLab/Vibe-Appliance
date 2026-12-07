@@ -22,6 +22,12 @@ USAGE
   vibe <command> [args]
 
 COMMANDS
+  menu                         Full-screen menu: manage everything below with
+                               the arrow keys, no commands to type.
+  apps                         List the apps, their status and updates.
+  self-update [--no-follow | --status]
+                               Update the appliance itself (runs on its own;
+                               a dropped SSH session does not stop it).
   doctor [--json]              Run diagnostics and print PASS/WARN/FAIL.
   enable  <slug>               Bring an app online.
   disable <slug>               Take an app offline (data preserved).
@@ -71,6 +77,15 @@ cmd="${1:-}"
 shift || true
 
 case "$cmd" in
+  menu)
+    exec /bin/bash "${APPLIANCE_DIR}/lib/menu.sh" "$@"
+    ;;
+  apps)
+    exec python3 "${APPLIANCE_DIR}/lib/menu_data.py" table
+    ;;
+  self-update)
+    exec /bin/bash "${APPLIANCE_DIR}/lib/self-update-launch.sh" "$@"
+    ;;
   doctor)
     exec "${APPLIANCE_DIR}/doctor.sh" "$@"
     ;;

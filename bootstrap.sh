@@ -1565,6 +1565,33 @@ _install_vibe_cli() {
   log_info "installed CLI shim" link="$link" target="$target"
 }
 
+# The text menu (`vibe menu`, lib/menu.sh): whiptail, and a login hook
+# that opens the menu at SSH login only when the operator turned that on
+# (flag file ${VIBE_DIR}/menu-at-login, toggled from the menu itself).
+# Idempotent: apt skips an installed package; the hook is rewritten.
+# Reverse: rm /etc/profile.d/vibe-menu.sh. Never fatal: the menu is a
+# convenience and every action in it has a `vibe` command.
+_install_text_menu() {
+  if ! command -v whiptail >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends whiptail >>"$VIBE_LOG_FILE" 2>&1 \
+      || log_warn "could not install whiptail; 'vibe menu' will not open. Fix: sudo apt-get install -y whiptail"
+  fi
+  [[ -d /etc/profile.d ]] || return 0
+  cat >/etc/profile.d/vibe-menu.sh <<EOF
+# Vibe Appliance: open the text menu at SSH login when an administrator
+# turned that on (vibe menu → Advanced). Interactive SSH sessions only, so
+# scp, rsync and scripted ssh commands never see it. Written by bootstrap.sh.
+if [ -n "\${SSH_TTY:-}" ] && [ -t 0 ] && [ -t 1 ] && [ -z "\${VIBE_MENU_SHOWN:-}" ] \\
+   && [ -f "${VIBE_DIR}/menu-at-login" ] && command -v vibe >/dev/null 2>&1; then
+  if [ "\$(id -u)" -eq 0 ] || id -nG 2>/dev/null | grep -qw -e sudo -e admin; then
+    export VIBE_MENU_SHOWN=1
+    vibe menu
+  fi
+fi
+EOF
+  chmod 644 /etc/profile.d/vibe-menu.sh
+}
+
 # Best-effort public-URL detection. Used only for the printed banner;
 # nothing in the appliance itself depends on the result.
 _resolve_server_url() {
@@ -1679,6 +1706,7 @@ main() {
   # this every bootstrap run keeps the symlink fresh if APPLIANCE_DIR
   # ever moves, and it's cheap.
   _install_vibe_cli
+  _install_text_menu
 
   # A bare re-run inherits the persisted network identity. Every error
   # message in this repo says "re-run bootstrap"; if that re-run reset

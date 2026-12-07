@@ -797,6 +797,39 @@ configured as the whole-tree net until the release notes say otherwise.
 Every admin action has a corresponding `vibe ...` CLI command if you
 prefer the terminal — see `vibe --help`.
 
+### Managing it from the server itself (no browser)
+
+The server has no desktop, but you can manage the appliance over SSH
+without typing commands. Run:
+
+```bash
+vibe menu
+```
+
+A full-screen menu opens. Use the arrow keys and Enter, and Esc or
+**Back** to go back. From it you can:
+
+- turn apps on and off, update them and undo an update;
+- run the health check;
+- update the appliance itself;
+- see passwords, including each app's emergency login;
+- check single sign-on, backups, logs, and network and firewall settings.
+
+Anything that changes the system asks you to confirm first. Changes that
+are hard to undo, such as editing settings files or rotating secrets,
+are shown as commands to copy and are never run from the menu.
+
+To have the menu open every time an administrator logs in over SSH, go
+to **Advanced → Open this menu when I log in**. Choosing **Exit** gives
+you the normal command line.
+
+Two commands are handy on their own:
+
+| Command | What it does |
+| --- | --- |
+| `vibe apps` | Lists every app, its status and whether an update is waiting. |
+| `sudo vibe self-update` | Updates the appliance and shows its progress. It keeps running if your SSH session drops; `sudo vibe self-update --status` shows how it went. |
+
 ---
 
 ## 10. Common questions
