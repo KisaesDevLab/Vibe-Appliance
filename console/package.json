@@ -15,7 +15,7 @@
     "test:manifests":  "node --test \"../tests/manifests/*.test.js\""
   },
   "dependencies": {
-    "better-sqlite3": "^11.3.0",
+    "better-sqlite3": "^12.11.1",
     "dockerode": "^4.0.2",
     "express": "^4.21.0",
     "@babel/standalone": "^7.24.0",
