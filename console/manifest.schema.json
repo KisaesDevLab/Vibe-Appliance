@@ -341,6 +341,11 @@
           "maxLength": 254,
           "description": "What the operator types at the product's /login/local page for the break-glass account. Default \"vibe-breakglass\". Products that sign people in by email AND validate the field as an email reject the bare username, so they name the full address here (a dotted domain, never @localhost). Shown on the Single sign-on panel, in the break-glass banner and in CREDENTIALS.txt."
         },
+        "breakglassProvided": {
+          "type": "boolean",
+          "default": true,
+          "description": "false when the product has NO break-glass account by design (Vibe MyBooks keeps its own sign-in as the backup to single sign-on). lib/identity.sh then provisions, rotates and verifies nothing, reports break-glass as \"not provided\" (never as a failure) in `identity status`, `breakglass-status` and the console, and keeps refusing oidc_only for the product. Omit (true) for every product that ships a vibe-breakglass account."
+        },
         "breakglassStatusCommand": {
           "type": "array",
           "minItems": 1,

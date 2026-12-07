@@ -548,6 +548,7 @@ enable.
   "breakglassService": "vibe-tb-server",
   "breakglassCommand": ["npx", "vibe-auth", "breakglass", "ensure", "--json"],
   "breakglassIdentifier":    "vibe-breakglass@vibe-1099.local",   // optional
+  "breakglassProvided":      true,                                // optional; false = none by design
   "breakglassStatusCommand": ["node", "dist/auth/breakglass-status.js"], // optional
   "recreate":                ["vibe-tb-server"],                  // optional
   "minBroker":               "1.0.4",                             // optional
@@ -601,8 +602,19 @@ whole app (D10, off by default); `publicPaths` bypass it.
   `breakglassStatusCommand` when the product has rules of its own, such as
   Vibe 1040's mandatory second factor) and pipes the stored password to
   `… verify` on stdin (package ≥ 1.0.6) to confirm it still signs in. The
-  panel's pill, and the `oidc_only` switch, use that answer. A product on an
-  older package still reports exists/active; `passwordChecked` is then false.
+  panel's pill, `vibe identity status <slug>` (its `breakglassCheck`; the
+  console passes `--no-verify` and loads the same answer lazily) and the
+  `oidc_only` switch use that answer. Its `state` is `verified` (the product
+  confirmed the stored password signs in), `unverified` (ready, but the
+  password could not be checked: a product on an older package, an adapter
+  without `verifyLocalPassword`, or a verify command that did not answer —
+  `oidc_only` is still allowed then, and the panel says so), `not_ready`, or
+  `not_provided`.
+- **`breakglassProvided: false`** says the product has no break-glass account
+  by design (Vibe MyBooks keeps its own sign-in as the backup to single
+  sign-on). Nothing is provisioned, rotated or exec'd for it; it is reported
+  as "not provided", never as a failure; and `oidc_only` stays refused,
+  because nobody could get in if single sign-on went down.
 - **`breakglassIdentifier`** is what the operator types at `/login/local`.
   Default `vibe-breakglass`. A product that validates the login field as an
   email names its full address (a dotted domain, never `@localhost`). It is

@@ -10,7 +10,7 @@
 #
 # Usage (spawned by the console like every other lifecycle script, or via
 # `sudo vibe identity ...`):
-#   identity.sh status <slug>            → JSON on stdout
+#   identity.sh status <slug> [--no-verify] → JSON on stdout; also asks the product whether break-glass signs in (breakglassCheck) unless --no-verify
 #   identity.sh register <slug>          → register with the broker, write VIBE_OIDC_*, recreate, ensure break-glass ("Fix")
 #   identity.sh rotate <slug>            → new client secret, rewrite env, recreate
 #   identity.sh disable <slug>           → drop registration, clear VIBE_OIDC_*, VIBE_AUTH_MODE=local, recreate
@@ -342,6 +342,16 @@ _id_recreate() {
 # therefore not evidence of anything. Everything that used to test "is a
 # password stored?" now asks the product (breakglass-status below).
 
+# A product may decline break-glass on purpose (manifest sso.breakglassProvided:
+# false — Vibe MyBooks keeps its own sign-in as the backup to single sign-on).
+# Such a product is "not provided", never "failed": nothing is provisioned,
+# rotated or verified, and oidc_only stays refused because nobody could get
+# in if single sign-on went down.
+_id_breakglass_provided() {
+  local v; v="$(_id_sso_field "$1" 'sso.get("breakglassProvided", True) is not False' 'true' | tr -d '')"
+  [[ "$v" != "false" ]]
+}
+
 _id_breakglass_key() { local u; u="$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"; printf 'VIBE_BREAKGLASS_PASSWORD_%s' "$u"; }
 
 _id_breakglass_container() {
@@ -422,12 +432,31 @@ print((d or {}).get("status","") if d is not None else "unparsable")' <<< "$out"
 #                    UserAdapter.verifyLocalPassword)
 #   passwordMatches  the stored password still authenticates
 #   ok               stored AND ready AND not (passwordChecked and mismatch)
+#   provided         false when the manifest says the product has no
+#                    break-glass account by design (sso.breakglassProvided)
+#   state            verified     ok, and the product confirmed the stored
+#                                 password signs in
+#                    unverified   ok, but the password could not be checked
+#                                 (adapter without verifyLocalPassword, or
+#                                 the verify command did not answer)
+#                    not_ready    not ok: see problems[]
+#                    not_provided the product declines break-glass (no exec)
 #   problems[]       why not, in words an operator can act on
 #
 # The stored password travels on stdin to `docker exec -i`, never in argv.
 id_breakglass_status() {
   local slug="$1" container pw stored=false out="" cout="" vout="" rc=0 line
   container="$(_id_breakglass_container "$slug")"
+  if ! _id_breakglass_provided "$slug"; then
+    python3 -c 'import json,sys
+slug, ident, container = sys.argv[1:4]
+print(json.dumps({"slug": slug, "identifier": ident, "container": container, "provided": False, "state": "not_provided",
+  "stored": False, "probed": False, "exists": None, "active": None, "admin": None, "ready": False,
+  "passwordChecked": False, "passwordMatches": None, "ok": False,
+  "problems": [f"{slug} does not provide a break-glass account (by design, per its manifest): it keeps its own sign-in as the backup to single sign-on, so oidc_only is not offered"],
+  "fix": None}))' "$slug" "$(_id_breakglass_identifier "$slug")" "$container"
+    return 0
+  fi
   pw="$(_extract_env_value "$VA_ENV" "$(_id_breakglass_key "$slug")")"
   [[ -n "$pw" ]] && stored=true
 
@@ -461,7 +490,7 @@ st = last_json(out) if rc == "0" else None
 custom = last_json(cout)
 ver = last_json(vout)
 problems = []
-r = {"slug": slug, "identifier": ident, "container": container, "stored": stored, "probed": st is not None,
+r = {"slug": slug, "identifier": ident, "container": container, "provided": True, "stored": stored, "probed": st is not None,
      "exists": None, "active": None, "admin": None, "ready": False,
      "passwordChecked": False, "passwordMatches": None}
 
@@ -507,6 +536,7 @@ if ver is not None and ver.get("checked") is True:
 r["ready"] = st is not None and r["exists"] is True and r["active"] is True and r["admin"] is not False and not [p for p in problems if "stored" not in p and "no longer signs in" not in p]
 r["ok"] = bool(stored and r["ready"] and r["passwordMatches"] is not False)
 r["problems"] = problems
+r["state"] = ("verified" if r["passwordChecked"] else "unverified") if r["ok"] else "not_ready"
 if r["ok"]:
     r["fix"] = None
 elif st is None:
@@ -524,6 +554,10 @@ PYEOF
 # Die unless the product's break-glass account is verifiably usable.
 _id_require_breakglass_ok() {
   local slug="$1" why="$2" js ok probs fix
+  if ! _id_breakglass_provided "$slug"; then
+    die "${why} refused for ${slug}: it does not provide a break-glass account (by design, per its manifest), so nobody could sign in if single sign-on went down." \
+        "It keeps its own sign-in as the backup: use mode 'both'. Fix: sudo vibe identity mode ${slug} both"
+  fi
   js="$(id_breakglass_status "$slug")" || js='{}'
   ok="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1] or "{}").get("ok") else "0")' "$js" 2>/dev/null || echo 0)"
   [[ "$ok" == "1" ]] && return 0
@@ -957,8 +991,12 @@ id_reapply_address() {
 
 # ---------------------------------------------------------------- actions
 
+# status <slug> [verify]: with "verify" (the default for `vibe identity
+# status <slug>`; the console passes --no-verify and loads the same answer
+# lazily from breakglass-status) a registered, enabled app also gets
+# breakglassCheck: the product's own answer, password verified over stdin.
 id_status() {
-  local slug="$1" env="${VIBE_ENV_DIR}/$1.env" capable=false registered=false mode="local" issuer="" bg=false va_enabled=false va_healthy=false
+  local verify="${2:-}" slug="$1" env="${VIBE_ENV_DIR}/$1.env" capable=false registered=false mode="local" issuer="" bg=false va_enabled=false va_healthy=false
   local enabled=false declared=false detected=false
   _id_app_enabled "$slug" && enabled=true
   _id_sso_declared "$slug" && declared=true
@@ -977,8 +1015,24 @@ id_status() {
   [[ "$declared" == true || "$detected" == true || "$registered" == true ]] && capable=true
   _id_va_enabled && va_enabled=true
   [[ "$va_enabled" == true ]] && _id_va_healthy && va_healthy=true
-  python3 -c 'import json,sys; a=sys.argv[1:]; print(json.dumps({"slug":a[0],"ssoCapable":a[1]=="true","registered":a[2]=="true","mode":a[3],"breakglass":a[4]=="true","issuer":a[5] or None,"vibeAuthEnabled":a[6]=="true","vibeAuthHealthy":a[7]=="true","enabled":a[8]=="true","declared":a[9]=="true","detected":a[10]=="true","breakglassIdentifier":a[11]}))' \
-    "$slug" "$capable" "$registered" "$mode" "$bg" "$issuer" "$va_enabled" "$va_healthy" "$enabled" "$declared" "$detected" "$(_id_breakglass_identifier "$slug")"
+  local provided=true check=""
+  _id_breakglass_provided "$slug" || provided=false
+  if [[ "$verify" == verify && "$registered" == true && "$enabled" == true ]]; then
+    check="$(id_breakglass_status "$slug" 2>/dev/null)" || check=""
+  fi
+  python3 -c 'import json,sys
+a=sys.argv[1:]
+r={"slug":a[0],"ssoCapable":a[1]=="true","registered":a[2]=="true","mode":a[3],"breakglass":a[4]=="true","issuer":a[5] or None,"vibeAuthEnabled":a[6]=="true","vibeAuthHealthy":a[7]=="true","enabled":a[8]=="true","declared":a[9]=="true","detected":a[10]=="true","breakglassIdentifier":a[11],"breakglassProvided":a[12]=="true"}
+if a[13] == "verify":
+    try:
+        c = json.loads([l for l in a[14].splitlines() if l.strip().startswith("{")][-1])
+    except Exception:
+        c = None
+    if c is None and r["registered"] and r["enabled"]:
+        c = {"ok": False, "state": "unknown", "problems": ["break-glass status unavailable"]}
+    r["breakglassCheck"] = c
+print(json.dumps(r))' \
+    "$slug" "$capable" "$registered" "$mode" "$bg" "$issuer" "$va_enabled" "$va_healthy" "$enabled" "$declared" "$detected" "$(_id_breakglass_identifier "$slug")" "$provided" "$verify" "$check"
 }
 
 id_register() {
@@ -1041,6 +1095,11 @@ id_register() {
   # without it. But say so plainly — a swallowed failure used to end in the
   # same green line as a success.
   local _bg_js="" _bg_ok="0" _bg_probs=""
+  local _mode; _mode="$(_extract_env_value "${VIBE_ENV_DIR}/${slug}.env" VIBE_AUTH_MODE)"; _mode="${_mode:-local}"
+  if ! _id_breakglass_provided "$slug"; then
+    log_ok "${slug} registered with vibe-auth (mode unchanged: ${_mode}); break-glass: not provided by this product (by design), so oidc_only is not offered"
+    return 0
+  fi
   if _id_breakglass "$slug" ensure; then
     _bg_js="$(id_breakglass_status "$slug" 2>/dev/null)" || _bg_js=""
     _bg_ok="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1] or "{}").get("ok") else "0")' "$_bg_js" 2>/dev/null || echo 0)"
@@ -1048,8 +1107,9 @@ id_register() {
   else
     _bg_probs="the break-glass command could not run in the product container"
   fi
-  local _mode; _mode="$(_extract_env_value "${VIBE_ENV_DIR}/${slug}.env" VIBE_AUTH_MODE)"; _mode="${_mode:-local}"
-  if [[ "$_bg_ok" == "1" ]]; then
+  if [[ "$_bg_ok" == "1" ]] && [[ "$_bg_js" == *'"state": "unverified"'* ]]; then
+    log_ok "${slug} registered with vibe-auth (mode unchanged: ${_mode}); break-glass ready, but the product could not verify the stored password: test it at /login/local after any database restore"
+  elif [[ "$_bg_ok" == "1" ]]; then
     log_ok "${slug} registered with vibe-auth (mode unchanged: ${_mode}); break-glass verified"
   else
     log_warn "${slug} registered with vibe-auth (mode unchanged: ${_mode}), but its BREAK-GLASS ACCOUNT IS NOT READY: ${_bg_probs:-unknown}. Single sign-on works; oidc_only stays refused until this is fixed." slug="$slug"
@@ -1213,13 +1273,15 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   action="${1:-}"; slug="${2:-}"
   if [[ -n "$slug" && ! "$slug" =~ ^[a-z][a-z0-9-]+$ ]]; then die "invalid slug: $slug"; fi
   case "$action" in
-    status)            [[ -n "$slug" ]] || die "slug required"; id_status "$slug" ;;
+    status)            [[ -n "$slug" ]] || die "slug required"; if [[ "${3:-}" == "--no-verify" ]]; then id_status "$slug"; else id_status "$slug" verify; fi ;;
     register)          [[ -n "$slug" ]] || die "slug required"; id_register "$slug" ;;
     rotate)            [[ -n "$slug" ]] || die "slug required"; id_rotate "$slug" ;;
     disable)           [[ -n "$slug" ]] || die "slug required"; id_disable "$slug" ;;
     unregister)        [[ -n "$slug" ]] || die "slug required"; id_unregister "$slug" ;;
     mode)              [[ -n "$slug" && -n "${3:-}" ]] || die "usage: identity.sh mode <slug> <local|both|oidc_only>"; id_mode "$slug" "$3" ;;
-    rotate-breakglass) [[ -n "$slug" ]] || die "slug required"; _id_require_target "$slug"; _id_breakglass "$slug" rotate || die "break-glass rotation failed for ${slug}; the stored password was NOT changed. Diagnose: sudo vibe identity breakglass-status ${slug}" ;;
+    rotate-breakglass) [[ -n "$slug" ]] || die "slug required"; _id_require_target "$slug"
+                       _id_breakglass_provided "$slug" || die "${slug} does not provide a break-glass account (by design, per its manifest); there is nothing to rotate." "It keeps its own sign-in as the backup to single sign-on."
+                       _id_breakglass "$slug" rotate || die "break-glass rotation failed for ${slug}; the stored password was NOT changed. Diagnose: sudo vibe identity breakglass-status ${slug}" ;;
     breakglass-status) [[ -n "$slug" ]] || die "slug required"; _id_require_target "$slug"; id_breakglass_status "$slug" ;;
     access)            [[ -n "$slug" ]] || die "slug required"; id_access "$slug" "${3:-}" "${4:-none}" ;;
     setup-token)       id_setup_token ;;

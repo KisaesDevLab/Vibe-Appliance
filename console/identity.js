@@ -185,7 +185,9 @@ module.exports = function registerIdentityRoutes(app, deps) {
 
   async function statusFor(m, enabled) {
     const slug = m.slug;
-    const r = await runIdentity(['status', slug], 'sso-status', { slug });
+    // --no-verify: the list stays fast; break-glass verification (a docker
+    // exec per app) loads lazily from GET …/breakglass.
+    const r = await runIdentity(['status', slug, '--no-verify'], 'sso-status', { slug });
     const parsed = r.code === 0 ? parseJsonOutput(r.stdout) : null;
     const declared = isSsoCapable(m);
     const base = {
@@ -201,6 +203,9 @@ module.exports = function registerIdentityRoutes(app, deps) {
       // What the operator types at the product's /login/local page. Products
       // that validate the field as an email name the full address.
       breakglassIdentifier: (m.sso && m.sso.breakglassIdentifier) || 'vibe-breakglass',
+      // false when the product has no break-glass account by design (MyBooks):
+      // shown as "not provided", never as a failure; oidc_only stays refused.
+      breakglassProvided: !(m.sso && m.sso.breakglassProvided === false),
     };
     if (!parsed) {
       return {

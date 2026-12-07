@@ -136,19 +136,25 @@
     // password still signs in.
     const bg = _bg.get(a.slug);
     let bgPill;
+    const bgNotProvided = a.breakglassProvided === false || (bg && bg.provided === false);
     if (!a.registered) bgPill = '';
-    else if (!bg || bg.loading) bgPill = '<span class="badge badge--muted">break-glass: checking…</span>';
+    else if (bgNotProvided) {
+      bgPill = '<span class="badge badge--muted" title="' + esc((bg && bg.problems && bg.problems[0]) ||
+        'This app has no break-glass account by design: it keeps its own sign-in as the backup to single sign-on, so OIDC-only is not offered.') +
+        '">break-glass: not provided</span>';
+    } else if (!bg || bg.loading) bgPill = '<span class="badge badge--muted">break-glass: checking…</span>';
     else if (bg.error) bgPill = '<span class="badge badge--warn" title="' + esc(bg.error) + '">break-glass: unknown</span>';
-    else if (bg.ok) {
-      bgPill = '<span class="badge badge--good" title="' + esc(bg.passwordChecked
-        ? 'The product confirms the account is an active admin and the stored password signs in.'
-        : 'The product confirms the account is an active admin. This app version cannot verify the stored password; test the sign-in after any database restore.') +
-        '">break-glass verified</span>';
+    else if (bg.ok && bg.passwordChecked) {
+      bgPill = '<span class="badge badge--good" title="The product confirms the account is an active admin and the stored password signs in.">break-glass verified</span>';
+    } else if (bg.ok) {
+      // Ready, but the stored password was not proven: an adapter without
+      // verifyLocalPassword, or the verify command did not answer.
+      bgPill = '<span class="badge badge--warn" title="The product confirms the account is an active admin, but the stored password could not be checked (this app version cannot verify it, or the check did not answer). Test the sign-in at /login/local after any database restore.">break-glass: password unverified</span>';
     } else {
       bgPill = '<span class="badge badge--bad" title="' + esc((bg.problems || []).join(' • ')) + '">break-glass NOT ready</span>';
     }
-    const bgBlocksOidcOnly = !a.breakglass || (bg && !bg.loading && !bg.error && bg.ok === false);
-    const bgProblems = (bg && !bg.loading && !bg.error && bg.ok === false)
+    const bgBlocksOidcOnly = bgNotProvided || !a.breakglass || (bg && !bg.loading && !bg.error && bg.ok === false);
+    const bgProblems = (!bgNotProvided && bg && !bg.loading && !bg.error && bg.ok === false)
       ? '<div class="small" style="margin:0.5rem 0 0;padding:0.5rem 0.6rem;border-left:3px solid #dc2626">' +
           '<strong>Break-glass is not ready</strong> — if single sign-on goes down, nobody can get into ' + esc(a.displayName) + ' in OIDC-only mode.' +
           '<ul style="margin:0.3rem 0 0 1rem;padding:0">' + (bg.problems || []).map(p => '<li>' + esc(p) + '</li>').join('') + '</ul>' +
@@ -223,11 +229,12 @@
               '<button class="btn btn--ghost" type="button" data-id-action="access" data-slug="' + esc(a.slug) + '"' +
                 (disableAll || !brokerReady || !acc || acc.loading || acc.error ? ' disabled' : '') + '>' +
                 (busy === 'access' ? 'Applying…' : 'Apply access') + '</button>' +
-              '<button class="btn btn--ghost" type="button" data-id-action="bgcheck" data-slug="' + esc(a.slug) + '"' +
-                (disableAll ? ' disabled' : '') + ' title="Ask the app again whether its break-glass account is usable">Re-check break-glass</button>' +
-              '<button class="btn btn--ghost" type="button" data-id-action="rotate-breakglass" data-slug="' + esc(a.slug) + '"' +
-                (disableAll ? ' disabled' : '') + '>' +
-                (busy === 'rotate-breakglass' ? 'Working…' : 'New break-glass password') + '</button>' +
+              (bgNotProvided ? '' :
+                '<button class="btn btn--ghost" type="button" data-id-action="bgcheck" data-slug="' + esc(a.slug) + '"' +
+                  (disableAll ? ' disabled' : '') + ' title="Ask the app again whether its break-glass account is usable">Re-check break-glass</button>' +
+                '<button class="btn btn--ghost" type="button" data-id-action="rotate-breakglass" data-slug="' + esc(a.slug) + '"' +
+                  (disableAll ? ' disabled' : '') + '>' +
+                  (busy === 'rotate-breakglass' ? 'Working…' : 'New break-glass password') + '</button>') +
             '</div>'
           : '') +
         (out != null

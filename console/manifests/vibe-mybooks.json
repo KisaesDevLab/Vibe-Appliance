@@ -42,6 +42,7 @@
     "publicPaths": [],
     "edgeGate": false,
     "internalUrl": "http://vibe-mybooks-api:3001",
+    "breakglassProvided": false,
     "breakglassService": "vibe-mybooks-api",
     "breakglassCommand": ["node", "packages/sso/bin/breakglass.mjs", "breakglass", "ensure", "--json"],
     "recreate": ["vibe-mybooks-api"]

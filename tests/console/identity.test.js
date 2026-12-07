@@ -18,7 +18,7 @@ const SLUG_RE = /^[a-z][a-z0-9-]+$/;
 const MANIFESTS = {
   'vibe-auth': { slug: 'vibe-auth', displayName: 'Vibe Auth', provides: ['identity'], sso: { capable: false } },
   'vibe-tb':   { slug: 'vibe-tb', displayName: 'Trial Balance', sso: { capable: true, breakglassService: 'vibe-tb-api' } },
-  'vibe-1040': { slug: 'vibe-1040', displayName: 'Vibe 1040', sso: { capable: true, edgeGate: true } },
+  'vibe-1040': { slug: 'vibe-1040', displayName: 'Vibe 1040', sso: { capable: true, edgeGate: true, breakglassProvided: false } },
   'vibe-plain': { slug: 'vibe-plain', displayName: 'Plain' },
   // Routed but without an sso block — the shape of a product whose
   // vendored manifest predates its SSO support.
@@ -155,6 +155,13 @@ test('GET /api/v1/identity aggregates sso-capable apps and the broker', async ()
   assert.equal(t1040.registered, false);
   assert.match(t1040.error, /env file missing/);
   assert.equal(t1040.edgeGate, true);
+  // D33: the manifest's "no break-glass by design" reaches the panel; absent means provided.
+  assert.equal(t1040.breakglassProvided, false);
+  assert.equal(tb.breakglassProvided, true);
+  // The list never docker-execs into products: verification loads lazily (GET …/breakglass).
+  for (const c of spawnScript.calls.filter(c => c[1] === 'status' && c[2] !== 'vibe-auth')) {
+    assert.equal(c[3], '--no-verify', 'status ' + c[2] + ' must skip break-glass verification');
+  }
 
   assert.equal(b.vibeAuth.installed, true);
   assert.equal(b.vibeAuth.slug, 'vibe-auth');
