@@ -178,7 +178,7 @@ printf '{"run_id":"r2","state":"success","phase":"done","message":"Updated succe
 `);
   fs.writeFileSync(path.join(logs, 'self-update.status.json'), '{"run_id":"r1","state":"success","phase":"done"}');
   const r = spawnSync('bash', [path.join(fx.app, 'lib', 'self-update-launch.sh')], {
-    env: env(fx, { VIBE_LOG_DIR: logs, VIBE_SELF_UPDATE_POLL_S: '1', VIBE_SELF_UPDATE_ALLOW_USER: '1', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }),
+    env: env(fx, { VIBE_LOG_DIR: logs, VIBE_SELF_UPDATE_POLL_S: '1', VIBE_SELF_UPDATE_ALLOW_USER: '1', VIBE_SELF_UPDATE_NO_SYSTEMD: '1' }),
     encoding: 'utf8', timeout: 60000,
   });
   assert.equal(r.status, 0, r.stdout + r.stderr);

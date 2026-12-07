@@ -15,6 +15,8 @@
 # Idempotency: self-update.sh holds its own lock, so a second start while
 #   one runs is refused by it; this script also notices a run in progress
 #   and follows that one instead of starting another.
+# Test hooks: VIBE_SELF_UPDATE_ALLOW_USER=1 (skip the root check),
+#   VIBE_SELF_UPDATE_NO_SYSTEMD=1 (use the setsid fallback).
 # Reverse: the status file's rollback_cmd (printed on failure and by
 #   --status).
 
@@ -67,7 +69,7 @@ _print_status() {
 _launch() {
   [[ -f "$SCRIPT" ]] || { echo "ERROR: $SCRIPT is missing. Fix: sudo vibe bootstrap" >&2; return 1; }
   mkdir -p "$LOG_DIR"
-  if command -v systemd-run >/dev/null 2>&1; then
+  if [[ "${VIBE_SELF_UPDATE_NO_SYSTEMD:-}" != 1 ]] && command -v systemd-run >/dev/null 2>&1; then
     systemd-run --quiet --collect --unit="vibe-self-update-$(date +%s)" \
       --setenv="VIBE_DIR=${VIBE_DIR}" --setenv="APPLIANCE_DIR=${APPLIANCE_DIR}" \
       --setenv=HOME=/root --property=StandardInput=null \
