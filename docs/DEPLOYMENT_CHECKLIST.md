@@ -26,8 +26,8 @@ Everything here is doable by one operator with a droplet, a domain, and
       **Zone:DNS:Edit** only, plus the custom Caddy build (see PLAN §4.1).
 - [ ] Confirm the app images you plan to enable are published (they are —
       see §8 image-availability table; `vibe-1099`'s three images published
-      2026-07-28). **`vibe-1099` needs image ≥ v0.1.1** — v0.1.0 refuses the
-      plain-http base URLs LAN/Tailscale modes render; v0.1.1 ships
+      2026-07-28). **`vibe-1099` needs image ≥ 0.1.1** (the GHCR tag has no "v") — 0.1.0 refuses the
+      plain-http base URLs LAN/Tailscale modes render; 0.1.1 ships
       `ALLOW_HTTP_BASE_URLS` (the appliance env template sets it), verified
       working in LAN mode on a live appliance. Its first-login bootstrap
       needs the release containing upstream PR #5 — on older images the
@@ -160,7 +160,7 @@ GHCR and update-ready (audited 2026-07-24):
 | vibe-tax-research | vibe-tax-api | vibe-tax-web | — | ✅ |
 | vibe-calculators | vibe-calculators-server | vibe-calculators-client | — | ✅ |
 | vibe-tx-converter | vibe-tx-converter | — | — | ✅ |
-| vibe-1099 | vibe1099-app | vibe1099-web | render | ✅ (2026-07-28; use ≥ v0.1.1 — see Known blockers) |
+| vibe-1099 | vibe1099-app | vibe1099-web | render | ✅ (2026-07-28; use ≥ 0.1.1 — see Known blockers) |
 | vibe-1040 | vibe-1040 | — | sidecar | ✅ (v0.0.1, 2026-08-26) |
 | vibe-ai-router | vibe-ai-router | — | — | ✅ |
 | vibe-printer | vibe-printer | — | — | ✅ (v0.1.0) |
@@ -280,6 +280,11 @@ customer gets is whatever the last Vibe-Backup release published.
 
 - [ ] §1–§9 and §10.1–§10.5 ticked, or each gap written down as a known
       limitation in `docs/RELEASE_v1.md`.
+- [ ] Bump `"version"` in `console/package.json` to the release number
+      (`0.5.0`) in its own `chore(release): v0.5.0` commit on main, the
+      way v0.4.0 was done (`git show 8d55d36 --stat`). There is no
+      committed `console/package-lock.json` (it is gitignored), so
+      package.json is the only file to change.
 - [ ] `git tag -a v0.5.0` on main and push the tag. (If PR #24, the public
       release channel, has merged by then, follow `docs/RELEASING.md`
       instead; releases must be signed before the repo goes private.)
@@ -288,9 +293,9 @@ customer gets is whatever the last Vibe-Backup release published.
 
 ## Known blockers & gotchas (from the 2026-07-24 pre-deploy audit)
 
-- **`vibe-1099` needs image ≥ v0.1.1** (images published 2026-07-28; v0.1.0
+- **`vibe-1099` needs image ≥ 0.1.1** (GHCR tag, no "v"; images published 2026-07-28; 0.1.0
   crash-loops on the plain-http base URLs LAN/Tailscale modes render —
-  fixed by `ALLOW_HTTP_BASE_URLS` in v0.1.1, which the appliance env
+  fixed by `ALLOW_HTTP_BASE_URLS` in 0.1.1, which the appliance env
   template sets; LAN mode verified live on :5176 the same day). Routing
   mode doesn't matter: the manifest's `rootServedOnly` serves it at
   `1099.<domain>` in both domain modes. **First login needs the release

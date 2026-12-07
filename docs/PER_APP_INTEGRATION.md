@@ -44,7 +44,6 @@ must satisfy. Pull the shape from there:
 | `KisaesDevLab/Vibe-MyBooks`         | [`console/manifests/vibe-mybooks.json`](../console/manifests/vibe-mybooks.json) |
 | `KisaesDevLab/Vibe-Tax-Research-Chat` | [`console/manifests/vibe-tax-research.json`](../console/manifests/vibe-tax-research.json) |
 | `KisaesDevLab/Vibe-Payroll-Time`    | [`console/manifests/vibe-payroll.json`](../console/manifests/vibe-payroll.json) |
-| `KisaesDevLab/Vibe-Connect`         | [`console/manifests/vibe-connect.json`](../console/manifests/vibe-connect.json) (ELv2 relicensing landed — the `_pending/` staging path in [`docs/CONNECT_BLOCKED.md`](CONNECT_BLOCKED.md) is historical) |
 | `KisaesDevLab/Vibe-Calculators`     | [`console/manifests/vibe-calculators.json`](../console/manifests/vibe-calculators.json) |
 | `KisaesDevLab/Vibe-Transaction-Convertor` | [`console/manifests/vibe-tx-converter.json`](../console/manifests/vibe-tx-converter.json) |
 | `KisaesDevLab/Vibe-1099`            | [`console/manifests/vibe-1099.json`](../console/manifests/vibe-1099.json) |
@@ -70,11 +69,3 @@ If you don't want to wait 10 minutes:
 sudo docker restart vibe-console
 ```
 forces a fresh pre-warm.
-
-## Vibe-Connect license blocker
-
-Vibe-Connect's README currently reads "Proprietary, internal use" with
-no `LICENSE` file. Including its image in the appliance under that
-wording would distribute proprietary code under an open license. The
-fix is a one-PR change to switch to ELv2 and add a `LICENSE` file —
-[`docs/CONNECT_BLOCKED.md`](CONNECT_BLOCKED.md) has the full procedure.

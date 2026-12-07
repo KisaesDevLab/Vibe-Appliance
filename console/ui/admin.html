@@ -423,13 +423,13 @@
               <ul>
                 <li>Click <em>Set up Cloudflare Tunnel</em>. The wizard verifies that your domain is on Cloudflare nameservers (DoH lookup) and prompts for the API token.</li>
                 <li>Paste the token, click <em>Verify and continue</em>. The wizard auto-fills your account ID, zone ID, and tunnel name.</li>
-                <li>Tick each app you want published under <em>Apps to publish</em>. The wizard shows the FQDN preview (e.g. <span class="mono">connect.firm.com</span>) so you see exactly what&rsquo;s about to go public.</li>
+                <li>Tick each app you want published under <em>Apps to publish</em>. The wizard shows the FQDN preview (e.g. <span class="mono">tb.firm.com</span>) so you see exactly what&rsquo;s about to go public.</li>
                 <li>Click <em>Provision tunnel</em>. ~15&ndash;30 seconds; the wizard surfaces the script&rsquo;s output if anything fails.</li>
               </ul>
             </li>
 
             <li><strong>Verify from outside your LAN</strong> (cellular tether is easiest):
-              <pre class="app-card__output" style="max-height:none;margin:0.4rem 0;">curl -sI https://connect.yourdomain.com/</pre>
+              <pre class="app-card__output" style="max-height:none;margin:0.4rem 0;">curl -sI https://tb.yourdomain.com/</pre>
               200 / 302 / 401 responses mean the tunnel is working. Connection refused or timeout means the connector isn&rsquo;t connected &mdash; check the container logs:
               <pre class="app-card__output" style="max-height:none;margin:0.4rem 0;">sudo docker logs vibe-cloudflared --tail 30</pre>
               Note: <span class="mono">https://yourdomain.com/admin</span> will <strong>not</strong> load over the tunnel &mdash; that&rsquo;s by design. Use Tailscale or your LAN to reach the admin UI.

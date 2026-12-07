@@ -1,7 +1,7 @@
 # Install the Vibe Appliance
 
 The Vibe Appliance is a single Linux server that runs your firm's
-Vibe stack — Trial Balance, MyBooks, Connect, Tax-Research, Payroll &
+Vibe stack — Trial Balance, MyBooks, 1040, Tax-Research, Payroll &
 Time, Transactions Converter, Calculators, 1099, and the AI Router —
 plus the supporting infrastructure (database, cache, TLS, backup,
 monitoring).
@@ -152,7 +152,7 @@ Settings → AI, so it costs you API credit rather than server RAM.
 | --- | --- | --- |
 | `s-1vcpu-2gb` | $12 | Pre-flight passes; fine for the appliance plus 2–3 apps. Tight with all eight. |
 | **`s-2vcpu-4gb`** | **$24** | **All eight apps with headroom. Recommended default.** |
-| `s-4vcpu-8gb` (Premium) | ~$56 | Multi-user shop with heavy concurrent TB / MyBooks / Connect traffic. |
+| `s-4vcpu-8gb` (Premium) | ~$56 | Multi-user shop with heavy concurrent TB / MyBooks / 1040 traffic. |
 
 Idle component breakdown for the recommended tier (rough): infra
 (Caddy, Postgres, Redis, console, Portainer, Duplicati, emergency
@@ -836,7 +836,7 @@ sharing those names with the first.
 
 - An appliance that already had a label of its own before this rule
   keeps `cockpit`, `portainer` and `backup` until its label is changed.
-- App hosts (`client.firm.com`, `1040.firm.com`) do not follow the
+- App hosts (`files.firm.com`, `1040.firm.com`) do not follow the
   label. For those use `--host-tag` or the app's own Subdomain setting;
   a hostname tag is still the way to rename every host at once.
 - The admin tools are never published through the Cloudflare Tunnel.
@@ -850,7 +850,7 @@ In the default layout (single host) you don't: enabling an app from the
 admin **Apps** tab is the whole flow, and it appears at
 `https://vibe.firm.com/<app>/` (e.g. `/tb/`) immediately. A few apps
 cannot be served under a path and get their own hostname automatically
-(`1040.firm.com`, `client.firm.com` for Connect's client portal); if the
+(`1040.firm.com`, `files.firm.com` for Vibe Portal); if the
 Cloudflare Tunnel is on, click **Re-provision** on its card after
 enabling one. To give every app its own hostname, set **App routing
 layout** to *Subdomain per app* under Configuration → Network.

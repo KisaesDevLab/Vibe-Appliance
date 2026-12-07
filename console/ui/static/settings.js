@@ -2095,8 +2095,8 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
   const _MODE_SWITCH_COPY = {
     'lan->domain':       "Apps will become reachable at https://<app>.{domain}. Requires ports 80 + 443 reachable from the public internet for Let's Encrypt cert issuance. Continue?",
     'lan->tailscale':    'Apps will be reachable only via https://<host>.<tailnet>.ts.net/<app>. Clients without Tailscale lose access. The public landing page stays on the LAN. Continue?',
-    'domain->lan':       "Public domain access stops. Apps reachable only on LAN IP. Connect's client portal breaks for non-LAN clients. The Let's Encrypt certs go stale (harmless). Continue?",
-    'domain->tailscale': "Public domain access stops. Apps reachable only via the tailnet. Connect's client portal breaks for non-Tailscale clients. Continue?",
+    'domain->lan':       "Public domain access stops. Apps reachable only on LAN IP. Client-facing app pages stop working for clients outside the LAN. The Let's Encrypt certs go stale (harmless). Continue?",
+    'domain->tailscale': "Public domain access stops. Apps reachable only via the tailnet. Client-facing app pages stop working for clients not on Tailscale. Continue?",
     'tailscale->lan':    'Tailnet URLs continue to work as long as Tailscale stays connected, but Caddy stops listening on :443. Apps reachable on the LAN IP. Continue?',
     'tailscale->domain': "Apps will become reachable at https://<app>.{domain}. Requires ports 80 + 443 reachable for cert issuance. Tailnet URLs continue to work in parallel. Continue?",
     'domain->domain':    "This changes the appliance's public hostnames (main host: https://{host}.{domain}). Every enabled app is re-rendered and restarted, and the Cloudflare Tunnel is re-provisioned if it is on. Old bookmarks and links stop working. Continue?",
