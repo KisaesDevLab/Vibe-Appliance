@@ -2499,7 +2499,7 @@ app.post('/api/v1/disable/:slug', requireAdmin, testRateLimit, async (req, res) 
 // <slug> [arg]` with an argv array, tracked children, per-slug locks.
 require('./identity')(app, {
   requireAdmin, testRateLimit, MANIFESTS, APPLIANCE_DIR, VIBE_DIR, SLUG_RE, log, trim,
-  acquireSlugLock, releaseSlugLock, globalOp, readState,
+  acquireSlugLock, releaseSlugLock, globalOp, tryGlobalLock, readState,
   spawnScript: (argv) => trackChild(spawn('/bin/bash', argv, {
     env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -7154,6 +7154,17 @@ function acquireGlobalLock(action, res) {
   return true;
 }
 function releaseGlobalLock() { GLOBAL_LOCK = null; }
+
+// Res-less form for background work started by the console itself (the
+// Vibe Auth firm-name sync in identity.js): take the global lock only when
+// nothing else runs. Returns an ownership-checked release function, or
+// null when busy; the caller tries again later rather than queueing.
+function tryGlobalLock(action) {
+  if (globalLockHeld() || selfUpdateRunning() || SLUG_LOCKS.size) return null;
+  const mine = { action, since: Date.now() };
+  GLOBAL_LOCK = mine;
+  return () => { if (GLOBAL_LOCK === mine) releaseGlobalLock(); };
+}
 
 // Express middleware form: hold the global lock for the request's
 // lifetime. Release policy, in full (the inline comments below match):

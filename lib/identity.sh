@@ -26,6 +26,7 @@
 #   identity.sh address-drift            → JSON: did the host's LAN address change under the rendered URLs?
 #   identity.sh reapply-address          → re-render + re-register vibe-auth and every registered product at the current address
 #   identity.sh register-all             → every enabled sso.capable product (run after enabling vibe-auth)
+#   identity.sh sync-idp-name            → every registered product's sign-in label to the firm name (after the setup wizard)
 #   identity.sh disable-all              → every registered product back to local (run before disabling vibe-auth)
 #   identity.sh portal-gate <status|on|off|access [open|restricted] [everyone|none]>
 #                                        → the client portal's sign-in gate (LANDING_REQUIRE_VIBE_AUTH; see below)
@@ -1345,6 +1346,77 @@ id_rebase() {
   _id_portal_converge || true
 }
 
+# Bring every registered product's sign-in button label up to the firm name.
+#
+# The label is VIBE_OIDC_IDP_NAME in the broker's registration block ("Sign
+# in with <name>"). `vibe enable vibe-auth` registers every enabled product
+# (register-all) before anyone has run the Vibe Auth setup wizard, so they
+# all got the broker's default, "Vibe Auth"; the firm name the wizard sets
+# reached a product only at its next `vibe identity register`.
+#
+# Per registered product (client id in its env): GET /registrations/<slug>
+# (no ?reveal, so no secret travels and nothing rotates), and if the broker's
+# VIBE_OIDC_IDP_NAME differs from the env file, write just that key and
+# recreate the product. Skipped: a failed GET, an empty name, a broker client
+# id that is not the one in the env file (that product needs a register, not
+# this), and an operator-owned VIBE_OIDC_IDP_NAME. Idempotent and cheap when
+# nothing changed: no write, no recreate.
+#
+# The broker answers /health 200 only after its bootstrap has loaded the
+# firm name from its database (Vibe-Auth packages/broker/src/server.ts), so
+# a restarting broker can never hand back the default and flap every
+# product to "Vibe Auth"; not ready = nothing done ("ready": false).
+#
+# Run by the console once Vibe Auth reports setup done (console/identity.js),
+# or by hand: sudo vibe identity sync-idp-name. Prints one JSON line,
+# {"ready":bool,"updated":[...],"unchanged":[...],"skipped":[...],"failed":[...]};
+# exits 1 when a product failed (the rest are still done).
+id_sync_idp_name() {
+  local updated=() unchanged=() skipped=() failed=()
+  local slug env have resp want rid owned
+  if ! _id_va_enabled || ! _id_va_healthy; then
+    printf '{"ready": false, "updated": [], "unchanged": [], "skipped": [], "failed": []}\n'
+    return 0
+  fi
+  for slug in $(_id_enabled_sso_slugs); do
+    env="${VIBE_ENV_DIR}/${slug}.env"
+    have="$(_extract_env_value "$env" VIBE_OIDC_CLIENT_ID)"
+    [[ -n "$have" ]] || continue
+    if ! resp="$(_id_api GET "/registrations/${slug}" '' 2>/dev/null)"; then
+      log_warn "${slug}: could not read its registration from vibe-auth; sign-in label not checked. Fix: sudo vibe identity register ${slug}" slug="$slug"
+      failed+=("$slug"); continue
+    fi
+    # \x1f, not a tab: a tab is IFS whitespace, so an empty client id would
+    # collapse and shift the name into it.
+    IFS=$'\x1f' read -r rid want < <(python3 -c 'import json,sys
+d = json.loads(sys.stdin.read() or "{}")
+name = " ".join(str((d.get("env") or {}).get("VIBE_OIDC_IDP_NAME") or "").split())
+print((d.get("registration") or {}).get("clientId") or "", name, sep="\x1f")' <<< "$resp" 2>/dev/null || printf '\x1f\n')
+    owned="$(_id_operator_keys "$slug")"
+    if [[ -z "$want" || "$rid" != "$have" ]] || grep -qxF -- VIBE_OIDC_IDP_NAME <<< "$owned"; then
+      skipped+=("$slug"); continue
+    fi
+    if [[ "$(_extract_env_value "$env" VIBE_OIDC_IDP_NAME)" == "$want" ]]; then
+      unchanged+=("$slug"); continue
+    fi
+    secrets_set_kv_per_app "$slug" VIBE_OIDC_IDP_NAME "$want"
+    log_step "${slug}: sign-in label is now \"${want}\"; recreating" slug="$slug"
+    # Subshell: _id_recreate reports failure through die (exit 1).
+    if ( _id_recreate "$slug" ); then
+      updated+=("$slug")
+    else
+      log_warn "${slug}: new sign-in label written but the recreate failed. Fix: sudo vibe identity register ${slug}" slug="$slug"
+      failed+=("$slug")
+    fi
+  done
+  printf '{"ready": true, "updated": %s, "unchanged": %s, "skipped": %s, "failed": %s}\n' \
+    "$(_id_json_list ${updated[@]+"${updated[@]}"})" "$(_id_json_list ${unchanged[@]+"${unchanged[@]}"})" \
+    "$(_id_json_list ${skipped[@]+"${skipped[@]}"})" "$(_id_json_list ${failed[@]+"${failed[@]}"})"
+  (( ${#failed[@]} == 0 ))
+}
+
+_id_json_list() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+
 id_register_all() {
   _id_require_va
   local slug rc=0
@@ -1400,6 +1472,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     address-drift)     id_address_drift ;;
     reapply-address)   id_reapply_address ;;
     register-all)      id_register_all ;;
+    sync-idp-name)     id_sync_idp_name ;;
     disable-all)       id_disable_all ;;
     portal-gate)
       case "${2:-status}" in
@@ -1409,6 +1482,6 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         access) id_portal_gate_access "${3:-}" "${4:-none}" ;;
         *) die "usage: identity.sh portal-gate <status|on|off|access [open|restricted] [everyone|none]>" ;;
       esac ;;
-    *) die "usage: identity.sh <status|register|rotate|disable|unregister|mode|rotate-breakglass|breakglass-status|recheck-breakglass|breakglass-alerts|access|setup-token|rebase|address-drift|reapply-address|register-all|disable-all|portal-gate> [slug] [arg]" ;;
+    *) die "usage: identity.sh <status|register|rotate|disable|unregister|mode|rotate-breakglass|breakglass-status|recheck-breakglass|breakglass-alerts|access|setup-token|rebase|address-drift|reapply-address|register-all|sync-idp-name|disable-all|portal-gate> [slug] [arg]" ;;
   esac
 fi

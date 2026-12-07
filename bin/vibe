@@ -32,6 +32,8 @@ COMMANDS
                                access <slug> [open|restricted] [everyone|none],
                                setup-token, rebase, address-drift,
                                reapply-address, register-all, disable-all,
+                               sync-idp-name (every registered app's sign-in
+                               button to the firm name from the setup wizard),
                                portal-gate status|on|off|access (the client
                                portal's Vibe Auth sign-in).
   prune-orphans [--dry-run]    Remove containers no enabled app defines any
@@ -85,7 +87,7 @@ case "$cmd" in
     #   vibe identity recheck-breakglass [slug] | breakglass-alerts
     #   vibe identity access <slug> [open|restricted] [everyone|none]
     #   vibe identity setup-token | rebase | address-drift | reapply-address
-    #   vibe identity register-all | disable-all
+    #   vibe identity register-all | disable-all | sync-idp-name
     #   vibe identity portal-gate status|on|off|access [open|restricted] [everyone|none]
     exec /bin/bash "${APPLIANCE_DIR}/lib/identity.sh" "$@"
     ;;

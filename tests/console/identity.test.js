@@ -542,3 +542,96 @@ test('portal-gate status: a script failure is a 500 with the reason, not a crash
   assert.equal(res.statusCode, 500);
   assert.match(res.body.detail, /boom/);
 });
+
+// ----- firm name on every product's sign-in button -----------------------
+//
+// Once the broker reports its setup wizard done, GET /api/v1/identity starts
+// `identity.sh sync-idp-name` in the background, under the global lock, and
+// stops once it has converged.
+
+const settle = () => new Promise((r) => setTimeout(r, 20));
+const SYNC_BASE = {
+  'status vibe-auth': { stdout: statusJson({ slug: 'vibe-auth' }) },
+  'status vibe-tb':   { stdout: statusJson({ slug: 'vibe-tb', registered: true }) },
+  'status vibe-1040': { stdout: statusJson({ slug: 'vibe-1040' }) },
+};
+const syncCalls = (spawnScript) => spawnScript.calls.filter((c) => c[1] === 'sync-idp-name');
+
+function fakeLock({ busy = false } = {}) {
+  const lock = { busy, taken: [], released: 0 };
+  lock.fn = (action) => {
+    if (lock.busy) return null;
+    lock.taken.push(action);
+    return () => { lock.released += 1; };
+  };
+  return lock;
+}
+
+test('setup done: the firm-name sync runs once in the background, under the global lock', async () => {
+  const lock = fakeLock();
+  const { app, spawnScript } = setup({
+    ...SYNC_BASE,
+    'setup-token':   { stdout: JSON.stringify({ token: null, done: true, url: 'https://auth.example/admin' }) },
+    'sync-idp-name': { stdout: JSON.stringify({ ready: true, updated: ['vibe-tb'], unchanged: [], skipped: [], failed: [] }) },
+  }, { tryGlobalLock: lock.fn });
+  const res = await call(app, 'GET /api/v1/identity');
+  assert.equal(res.statusCode, 200, 'the panel answers without waiting on the sync');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 1);
+  assert.deepEqual(syncCalls(spawnScript)[0].slice(1), ['sync-idp-name']);
+  assert.equal(lock.taken.length, 1);
+  assert.equal(lock.released, 1, 'the lock is released when the script exits');
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 1, 'converged: later panel loads do not run it again');
+});
+
+test('setup not done: no firm-name sync (the broker still has its default name)', async () => {
+  const lock = fakeLock();
+  const { app, spawnScript } = setup({
+    ...SYNC_BASE,
+    'setup-token': { stdout: JSON.stringify({ token: 'tok', done: false, url: 'https://auth.example/setup' }) },
+  }, { tryGlobalLock: lock.fn });
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 0);
+  assert.equal(lock.taken.length, 0);
+});
+
+test('firm-name sync: a busy lock or a failed product means another try on the next panel load', async () => {
+  const lock = fakeLock({ busy: true });
+  const answers = {
+    ...SYNC_BASE,
+    'setup-token':   { stdout: JSON.stringify({ token: null, done: true }) },
+    'sync-idp-name': { code: 1, stdout: JSON.stringify({ ready: true, updated: [], unchanged: [], skipped: [], failed: ['vibe-tb'] }) },
+  };
+  const { app, spawnScript } = setup(answers, { tryGlobalLock: lock.fn });
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 0, 'busy: nothing spawned');
+  lock.busy = false;
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 1);
+  answers['sync-idp-name'] = { stdout: JSON.stringify({ ready: true, updated: ['vibe-tb'], unchanged: [], skipped: [], failed: [] }) };
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 2, 'a failure re-arms it');
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 2);
+  assert.equal(lock.released, 2);
+});
+
+test('firm-name sync never runs without a res-less lock, and server.js passes one', async () => {
+  const { app, spawnScript } = setup({
+    ...SYNC_BASE,
+    'setup-token': { stdout: JSON.stringify({ token: null, done: true }) },
+  });
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 0);
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', '..', 'console', 'server.js'), 'utf8');
+  assert.match(src, /require\('\.\/identity'\)\(app, \{[\s\S]*?tryGlobalLock[\s\S]*?\}\);/);
+  assert.match(src, /function tryGlobalLock\(action\) \{\n\s+if \(globalLockHeld\(\) \|\| selfUpdateRunning\(\) \|\| SLUG_LOCKS\.size\) return null;/);
+});
