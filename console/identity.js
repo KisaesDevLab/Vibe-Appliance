@@ -89,6 +89,10 @@ module.exports = function registerIdentityRoutes(app, deps) {
   // Per-slug lock helpers; when absent (unit tests) actions are unlocked.
   const acquireSlugLock = deps.acquireSlugLock || (() => true);
   const releaseSlugLock = deps.releaseSlugLock || (() => {});
+  // tryGlobalLock(action) -> release function, or null while anything else
+  // runs. The res-less form, for background work; without it (unit tests
+  // that do not pass one) the firm-name sync below never runs.
+  const tryGlobalLock = typeof deps.tryGlobalLock === 'function' ? deps.tryGlobalLock : null;
 
   // spawnScript(argv) -> ChildProcess. server.js passes a closure that
   // adds the console's env and child tracking; the default is the plain
@@ -144,6 +148,44 @@ module.exports = function registerIdentityRoutes(app, deps) {
       exit_code: r.code,
       stdout: trim(r.stdout),
       stderr: trim(r.stderr),
+    });
+  }
+
+  // ----- firm name on every product's sign-in button ---------------------
+  //
+  // Enabling vibe-auth registers every product before its setup wizard has
+  // run, so each one's button read "Sign in with Vibe Auth" until someone
+  // registered it again. Once the broker reports setup done, run
+  // `identity.sh sync-idp-name` in the background: it rewrites
+  // VIBE_OIDC_IDP_NAME and recreates only the products whose name differs
+  // (a broker GET per registered product otherwise). Single-flight, under
+  // the global lock like rebase (it recreates products one after another);
+  // when the lock is busy, the broker is not ready, or a product failed,
+  // the next panel load tries again. Once it has converged it stays quiet
+  // until the console restarts: the firm name is set by the wizard, once.
+  const idpSync = { running: false, converged: false };
+  function syncIdpNameInBackground() {
+    if (!tryGlobalLock || idpSync.running || idpSync.converged) return;
+    const release = tryGlobalLock('sso-idp-name');
+    if (!release) return;
+    idpSync.running = true;
+    runIdentity(['sync-idp-name'], 'sso-idp-name').then((r) => {
+      const out = r.code === 0 ? parseJsonOutput(r.stdout) : null;
+      if (out && out.ready === true && Array.isArray(out.failed) && out.failed.length === 0) {
+        idpSync.converged = true;
+        if (Array.isArray(out.updated) && out.updated.length) {
+          log('info', 'sign-in label updated to the firm name', { updated: out.updated });
+        }
+      } else if (!out || out.ready !== false) {
+        log('warn', 'firm-name sync incomplete; retrying on the next panel load', {
+          code: r.code, failed: out && out.failed, err: trim(r.stderr),
+        });
+      }
+    }).catch((err) => {
+      log('warn', 'firm-name sync threw', { err: err.message });
+    }).finally(() => {
+      idpSync.running = false;
+      release();
     });
   }
 
@@ -297,6 +339,8 @@ module.exports = function registerIdentityRoutes(app, deps) {
         if (!st.done && typeof st.token === 'string' && st.token) {
           vibeAuth.setupToken = st.token;
         }
+        // Fire-and-forget: this response never waits on a recreate.
+        if (st.done) syncIdpNameInBackground();
       } else {
         vibeAuth.error = vibeAuth.error
           || trim(r.stderr)
