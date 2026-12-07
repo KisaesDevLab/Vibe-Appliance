@@ -35,11 +35,20 @@ services:
         condition: service_healthy
     healthcheck:
       # Vibe-MyBooks's api responds at /health (not /api/v1/health) on 3001.
+      # A cold first boot runs every migration before /health answers, and
+      # on a loaded box that took longer than the old 30 s + 12 x 10 s:
+      # docker marked the api unhealthy, the web tier's depends_on failed
+      # `compose up`, and the enable died although the api came up moments
+      # later. start_period + retries x interval (120 + 20 x 10 = 320 s)
+      # must cover the manifest's health_timeout_s (300); see
+      # tests/manifests/validate-manifests.test.js. A probe that passes
+      # inside start_period still marks it healthy at once, so a fast boot
+      # is not slowed down.
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/health || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 12
-      start_period: 30s
+      retries: 20
+      start_period: 120s
 
   vibe-mybooks-web:
     image: ghcr.io/kisaesdevlab/vibe-mybooks-web:${APP_TAG:-latest}

@@ -311,6 +311,67 @@ test('health_extra entries are well-formed and name a service the overlay declar
   }
 });
 
+// Seconds in a compose duration ("30s", "2m", "500ms"); NaN when unparsable.
+function composeSeconds(v) {
+  const m = /^(\d+)(ms|s|m|h)?$/.exec(String(v).trim());
+  if (!m) return NaN;
+  return Number(m[1]) * { ms: 0.001, s: 1, m: 60, h: 3600 }[m[2] || 's'];
+}
+
+// The text of one service block in an overlay (2-space-indented key), or null.
+function overlayService(overlay, name) {
+  const m = new RegExp(`^  ${name.replace(/\./g, '\\.')}:\\s*$`, 'm').exec(overlay);
+  if (!m) return null;
+  const rest = overlay.slice(m.index + m[0].length);
+  const end = rest.search(/^ {0,2}[a-z0-9][a-z0-9_.-]*:\s*$/m);
+  return end < 0 ? rest : rest.slice(0, end);
+}
+
+test('a health upstream another service waits on stays "starting" for the whole manifest wait', () => {
+  // `compose up -d` blocks on depends_on: service_healthy and FAILS once
+  // docker marks the dependency unhealthy (start_period + retries x
+  // interval). When that is shorter than health_timeout_s, the enable dies
+  // in compose before the manifest wait has had its time: Vibe MyBooks's
+  // api, migrating on a loaded box, was marked unhealthy at 150 s and the
+  // enable failed although /health answered shortly after.
+  const root = path.join(__dirname, '..', '..');
+  for (const { file, data } of applianceManifests()) {
+    const r = data.routing || {};
+    const up = ((r.matchers && r.matchers[0]) ? r.matchers[0].upstream : r.default_upstream || '').split(':')[0];
+    const overlayPath = path.join(root, 'apps', `${data.slug}.yml`);
+    if (!up || !fs.existsSync(overlayPath)) continue;
+    const overlay = fs.readFileSync(overlayPath, 'utf8');
+    if (!new RegExp(`^\\s+${up.replace(/\./g, '\\.')}:\\s*\\n\\s+condition:\\s*service_healthy`, 'm').test(overlay)) continue;
+    const body = overlayService(overlay, up);
+    assert.ok(body, `${file}: health upstream ${up} is not a service of apps/${data.slug}.yml`);
+    const hc = /^ {4}healthcheck:\s*\n((?: {6,}.*\n?)+)/m.exec(body);
+    if (!hc) continue; // no healthcheck: healthy as soon as it runs
+    const get = (k, def) => { const m = new RegExp(`^\\s+${k}:\\s*(\\S+)`, 'm').exec(hc[1]); return m ? m[1] : def; };
+    const windowS = composeSeconds(get('start_period', '0s')) + composeSeconds(get('interval', '30s')) * Number(get('retries', '3'));
+    const waitS = data.health_timeout_s || 120;
+    assert.ok(windowS >= waitS,
+      `${file}: ${up}'s healthcheck gives up after ${windowS}s (start_period + retries x interval) but the manifest waits ${waitS}s; raise start_period/retries in apps/${data.slug}.yml`);
+  }
+});
+
+test('Vibe MyBooks waits long enough for a first boot that runs its migrations', () => {
+  const m = manifests.find((x) => x.data.slug === 'vibe-mybooks');
+  assert.ok(m, 'vibe-mybooks manifest present');
+  assert.ok(m.data.health_timeout_s >= 300, 'health_timeout_s >= 300');
+});
+
+test('the identity recreate waits with the manifest health_timeout_s, like enable', () => {
+  // `vibe identity register|mode|rotate|disable` recreate the product and
+  // then wait for /health; a shorter wait than enable's died on a product
+  // still migrating and skipped the break-glass step after it.
+  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'identity.sh'), 'utf8');
+  const body = src.slice(src.indexOf('_id_recreate() {'), src.indexOf('\n}\n', src.indexOf('_id_recreate() {')));
+  assert.match(body, /m="\$\(_id_manifest "\$slug"\)"/);
+  assert.match(body, /_wait_for_app_health "\$slug" "\$m"/);
+  const en = fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'enable-app.sh'), 'utf8');
+  assert.match(en, /timeout_s="\$\(_manifest_field "\$manifest" 'data\.get\("health_timeout_s", 120\)'\)"/);
+});
+
 // Does a routing matcher path (Caddy syntax, as the renderers read it: an
 // exact path, or a `/prefix/*` wildcard) route request path `p`?
 function matcherCovers(matcherPath, p) {
