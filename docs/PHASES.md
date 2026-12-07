@@ -364,8 +364,8 @@ Cover the full verification matrix from the original design plan: settings save 
 **Test matrix.**
 | Host | Mode | Apps | Cert path |
 |---|---|---|---|
-| DO droplet `s-1vcpu-2gb`, Ubuntu 24.04 | domain | all 6 | Cloudflare DNS-01 |
-| Hetzner CX22, Ubuntu 24.04 | domain | 3 (TB, MyBooks, Connect) | HTTP-01 fallback |
+| DO droplet `s-1vcpu-2gb`, Ubuntu 24.04 | domain | all 15 Vibe apps | Cloudflare DNS-01 |
+| Hetzner CX22, Ubuntu 24.04 | domain | 3 (TB, MyBooks, Tax Research) | HTTP-01 fallback |
 | Bare-metal NUC or local VM, Ubuntu 24.04 | lan | 2 (TB, MyBooks) | none (HTTP) |
 
 **For each.**

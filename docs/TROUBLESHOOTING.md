@@ -235,7 +235,7 @@ hostname, which the tunnel already routes. But an app that needs its
 **own** hostname has no CNAME and no ingress rule until you re-provision:
 
 - `rootServedOnly` apps (their bundle can't live under a path prefix)
-- apps declaring extra `subdomains[]` (e.g. Connect's client portal)
+- apps declaring extra `subdomains[]` (e.g. Vibe Recap's client `watch` page)
 
 The Cloudflare Tunnel card flags this with "⚠ Re-provision needed", and
 `enable-app` logs the pending hostnames.
@@ -637,12 +637,12 @@ Race between the Caddy reload and the compose stop.
 
 ### Empty `/opt/vibe/data/apps/vibe-glm-ocr/cache/` after upgrade
 
-Pre-existing operators may notice this directory on their host. It was
-created by an earlier overlay that bind-mounted `/app/cache` into the
-container; the upstream image never wrote to it, so the directory is
-empty. The mount has been removed from `apps/vibe-glm-ocr.yml` because
-the upstream image bakes model weights into `/models/` at build time
-and uses no runtime cache.
+Operators who upgraded from an early release may notice this directory
+on their host. It was created by the old Vibe-GLM-OCR overlay, which
+bind-mounted `/app/cache` into the container; the upstream image never
+wrote to it, so the directory is empty. Vibe-GLM-OCR was removed from
+the appliance on 2026-07-24 (OCR now goes to Anthropic over the API),
+so nothing uses this directory any more.
 
 **Diagnose:** `sudo ls -la /opt/vibe/data/apps/vibe-glm-ocr/cache/` — if it's empty, this is the situation.
 **Fix (optional, cosmetic):** `sudo rm -rf /opt/vibe/data/apps/vibe-glm-ocr/cache`. The appliance does not auto-remove it because deleting under `/opt/vibe/data/` without explicit operator action is a precedent we don't want to set.
