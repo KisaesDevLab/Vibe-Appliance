@@ -26,12 +26,16 @@
 	# /update flow.
 
 	# Logging to stdout so `docker logs caddy` captures it. Format
-	# 'console' is human-readable; switch to 'json' if you want to feed
-	# Loki or similar.
-	log {
-		output stdout
-		format console
-	}
+	# 'console' is human-readable; switch the `wrap` to 'json' if you want
+	# to feed Loki or similar.
+	#
+	# This default logger also carries the handler-error lines (a 502 from
+	# a stopped app, say), and those include the request URI and headers.
+	# So it is rendered by the same helper as every site's access log (the
+	# renderer's access_log_lines): the query and fragment hold OIDC codes,
+	# magic-link tokens and SSO hand-off tokens, so only the path is kept,
+	# and the enabled apps' routing.logRedact headers are deleted.
+@VIBE_GLOBAL_LOG@
 
 @VIBE_GLOBAL_SNIPPET@
 }

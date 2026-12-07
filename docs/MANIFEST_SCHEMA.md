@@ -486,7 +486,7 @@ subdomain-per-app mode (root-served, no prefix).
 }
 ```
 
-Both apply to the app's **root-served** vhost only (`render_vhost`).
+`clientIpHeader` applies to the app's **root-served** vhost only (`render_vhost`).
 
 `clientIpHeader` names the header the app reads the visitor's address from
 (for per-address sign-in limits). Caddy overwrites it with the connecting
@@ -498,9 +498,16 @@ declares it must have **no** `emergencyPort`, because HAProxy proxies
 straight to the app and would pass a client's own header through. A test
 enforces this, and such an app is reachable in domain mode only.
 
-`logRedact` drops the listed query parameters and request headers from
-that vhost's access log (Caddy `format filter`), for values that carry
-client data such as file names.
+Every site's access log already keeps only the path of a URL: the query
+and fragment of the request URI, the `Referer` and the `Location` response
+header become `?[REDACTED]` / `#[REDACTED]` (OIDC codes, magic-link
+tokens, the SSO hand-off's `#sso_token=`), on all vhosts and for all apps,
+with no manifest key. `logRedact.headers` adds request headers to delete
+from the app's vhost logs (its root-served vhost, its extra subdomains,
+the shared single-host vhost, and the global log that carries error
+lines), for values that carry client data or credentials (file names,
+Payroll's kiosk tokens). `logRedact.query` is still accepted but has no effect: the
+whole query is already dropped, and Caddy takes one filter per field.
 
 ### `routing.mounts`
 

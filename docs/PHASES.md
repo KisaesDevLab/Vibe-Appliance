@@ -2796,3 +2796,30 @@ Append to this list as phases complete. Format:
   - **Verified.** Linux container: appliance suite 511/511; rollback command checked against a fake state.json.
   - **Not verified.** No fresh Ubuntu host; the retire step was tested with
     the real bootstrap functions against a fixture state.json only.
+- 2026-12-07: Caddy logs no longer record credentials carried in URLs.
+  - **Change.** Every site block the renderer emits (app, console,
+    single-host, extra-subdomain, infra and apex vhosts) logs through one
+    helper, `access_log_lines`, with a `format filter` that replaces the
+    query and fragment of `request>uri`, `request>headers>Referer` and
+    `resp_headers>Location` with `[REDACTED]`. The template's global log
+    is rendered by the same helper (with every enabled app's
+    `logRedact.headers`), because Caddy's handler error lines (a 502, say)
+    go there with the request URI and headers. Same approach as
+    Vibe-Payroll-Time 808218fc. Cookie, Set-Cookie and Authorization are
+    redacted by Caddy itself (no `log_credentials` is emitted).
+  - **`routing.logRedact`.** `headers` still emits deletes, now on the
+    app's extra subdomains, the shared single-host vhost and the global
+    log too. `vibe-payroll` now declares its kiosk credential headers
+    (`X-Kiosk-Device-Token`, `X-Kiosk-Employee-Session`). `query`
+    is accepted and ignored: Caddy takes one filter per field, and the
+    whole query is already gone. Schema left unchanged (the Sentinel
+    installer CI-checks it against `main`).
+  - **Verified.** `tests/routing/log-redact.test.js` renders the real
+    template and manifests in LAN, single-host and subdomain-per-app.
+    `caddy validate` on `caddy:2-alpine` (v2.11.9) passes for all three.
+    A live caddy:2-alpine container served `?code=`, `?token=`, a redirect
+    to `/#sso_token=`, a logout redirect with `id_token_hint`, a 502 with
+    `?code=`, Cookie / Authorization / Referer / Set-Cookie; `docker logs`
+    held no secret.
+  - **Not verified.** No fresh Ubuntu host. Lines logged before the update
+    stay in Docker's log for `vibe-caddy` (TROUBLESHOOTING.md, "Logs").

@@ -250,28 +250,46 @@ def client_ip_lines(manifest, indent):
     return out
 
 
-def access_log_lines(manifest, indent):
-    """The vhost's access log. `routing.logRedact` drops query parameters and
-    request headers that carry client data (file names, notes) from it."""
-    redact = (manifest.get("routing") or {}).get("logRedact") or {}
-    query = [q for q in (redact.get("query") or []) if re.match(r"^[A-Za-z0-9_.-]+$", q)]
-    headers = [h for h in (redact.get("headers") or []) if re.match(r"^[A-Za-z][A-Za-z0-9-]*$", h)]
-    i2, i3, i4, i5 = indent * 2, indent * 3, indent * 4, indent * 5
-    out = [f"{indent}log {{", f"{i2}output stdout"]
-    if not (query or headers):
-        out.append(f"{i2}format console")
-    else:
-        out.append(f"{i2}format filter {{")
-        out.append(f"{i3}wrap console")
-        out.append(f"{i3}fields {{")
-        if query:
-            out.append(f"{i4}request>uri query {{")
-            out.extend(f"{i5}delete {q}" for q in query)
-            out.append(f"{i4}}}")
-        out.extend(f"{i4}request>headers>{h} delete" for h in headers)
-        out.append(f"{i3}}}")
-        out.append(f"{i2}}}")
-    out.append(f"{indent}}}")
+# Access-log redaction, on every site block (access_log_lines). Query strings
+# and URL fragments carry credentials on this appliance's routes: OIDC
+# ?code=&state= on callbacks, id_token_hint on logout, magic-link and
+# password-reset ?token=, and the SSO hand-off redirect that puts access and
+# refresh tokens in a fragment (Location: /#sso_token=...&sso_refresh=...).
+# The filter keeps the path and replaces everything from the first ? or # with
+# [REDACTED], in the request URI, the Referer (the next request carries the
+# previous URL) and the Location response header; the same block is the
+# global (default) logger, which carries handler-error lines with the request
+# URI and headers. Caddy itself already writes Cookie, Set-Cookie,
+# Authorization and Proxy-Authorization as REDACTED unless a server sets
+# log_credentials, which this renderer never emits.
+# A field takes one filter, so the old per-key `query { delete k }` form of
+# routing.logRedact.query cannot sit beside this; stripping the whole query
+# covers it.
+LOG_URL_REDACT = 'regexp ([?#]).*$ "${1}[REDACTED]"'
+LOG_URL_FIELDS = ("request>uri", "request>headers>Referer", "resp_headers>Location")
+
+
+def redact_headers(manifests):
+    """routing.logRedact.headers of the given manifests, de-duplicated, in
+    order. Request headers that carry client data (file names, notes)."""
+    out = []
+    for manifest in manifests:
+        redact = (manifest.get("routing") or {}).get("logRedact") or {}
+        for h in redact.get("headers") or []:
+            if re.match(r"^[A-Za-z][A-Za-z0-9-]*$", h) and h not in out:
+                out.append(h)
+    return out
+
+
+def access_log_lines(indent, headers=()):
+    """A site block's access log: stdout, console format, with the URL
+    credentials filtered out (LOG_URL_REDACT) and `headers` deleted."""
+    i2, i3, i4 = indent * 2, indent * 3, indent * 4
+    out = [f"{indent}log {{", f"{i2}output stdout", f"{i2}format filter {{",
+           f"{i3}wrap console", f"{i3}fields {{"]
+    out.extend(f"{i4}{field} {LOG_URL_REDACT}" for field in LOG_URL_FIELDS)
+    out.extend(f"{i4}request>headers>{h} delete" for h in headers)
+    out += [f"{i3}}}", f"{i2}}}", f"{indent}}}"]
     return out
 
 
@@ -317,7 +335,7 @@ def render_vhost(slug, manifest, host, tls_internal=False):
     if tls_internal:
         lines.append("    tls internal")
     lines.append("    encode gzip zstd")
-    lines.extend(access_log_lines(manifest, "    "))
+    lines.extend(access_log_lines("    ", redact_headers([manifest])))
     lines.append("")
     client_ip = client_ip_lines(manifest, "    ")
     if client_ip:
@@ -473,10 +491,7 @@ def render_apex_vhost(apex_hosts, main_host="", tls_internal=False):
         f"{sites} {{\n"
         f"{tls_line}"
         f"    encode gzip zstd\n"
-        f"    log {{\n"
-        f"        output stdout\n"
-        f"        format console\n"
-        f"    }}\n"
+        + "\n".join(access_log_lines("    ")) + "\n"
         f"\n"
         f"    handle /caddy-health {{\n"
         f"        respond \"ok\" 200\n"
@@ -532,10 +547,7 @@ def render_domain_app_vhost(host, enabled, tls_internal=False):
     if tls_internal:
         lines.append("\ttls internal")
     lines.append("\tencode gzip zstd")
-    lines.append("\tlog {")
-    lines.append("\t\toutput stdout")
-    lines.append("\t\tformat console")
-    lines.append("\t}")
+    lines.extend(access_log_lines("\t", redact_headers(m for _s, m in enabled)))
     lines.append("")
     lines.append("\thandle /caddy-health {")
     lines.append("\t\trespond \"ok\" 200")
@@ -612,10 +624,7 @@ def render_console_host_vhost(host, tls_internal=False):
     if tls_internal:
         lines.append("    tls internal")
     lines.append("    encode gzip zstd")
-    lines.append("    log {")
-    lines.append("        output stdout")
-    lines.append("        format console")
-    lines.append("    }")
+    lines.extend(access_log_lines("    "))
     lines.append("")
     lines.append("    handle /caddy-health {")
     lines.append("        respond \"ok\" 200")
@@ -770,10 +779,7 @@ def render_extra_subdomain_vhosts(enabled, hosts, tls_internal=False):
             if tls_internal:
                 lines.append("    tls internal")
             lines.append("    encode gzip zstd")
-            lines.append("    log {")
-            lines.append("        output stdout")
-            lines.append("        format console")
-            lines.append("    }")
+            lines.extend(access_log_lines("    ", redact_headers([manifest])))
             lines.append("")
             # deny_paths is an app-level statement about what must not be
             # reachable from the edge, so it holds on secondary surfaces
@@ -820,10 +826,7 @@ def render_infra_vhost(svc, host, tls_internal=False):
     if tls_internal:
         lines.append("    tls internal")
     lines.append("    encode gzip zstd")
-    lines.append("    log {")
-    lines.append("        output stdout")
-    lines.append("        format console")
-    lines.append("    }")
+    lines.extend(access_log_lines("    "))
     lines.append("")
     lines.append(f"    reverse_proxy {proxy_target} {{")
     if svc.get("tls_skip_verify"):
@@ -1531,6 +1534,10 @@ def main():
         return re.sub(pattern, lambda _m: replacement.rstrip("\n"), text)
 
     body = substitute_block(body, "@VIBE_GLOBAL_SNIPPET@", global_snippet)
+    # The default logger (global options) also takes the handler-error lines,
+    # which carry the request URI and headers: same filter as the sites.
+    body = substitute_block(body, "@VIBE_GLOBAL_LOG@",
+                            "\n".join(access_log_lines("\t", redact_headers(m for _s, m in enabled))))
     body = substitute_block(body, "@VIBE_VHOSTS@",         vhost_blocks)
     body = substitute_block(body, "@VIBE_PATH_HANDLERS@",  path_blocks)
     # The catch-all's console default. LAN/Tailscale: this site IS the

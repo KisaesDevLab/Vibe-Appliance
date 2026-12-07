@@ -26,7 +26,8 @@
       { "name": "auth_me",           "path": "/auth/me",         "upstream": "vibe-payroll-api:4000" },
       { "name": "auth_settings",     "path": "/auth/settings",   "upstream": "vibe-payroll-api:4000" },
       { "name": "auth_settings_sub", "path": "/auth/settings/*", "upstream": "vibe-payroll-api:4000" }
-    ]
+    ],
+    "logRedact": { "headers": ["X-Kiosk-Device-Token", "X-Kiosk-Employee-Session"] }
   },
 
   "requires": ["identity"],

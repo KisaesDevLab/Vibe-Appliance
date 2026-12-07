@@ -804,6 +804,45 @@ on a typical install. Subsequent backups are incremental and fast.
 
 ---
 
+## Logs
+
+### Old Caddy logs may hold sign-in tokens
+
+Caddy's access and error logs used to record full URLs and the
+`Location` response header: OIDC `?code=&state=`, `id_token_hint` on
+logout, magic-link and password-reset `?token=`, and the SSO hand-off
+redirect `/#sso_token=…&sso_refresh=…` (an access token and a 30-day
+refresh token). Since the 2026-12-07 change every rendered Caddyfile
+keeps only the path (`/callback?[REDACTED]`), and Cookie, Set-Cookie and
+Authorization show as `REDACTED`. Lines written before the update are
+still on disk.
+
+Where they are: Caddy logs to stdout, so they live only in Docker's log
+file for the `vibe-caddy` container
+(`/var/lib/docker/containers/<id>/<id>-json.log`). The appliance sets no
+Docker log rotation, so that file grows until the container is
+recreated; reloads and updates do not clear it.
+
+Check, after the update has applied (the first count must be above 0, the
+second shows how many old lines still hold a token):
+```
+grep -c 'REDACTED' /opt/vibe/data/caddy/Caddyfile
+sudo docker logs vibe-caddy 2>&1 | grep -cE 'sso_token=|[?&](code|token|id_token_hint)='
+```
+
+Clear (either one; Caddy keeps running with the first):
+```
+sudo truncate -s 0 "$(sudo docker inspect -f '{{.LogPath}}' vibe-caddy)"
+sudo docker compose -f /opt/vibe/appliance/docker-compose.yml up -d --force-recreate caddy
+```
+The second gives Caddy a new container and deletes the old log file with
+the old container (a few seconds of downtime). Tokens that were logged
+may still be valid: refresh tokens last 30 days, so sign users out
+(revoke sessions in the app or in Vibe Auth) if the log was copied off
+the box.
+
+---
+
 ## "Everything is broken; what do I do?"
 
 ```
