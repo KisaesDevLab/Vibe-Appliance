@@ -70,6 +70,13 @@ apply_ufw_rules() {
     if _ufw_turn_on; then
       ufw_status="active"
     fi
+  elif [[ "$ufw_status" == "active" ]] \
+       && [[ -z "$(state_get_config_kv firewall_enabled_at 2>/dev/null)" ]]; then
+    # Already on (an operator who followed the old copy-paste hint, or a
+    # host that came with it on). Record it as if setup had turned it on:
+    # if someone turns it off later, that is a choice and bootstrap must
+    # leave it off rather than switch it back on unasked.
+    state_set_config_kv firewall_enabled_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 2>/dev/null || true
   fi
   if [[ "$ufw_status" != "active" ]]; then
     state_set_host_service ufw "inactive" "ufw installed but not enabled" 2>/dev/null || true
