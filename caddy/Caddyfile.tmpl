@@ -26,11 +26,23 @@
 	# /update flow.
 
 	# Logging to stdout so `docker logs caddy` captures it. Format
-	# 'console' is human-readable; switch to 'json' if you want to feed
-	# Loki or similar.
+	# 'console' is human-readable; switch the `wrap` to 'json' if you want
+	# to feed Loki or similar.
+	#
+	# This default logger also carries the handler-error lines (a 502 from
+	# a stopped app, say), and those include the request URI and headers.
+	# Same filter as every site's access log (the renderer's
+	# access_log_lines): the query and fragment hold OIDC codes, magic-link
+	# tokens and SSO hand-off tokens, so only the path is kept.
 	log {
 		output stdout
-		format console
+		format filter {
+			wrap console
+			fields {
+				request>uri regexp ([?#]).*$ "${1}[REDACTED]"
+				request>headers>Referer regexp ([?#]).*$ "${1}[REDACTED]"
+			}
+		}
 	}
 
 @VIBE_GLOBAL_SNIPPET@
