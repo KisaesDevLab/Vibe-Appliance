@@ -129,3 +129,14 @@ test('a retired slug is taken out of the tunnel publish list; a space-separated 
   assert.equal(state.apps['vibe-gone'].retired, 'note with spaces');
   assert.ok(calls.includes('setenv CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb'), calls.join(' | '));
 });
+
+// Bash merges consecutive TABs, so with an empty "keep" list a TAB-separated
+// line shifted the removed slugs into the new list. The publish list must
+// end up empty and the warning must name the removed app.
+test('a tunnel that published only retired apps ends with an empty publish list', () => {
+  const root = setup({ 'vibe-gone': { enabled: true, manifest: false }, 'vibe-tb': { enabled: true, manifest: true } },
+    ['vibe-gone   gone'], 'CLOUDFLARE_TUNNEL_PUBLISH=vibe-gone\n');
+  const { calls } = run(root);
+  assert.ok(calls.includes('setenv CLOUDFLARE_TUNNEL_PUBLISH='), calls.join(' | '));
+  assert.ok(calls.some((c) => /no longer publishes vibe-gone/.test(c)), calls.join(' | '));
+});

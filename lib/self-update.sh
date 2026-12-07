@@ -48,6 +48,14 @@ STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 FROM_SHA=""
 TO_SHA=""
 
+# _tunnel_enabled — true when appliance.env turns the Cloudflare Tunnel on.
+_tunnel_enabled() {
+  local v
+  v="$(grep -m1 '^CLOUDFLARE_TUNNEL_ENABLED=' "${VIBE_DIR}/env/appliance.env" 2>/dev/null | cut -d= -f2- || true)"
+  v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
+  [[ "$v" == "true" ]]
+}
+
 # _retired_slugs — one slug per line for every app state.json marks
 # retired (disabled by bootstrap's _retire_removed_apps). Empty on any error.
 _retired_slugs() {
@@ -75,14 +83,24 @@ write_status() {
   local rollback=""
   if [[ -n "$FROM_SHA" ]]; then
     rollback="cd ${APPLIANCE_DIR} && sudo git reset --hard ${FROM_SHA} && sudo bash ${APPLIANCE_DIR}/bootstrap.sh"
-    # Apps this update retired (bootstrap's _retire_removed_apps marks them
-    # disabled with a "retired" note). The older release's bootstrap does not
-    # know to bring them back, so the rollback names their re-enable too.
+    # Apps retired by bootstrap's _retire_removed_apps (disabled with a
+    # "retired" note). The older release's bootstrap does not know to bring
+    # them back, so the rollback names their re-enable too — but only for an
+    # app the version being rolled back to still ships. The note stays in
+    # state.json for good, so without that check a later update's rollback
+    # would try to enable an app its target never had and end in an error.
     local slug
     while IFS= read -r slug; do
       [[ "$slug" =~ ^[a-z0-9-]+$ ]] || continue
+      git -C "$APPLIANCE_DIR" cat-file -e "${FROM_SHA}:console/manifests/${slug}.json" 2>/dev/null || continue
       rollback+=" && sudo bash ${APPLIANCE_DIR}/lib/enable-app.sh ${slug}"
     done < <(_retired_slugs)
+    # Releases before v0.5.0 have an orphan sweep that removes the
+    # Cloudflare Tunnel connector (vibe-cloudflared) during bootstrap. On a
+    # tunnel box, bring it back after the older bootstrap; it is idempotent.
+    if _tunnel_enabled; then
+      rollback+=" && sudo bash ${APPLIANCE_DIR}/infra/cloudflared-up.sh"
+    fi
   fi
   local tmp="${STATUS_FILE}.tmp.$$"
   RUN_ID="$RUN_ID" STATE="$state" PHASE="$phase" MSG="$message" ERR="$error" \

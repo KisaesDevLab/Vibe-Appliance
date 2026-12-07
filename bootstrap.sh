@@ -1201,14 +1201,14 @@ for slug, note in notes.items():
     if not isinstance(e, dict) or not e.get("enabled") or shipped(slug):
         continue  # never retire an app that still has a manifest
     e.update(enabled=False, status="stopped", retired=note, updatedAt=now)
-    print("retired\t" + slug)
+    print("retired\x1f" + slug)
     changed = True
 # Rolled back to a release that ships it again: undo the retire.
 for slug, e in apps.items():
     if isinstance(e, dict) and e.get("retired") and shipped(slug):
         e.pop("retired", None)
         e.update(enabled=True, status="stopped", updatedAt=now)
-        print("restored\t" + slug)
+        print("restored\x1f" + slug)
         changed = True
 if changed:
     tmp = path + ".tmp"
@@ -1225,13 +1225,16 @@ try:
                 items = [x.strip() for x in cur.split(",") if x.strip()]
                 keep = [x for x in items if not (x in notes and not shipped(x))]
                 if keep != items:
-                    print("publish\t" + ",".join(keep) + "\t" + ",".join(x for x in items if x not in keep))
+                    print("publish\x1f" + ",".join(keep) + "\x1f" + ",".join(x for x in items if x not in keep))
 except OSError:
     pass
 PYEOF
 )" || return 0
   local kind slug rest
-  while IFS=$'\t' read -r kind slug rest; do
+  # Fields are split on the ASCII unit separator, not TAB: bash merges
+  # consecutive TABs (whitespace IFS), so an empty "keep" list would shift
+  # the removed slugs into `slug`. Same fix as lib/host-runner.sh.
+  while IFS=$'\x1f' read -r kind slug rest; do
     case "$kind" in
       retired)
         RETIRED_SLUGS+=("$slug")

@@ -131,3 +131,17 @@ test('bootstrap passes the choice to the rules, and the panel and doctor show th
   const doctor = fs.readFileSync(path.join(REPO, 'doctor.sh'), 'utf8');
   assert.doesNotMatch(doctor, /sudo ufw enable &&/);
 });
+
+// A box where UFW was already on before setup ever turned it on (an
+// operator who followed the old copy-paste hint): turning it off later is
+// still a choice, and the next bootstrap must leave it off.
+test('already on at the first run: turning it off later is remembered and respected', () => {
+  const b = box({ status: 'active' });
+  const first = b.run([], { VIBE_UFW_ENABLE: 'auto' });
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.state.config.firewall_enabled_at || '', /^\d{4}-\d\d-\d\dT/);
+  fs.writeFileSync(path.join(b.root, 'status'), 'inactive'); // operator: ufw disable
+  const again = b.run([], { VIBE_UFW_ENABLE: 'auto' });
+  assert.equal(again.active, false);
+  assert.match(again.stderr, /has since been turned off; leaving it off/);
+});

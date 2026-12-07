@@ -139,3 +139,53 @@ test('the rollback command re-enables apps the update retired', () => {
   assert.match(src, /rollback\+=" && sudo bash \$\{APPLIANCE_DIR\}\/lib\/enable-app\.sh \$\{slug\}"/);
   assert.match(src, /done < <\(_retired_slugs\)/);
 });
+
+// The real write_status, against a git repo standing in for the appliance:
+// a retired app is re-enabled by the rollback only when the commit being
+// rolled back to still ships its manifest, and a tunnel box gets its
+// connector brought back (pre-v0.5.0 bootstrap sweeps it).
+test('rollback command: re-enable only apps the target ships; restore the tunnel connector', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  const grab = (name) => {
+    const s = src.indexOf(`\n${name}() {`);
+    assert.ok(s >= 0, `${name} not found`);
+    // Up to the next top-level function, then back to its closing brace:
+    // write_status embeds Python whose dict closes with a column-0 "}".
+    const rest = src.slice(s + 1);
+    const next = rest.slice(1).search(/\n[A-Za-z_][A-Za-z0-9_]*\(\) \{/);
+    const chunk = next < 0 ? rest : rest.slice(0, next + 1);
+    return chunk.slice(0, chunk.lastIndexOf('\n}\n') + 3);
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-su-rb-'));
+  const app = path.join(dir, 'appliance');
+  fs.mkdirSync(path.join(app, 'console', 'manifests'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'env'));
+  const git = (...a) => execFileSync('git', ['-C', app, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  fs.writeFileSync(path.join(app, 'console', 'manifests', 'vibe-connect.json'), '{}');
+  git('add', '.'); git('commit', '-qm', 'old');
+  const withConnect = git('rev-parse', 'HEAD');
+  fs.rmSync(path.join(app, 'console', 'manifests', 'vibe-connect.json'));
+  fs.writeFileSync(path.join(app, 'console', 'manifests', 'vibe-tb.json'), '{}');
+  git('add', '-A'); git('commit', '-qm', 'new');
+  const withoutConnect = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ apps: { 'vibe-connect': { enabled: false, retired: 'removed' } } }));
+  const status = path.join(dir, 'status.json');
+  const rollbackFor = (from, tunnel) => {
+    fs.writeFileSync(path.join(dir, 'env', 'appliance.env'), `CLOUDFLARE_TUNNEL_ENABLED=${tunnel ? '"true"' : 'false'}\n`);
+    execFileSync('bash', ['-c', [
+      `VIBE_DIR="${dir}"; APPLIANCE_DIR="${app}"; STATUS_FILE="${status}"; LOG_FILE=/dev/null`,
+      `RUN_ID=r; STARTED_AT=s; FROM_SHA="${from}"; TO_SHA=x`,
+      grab('_tunnel_enabled'), grab('_retired_slugs'), grab('write_status'),
+      'write_status failed bootstrap msg err',
+    ].join('\n')], { encoding: 'utf8' });
+    return JSON.parse(fs.readFileSync(status, 'utf8')).rollback_cmd;
+  };
+  const back = rollbackFor(withConnect, false);
+  assert.match(back, /git reset --hard [0-9a-f]+/);
+  assert.match(back, /lib\/enable-app\.sh vibe-connect/);
+  assert.doesNotMatch(back, /cloudflared-up/);
+  const later = rollbackFor(withoutConnect, true);
+  assert.doesNotMatch(later, /enable-app\.sh vibe-connect/, 'target does not ship it');
+  assert.match(later, /infra\/cloudflared-up\.sh$/);
+});
