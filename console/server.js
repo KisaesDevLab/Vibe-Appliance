@@ -2570,12 +2570,40 @@ app.post('/api/v1/admin/prune-images', requireAdmin, testRateLimit, globalOp('im
 // container, so a child process of THIS process gets SIGTERMed partway
 // through, the response never sends, and the operator is left staring
 // at a spinner with no idea whether their appliance is mid-surgery.
-// Instead lib/self-update.sh is launched DETACHED on the host (setsid,
-// reparented to init, outside every container), and publishes progress
+// Instead lib/self-update.sh is launched DETACHED on the host (its own
+// systemd unit, outside every container; see selfUpdateLaunchCommand),
+// and publishes progress
 // to a status file that the poll endpoint below reads. The browser
 // reconnects after the restart and picks the story back up.
 const SELF_UPDATE_SCRIPT = path.join(APPLIANCE_DIR, 'lib', 'self-update.sh');
 const SELF_UPDATE_STATUS = path.join(LOGS_DIR, 'self-update.status.json');
+
+// The host command that starts the updater detached. It runs through
+// runOnHost, whose helper container exits right after. nsenter moves the
+// process into the host's namespaces but NOT out of the helper's cgroup,
+// so when systemd tears that scope down it kills everything left in it —
+// a `setsid nohup … &` child included. A sim of the v0.4.0 → v0.5.0
+// update showed exactly that: status stuck on phase=launch, empty log,
+// nothing updated. systemd-run starts the updater as its own transient
+// unit, in its own cgroup, which outlives the helper. setsid stays only
+// as the fallback for a host without systemd.
+function selfUpdateLaunchCommand(nowMs) {
+  const logFile = path.join(LOGS_DIR, 'self-update.log');
+  const q = JSON.stringify;
+  const unit = `vibe-self-update-${Math.floor(nowMs / 1000)}`;
+  const viaSystemd =
+    `systemd-run --quiet --collect --unit=${unit} ` +
+    `--setenv=${q('VIBE_DIR=' + VIBE_DIR)} --setenv=${q('APPLIANCE_DIR=' + APPLIANCE_DIR)} ` +
+    `--setenv=HOME=/root ` +
+    `--property=StandardInput=null ` +
+    `--property=${q('StandardOutput=append:' + logFile)} ` +
+    `--property=${q('StandardError=append:' + logFile)} ` +
+    `/bin/bash ${q(SELF_UPDATE_SCRIPT)} && echo launched`;
+  const viaSetsid =
+    `setsid nohup env ${q('VIBE_DIR=' + VIBE_DIR)} ${q('APPLIANCE_DIR=' + APPLIANCE_DIR)} ` +
+    `bash ${q(SELF_UPDATE_SCRIPT)} </dev/null >>${q(logFile)} 2>&1 & echo launched`;
+  return `if command -v systemd-run >/dev/null 2>&1; then ${viaSystemd}; else ${viaSetsid}; fi`;
+}
 
 // --- Session cookie policy -------------------------------------------
 //
@@ -2722,14 +2750,7 @@ app.post('/api/v1/admin/self-update', requireAdmin, testRateLimit, async (_req, 
     log('warn', 'could not seed self-update status file', { err: err.message });
   }
 
-  // setsid + nohup + & : the alpine helper pod exits immediately, the
-  // updater keeps running under init. Redirect all three streams or the
-  // pod's teardown closes them under the child.
-  const launch =
-    `setsid nohup env VIBE_DIR=${JSON.stringify(VIBE_DIR)} ` +
-    `APPLIANCE_DIR=${JSON.stringify(APPLIANCE_DIR)} ` +
-    `bash ${JSON.stringify(SELF_UPDATE_SCRIPT)} ` +
-    `</dev/null >>${JSON.stringify(path.join(LOGS_DIR, 'self-update.log'))} 2>&1 & echo launched`;
+  const launch = selfUpdateLaunchCommand(Date.now());
 
   const result = await runOnHost(launch);
   if (result.code !== 0) {

@@ -209,13 +209,30 @@ fresh install.
       `sudo ./bootstrap.sh --mode lan`). Enable Vibe-TB, MyBooks and
       **Vibe Connect** (so the retire step has something to retire).
 - [ ] Put a little data in TB and MyBooks (one client, one entry).
-- [ ] /admin → **Update the appliance** (self-update) to `main`.
-      `/opt/vibe/logs/self-update.status.json` ends `ok`.
-- [ ] Vibe Connect shows as **stopped, retired** on the Apps page, not as an
-      error. Its env file, data folder and database are still there.
+- [ ] Update the box to `main` **from SSH**, not the button:
+      `sudo systemd-run --collect --unit=vibe-self-update --setenv=HOME=/root -p StandardOutput=append:/opt/vibe/logs/self-update.log -p StandardError=append:/opt/vibe/logs/self-update.log bash /opt/vibe/appliance/lib/self-update.sh`
+      (its own unit, so a dropped SSH session does not stop it).
+      v0.4.0's **Update the appliance** button never works: the update
+      it starts is killed as soon as the button's helper exits (the status
+      stays on `launch` and the log stays empty). Fixed for v0.5.0 and
+      later; v0.4.0 customers need this one SSH update, so say so in the
+      release notes. `/opt/vibe/logs/self-update.status.json` ends `ok`.
+- [ ] On the updated box, press **Update the appliance** once (nothing new
+      to pull is fine): the status leaves `launch` within a minute.
+- [ ] Vibe Connect is gone from the Apps page (its manifest was removed, so
+      the console does not list it) and `state.json` marks it `retired`.
+      Its env file, data folder and database are still there. Nothing in
+      the console tells the operator the data was kept: the release notes
+      must.
 - [ ] TB and MyBooks data is unchanged; `vibe doctor` is green.
-- [ ] Run the `rollback_cmd` from the status file → box is back on v0.4.0
-      **and Vibe Connect is running again**. Self-update forward again.
+- [ ] Run the `rollback_cmd` from the status file → box is back on v0.4.0.
+      That command was written by v0.4.0's own update script, so it does
+      **not** turn Vibe Connect back on or restore the Cloudflare tunnel.
+      Then run `sudo bash /opt/vibe/appliance/lib/enable-app.sh vibe-connect`
+      (and `sudo bash /opt/vibe/appliance/infra/cloudflared-up.sh` on a
+      tunnel box) → Connect healthy, its data intact. Put both commands in
+      the release notes' rollback section. Update forward again (from SSH
+      again: the box is back on v0.4.0's button).
 - [ ] Re-run `sudo /opt/vibe/appliance/bootstrap.sh` once more → no changes
       (idempotency).
 
