@@ -1140,6 +1140,12 @@ app.disable('x-powered-by');
 // come from Caddy.
 app.set('trust proxy', 1);
 
+// Refuse state-changing admin requests a browser sent for another site
+// (Basic credentials ride along on forged form POSTs). First, so it also
+// covers the proxied Vibe Backup / Vibe Standby panels below, which stream
+// bodies through untouched. See console/lib/cross-site-guard.js.
+app.use(require('./lib/cross-site-guard').crossSiteGuard);
+
 // ----- console-proxied internal apps (BK-10a) --------------------------
 // An appliance-runtime app with `userFacing: false` and no subdomains[]
 // has NO Caddy surface anywhere — lib/render-caddyfile.sh skips it in
