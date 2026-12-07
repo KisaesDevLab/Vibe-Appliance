@@ -61,6 +61,7 @@ TO_SHA=""
 FROM_VERSION=""
 TO_VERSION=""
 ROLLBACK_CMD=""
+ROLLBACK_TREE=""   # release channel: the tree ROLLBACK_CMD puts back
 
 # _tunnel_enabled — true when appliance.env turns the Cloudflare Tunnel on.
 _tunnel_enabled() {
@@ -107,7 +108,14 @@ write_status() {
     local slug
     while IFS= read -r slug; do
       [[ "$slug" =~ ^[a-z0-9-]+$ ]] || continue
-      git -C "$APPLIANCE_DIR" cat-file -e "${FROM_SHA}:console/manifests/${slug}.json" 2>/dev/null || continue
+      # Does the rollback target ship this app? On the release channel the
+      # live tree has no .git; the target is the tree ROLLBACK_TREE names
+      # (the kept .prev release, or the parked git checkout when converting).
+      if [[ -n "${ROLLBACK_TREE:-}" ]]; then
+        [[ -f "${ROLLBACK_TREE}/console/manifests/${slug}.json" ]] || continue
+      else
+        git -C "$APPLIANCE_DIR" cat-file -e "${FROM_SHA}:console/manifests/${slug}.json" 2>/dev/null || continue
+      fi
       rollback+=" && sudo bash ${APPLIANCE_DIR}/lib/enable-app.sh ${slug}"
     done < <(_retired_slugs)
     # Releases before v0.5.0 have an orphan sweep that removes the
@@ -372,8 +380,10 @@ _selfupdate_release() {
   fi
   if (( converting )); then
     ROLLBACK_CMD="sudo mv ${APPLIANCE_DIR} ${APPLIANCE_DIR}.release-undo && sudo mv ${RC_BACKUP} ${APPLIANCE_DIR} && sudo bash ${APPLIANCE_DIR}/bootstrap.sh --channel=git"
+    ROLLBACK_TREE="$RC_BACKUP"
   else
     ROLLBACK_CMD="$(rc_rollback_cmd)"
+    ROLLBACK_TREE="$RC_PREV"
   fi
   log "now on ${TO_VERSION}; previous tree kept (${RC_BACKUP:-${APPLIANCE_DIR}.prev})"
   TO_LABEL="version ${TO_VERSION}"

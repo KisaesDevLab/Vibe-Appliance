@@ -193,4 +193,32 @@ test('rollback command: re-enable only apps the target ships; restore the tunnel
   const later = rollbackFor(withoutConnect, true);
   assert.doesNotMatch(later, /enable-app\.sh vibe-connect/, 'target does not ship it');
   assert.match(later, /infra\/cloudflared-up\.sh$/);
+
+  // Release channel: the live tree has no .git, so the check reads the
+  // tree the rollback puts back (ROLLBACK_TREE: .prev, or the parked git
+  // checkout when converting).
+  const rel = path.join(dir, 'release');
+  const prev = path.join(dir, 'release.prev');
+  fs.mkdirSync(path.join(rel, 'console', 'manifests'), { recursive: true });
+  fs.mkdirSync(path.join(prev, 'console', 'manifests'), { recursive: true });
+  const releaseRollback = (tree) => {
+    fs.writeFileSync(path.join(dir, 'env', 'appliance.env'), 'CLOUDFLARE_TUNNEL_ENABLED=false\n');
+    execFileSync('bash', ['-c', [
+      `VIBE_DIR="${dir}"; APPLIANCE_DIR="${rel}"; STATUS_FILE="${status}"; LOG_FILE=/dev/null`,
+      `RUN_ID=r; STARTED_AT=s; FROM_SHA="${withConnect}"; TO_SHA=x`,
+      `ROLLBACK_CMD="sudo bash ${rel}/lib/release-channel.sh rollback"; ROLLBACK_TREE="${tree}"`,
+      grab('_tunnel_enabled'), grab('_retired_slugs'), grab('write_status'),
+      'write_status failed bootstrap msg err',
+    ].join('\n')], { encoding: 'utf8' });
+    return JSON.parse(fs.readFileSync(status, 'utf8')).rollback_cmd;
+  };
+  assert.doesNotMatch(releaseRollback(prev), /enable-app\.sh vibe-connect/, '.prev does not ship it');
+  fs.writeFileSync(path.join(prev, 'console', 'manifests', 'vibe-connect.json'), '{}');
+  assert.match(releaseRollback(prev), /release-channel\.sh rollback && sudo bash .*\/lib\/enable-app\.sh vibe-connect$/);
+});
+
+test('the release channel names the tree its rollback restores', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  assert.match(src, /ROLLBACK_TREE="\$RC_BACKUP"/);
+  assert.match(src, /ROLLBACK_TREE="\$RC_PREV"/);
 });
