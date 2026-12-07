@@ -20,9 +20,10 @@
 # MUST RUN ON THE HOST, DETACHED. bootstrap.sh recreates the console
 # container, which is what serves the admin UI — so anything running
 # inside that container gets SIGTERMed halfway through its own update.
-# The console launches this via `setsid` through a privileged nsenter
-# pod (see runOnHost + POST /api/v1/admin/self-update); the process
-# reparents to init and survives the restart. Progress is published to
+# The console launches this as a transient systemd unit (`systemd-run`)
+# through a privileged nsenter pod (see selfUpdateLaunchCommand +
+# runOnHost in console/server.js). Not `setsid`: nsenter leaves the
+# process in the pod's cgroup, which systemd kills when the pod exits. Progress is published to
 # a status file rather than a response body for the same reason: by the
 # time there's an answer, the socket that asked the question is gone.
 #
