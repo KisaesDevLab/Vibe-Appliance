@@ -559,7 +559,8 @@ function ssoBox({ from, to, identityFails = false, enabled = true }) {
 test('place: single sign-on is moved to this box when its address changed', () => {
   const b = ssoBox({ from: 'http://10.0.0.10', to: 'http://10.0.0.52' });
   assert.equal(b.r.status, 0, b.r.stderr);
-  assert.deepEqual(b.calls('identity.calls'), ['rebase']);
+  // Sign-in is moved first; then break-glass is re-tested on the restored data (D33).
+  assert.deepEqual(b.calls('identity.calls'), ['rebase', 'recheck-breakglass  a standby promote (restored data placed)']);
   assert.deepEqual(b.report, { signIn: { status: 'rebased', from: 'http://10.0.0.10', to: 'http://10.0.0.52' } });
 });
 
@@ -574,10 +575,10 @@ test('place: a failed sign-in move does not fail the promote, and is reported wi
 test('place: the same address (the firm\'s own web addresses) or no Vibe Auth: nothing is moved', () => {
   const same = ssoBox({ from: 'https://auth.firm.example', to: 'https://auth.firm.example' });
   assert.equal(same.r.status, 0, same.r.stderr);
-  assert.deepEqual(same.calls('identity.calls'), []);
+  assert.deepEqual(same.calls('identity.calls'), ['recheck-breakglass  a standby promote (restored data placed)'], 'nothing moved; break-glass still re-tested');
   assert.equal(same.report.signIn.status, 'unchanged');
   const off = ssoBox({ from: 'http://10.0.0.10', to: 'http://10.0.0.52', enabled: false });
-  assert.deepEqual(off.calls('identity.calls'), []);
+  assert.deepEqual(off.calls('identity.calls'), ['recheck-breakglass  a standby promote (restored data placed)'], 'nothing moved; break-glass still re-tested');
   assert.deepEqual(off.report, { signIn: null });
 });
 
