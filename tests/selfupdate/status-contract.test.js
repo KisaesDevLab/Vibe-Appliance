@@ -40,7 +40,8 @@ function runWriteStatus(env) {
       RUN_ID: 'r1', STATE: 'running', PHASE: 'bootstrap', MSG: 'Applying…',
       ERR: '', STARTED: '2026-07-30T00:00:00Z', FINISHED: '',
       FROM: 'a'.repeat(40), TO: 'b'.repeat(40),
-      ROLLBACK: 'cd x && git reset --hard', LOGF: '/opt/vibe/logs/self-update.log',
+      FROMV: '1.0.0', TOV: '1.1.0',
+      ROLLBACK: 'sudo bash /opt/vibe/appliance/lib/release-channel.sh rollback', LOGF: '/opt/vibe/logs/self-update.log',
       ...env,
     },
   });
@@ -52,7 +53,7 @@ function runWriteStatus(env) {
 // file exists to catch.
 const UI_READS = [
   'state', 'phase', 'message', 'error',
-  'started_at', 'from_sha', 'to_sha', 'rollback_cmd',
+  'started_at', 'from_sha', 'to_sha', 'from_version', 'to_version', 'rollback_cmd',
 ];
 
 test('status file carries every field the UI renders', () => {
@@ -80,8 +81,10 @@ test('empty strings normalise to null, not ""', () => {
   // string is falsy in JS so this is not load-bearing today — but it
   // makes `error: ""` vs `error: null` unambiguous for anything reading
   // the file directly, including an operator with `cat`.
-  const s = runWriteStatus({ ERR: '', FROM: '', TO: '', ROLLBACK: '' });
+  const s = runWriteStatus({ ERR: '', FROM: '', TO: '', FROMV: '', TOV: '', ROLLBACK: '' });
   assert.equal(s.error, null);
+  assert.equal(s.from_version, null);
+  assert.equal(s.to_version, null);
   assert.equal(s.from_sha, null);
   assert.equal(s.to_sha, null);
   assert.equal(s.rollback_cmd, null);
@@ -96,7 +99,7 @@ test('a failed run still surfaces a rollback command', () => {
     ERR: 'bootstrap.sh returned an error.', FINISHED: '2026-07-30T00:02:00Z',
   });
   assert.equal(s.state, 'failed');
-  assert.ok(s.rollback_cmd && s.rollback_cmd.includes('git reset --hard'),
+  assert.ok(s.rollback_cmd && /release-channel\.sh rollback|git reset --hard/.test(s.rollback_cmd),
     'failure status must include a runnable rollback command');
   assert.ok(s.error, 'failure status must explain what went wrong');
 });
@@ -176,6 +179,8 @@ test('rollback command: re-enable only apps the target ships; restore the tunnel
     execFileSync('bash', ['-c', [
       `VIBE_DIR="${dir}"; APPLIANCE_DIR="${app}"; STATUS_FILE="${status}"; LOG_FILE=/dev/null`,
       `RUN_ID=r; STARTED_AT=s; FROM_SHA="${from}"; TO_SHA=x`,
+      // The git channel's ROLLBACK_CMD, as _selfupdate_git sets it.
+      `ROLLBACK_CMD="cd ${app} && sudo git reset --hard ${from} && sudo bash ${app}/bootstrap.sh"`,
       grab('_tunnel_enabled'), grab('_retired_slugs'), grab('write_status'),
       'write_status failed bootstrap msg err',
     ].join('\n')], { encoding: 'utf8' });
@@ -188,4 +193,32 @@ test('rollback command: re-enable only apps the target ships; restore the tunnel
   const later = rollbackFor(withoutConnect, true);
   assert.doesNotMatch(later, /enable-app\.sh vibe-connect/, 'target does not ship it');
   assert.match(later, /infra\/cloudflared-up\.sh$/);
+
+  // Release channel: the live tree has no .git, so the check reads the
+  // tree the rollback puts back (ROLLBACK_TREE: .prev, or the parked git
+  // checkout when converting).
+  const rel = path.join(dir, 'release');
+  const prev = path.join(dir, 'release.prev');
+  fs.mkdirSync(path.join(rel, 'console', 'manifests'), { recursive: true });
+  fs.mkdirSync(path.join(prev, 'console', 'manifests'), { recursive: true });
+  const releaseRollback = (tree) => {
+    fs.writeFileSync(path.join(dir, 'env', 'appliance.env'), 'CLOUDFLARE_TUNNEL_ENABLED=false\n');
+    execFileSync('bash', ['-c', [
+      `VIBE_DIR="${dir}"; APPLIANCE_DIR="${rel}"; STATUS_FILE="${status}"; LOG_FILE=/dev/null`,
+      `RUN_ID=r; STARTED_AT=s; FROM_SHA="${withConnect}"; TO_SHA=x`,
+      `ROLLBACK_CMD="sudo bash ${rel}/lib/release-channel.sh rollback"; ROLLBACK_TREE="${tree}"`,
+      grab('_tunnel_enabled'), grab('_retired_slugs'), grab('write_status'),
+      'write_status failed bootstrap msg err',
+    ].join('\n')], { encoding: 'utf8' });
+    return JSON.parse(fs.readFileSync(status, 'utf8')).rollback_cmd;
+  };
+  assert.doesNotMatch(releaseRollback(prev), /enable-app\.sh vibe-connect/, '.prev does not ship it');
+  fs.writeFileSync(path.join(prev, 'console', 'manifests', 'vibe-connect.json'), '{}');
+  assert.match(releaseRollback(prev), /release-channel\.sh rollback && sudo bash .*\/lib\/enable-app\.sh vibe-connect$/);
+});
+
+test('the release channel names the tree its rollback restores', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  assert.match(src, /ROLLBACK_TREE="\$RC_BACKUP"/);
+  assert.match(src, /ROLLBACK_TREE="\$RC_PREV"/);
 });
