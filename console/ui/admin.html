@@ -804,9 +804,12 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       // runtime (the URL in their Apps card already takes the operator
       // to the wizard), and no-auth services have no login at all —
       // showing them here was noise.
+      // Apps with a Vibe Auth break-glass admin show too, whatever their
+      // type: for some (Vibe Notes) that account is the only first login.
       const credItems = items.filter(it =>
         it.type === 'default-credentials-forced-reset' ||
-        it.type === 'default-credentials-passive');
+        it.type === 'default-credentials-passive' ||
+        (it.breakglass && it.breakglass.password));
       if (!credItems.length) {
         list.innerHTML = '<p class="muted">No apps with default credentials currently registered.</p>';
         return;
@@ -863,7 +866,7 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
           ? `
             <dt>${usernameLabel}</dt><dd>${escapeHtml(item.username || '—')}</dd>
             <dt>password</dt><dd>${escapeHtml(item.password || '—')}</dd>`
-          : t === 'setup-wizard'
+          : (t === 'setup-wizard' && !(item.breakglass && item.breakglass.password))
             ? `
             <dt>username</dt><dd><span class="muted">(set during setup)</span></dd>
             <dt>password</dt><dd><span class="muted">(set during setup)</span></dd>`
@@ -876,6 +879,19 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
                 : '<span class="muted">' + escapeHtml(item.login_url) + '</span>'}</dd>`
           : '';
 
+        // Vibe Auth break-glass admin (stored in vibe-auth.env). The
+        // emergency local sign-in when single sign-on is down, and for
+        // Vibe Notes the only first login.
+        const bg = item.breakglass;
+        const bgRows = (bg && bg.password) ? `
+            <dt>emergency admin</dt><dd>${escapeHtml(bg.username || 'vibe-breakglass')}</dd>
+            <dt>password</dt><dd>${escapeHtml(bg.password)}</dd>
+            <dt>sign in at</dt><dd>${
+              enabled && String(bg.login_url || '').startsWith('http')
+                ? '<a href="' + escapeHtml(bg.login_url) + '">' + escapeHtml(bg.login_url) + '</a>'
+                : '<span class="muted">' + escapeHtml(bg.login_url || '/login/local') + '</span>'}</dd>`
+          : '';
+
         return `
           <article class="app-card">
             <header class="app-card__head">
@@ -885,6 +901,7 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
             <dl class="kv app-card__kv">
               ${credRows}
               ${linkRow}
+              ${bgRows}
             </dl>
             ${note ? '<p class="muted">' + escapeHtml(note) + '</p>' : ''}
           </article>`;

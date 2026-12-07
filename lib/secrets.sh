@@ -635,8 +635,13 @@ for raw in open(sys.argv[1]):
         if v:
             slug = k[len("VIBE_BREAKGLASS_PASSWORD_"):].lower().replace("_", "-")
             rows.append((slug, v))
+def display(slug):
+    try:
+        return json.load(open(os.path.join(mdir, slug + ".json"))).get("displayName") or slug
+    except Exception:
+        return slug
 for slug, pw in rows:
-    print(f"  {slug}")
+    print(f"  {display(slug)} ({slug})")
     print(f"    Sign in as: {identifier(slug)}   (at the app's /login/local page)")
     print(f"    Password:   {pw}")
     print(f"    Check it:   sudo vibe identity breakglass-status {slug}")
