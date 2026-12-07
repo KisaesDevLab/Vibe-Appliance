@@ -608,8 +608,20 @@ whole app (D10, off by default); `publicPaths` bypass it.
   confirmed the stored password signs in), `unverified` (ready, but the
   password could not be checked: a product on an older package, an adapter
   without `verifyLocalPassword`, or a verify command that did not answer —
-  `oidc_only` is still allowed then, and the panel says so), `not_ready`, or
-  `not_provided`.
+  `oidc_only` is still allowed then, with a warning in `identity mode`, the
+  console's confirm dialog and the pill — owner 2026-12-06), `not_ready`, or
+  `not_provided` (both refuse `oidc_only`).
+- **Re-checked after a restore.** A product already in `oidc_only` never
+  passes the mode guard again, so `identity.sh recheck-breakglass [slug]
+  [reason]` re-tests every product in `oidc_only` after each database
+  restore the appliance performs: `update.sh <slug> --rollback --with-db`,
+  the automatic restore after a failed update, and a standby promote
+  (`standby-host.sh place`). Anything not `verified` gets a red alert
+  (`breakglass-alerts`; `breakglassAlert` in `identity status`; the Single
+  sign-on panel) and an error in the log. **The mode is never changed.** The
+  alert clears when a later check is `verified` or the product leaves
+  `oidc_only`. Vibe Backup restores run inside its own sidecar with no
+  appliance hook; run `sudo vibe identity recheck-breakglass` after one.
 - **`breakglassProvided: false`** says the product has no break-glass account
   by design (Vibe MyBooks keeps its own sign-in as the backup to single
   sign-on). Nothing is provisioned, rotated or exec'd for it; it is reported

@@ -347,6 +347,11 @@ PYEOF
   ( cd "$APPLIANCE_DIR" && docker compose up -d --force-recreate caddy console ) >>"$VIBE_LOG_FILE" 2>&1 || true
 
   _place_sso_rebase "$sso_from"
+  # D33: every product database here is a restored copy. Re-test break-glass
+  # for each product in oidc_only; a red alert, never a mode change.
+  if [[ -f "${APPLIANCE_DIR}/lib/identity.sh" ]]; then
+    bash "${APPLIANCE_DIR}/lib/identity.sh" recheck-breakglass "" "a standby promote (restored data placed)"       || log_warn "the break-glass re-check could not run. Run it by hand: sudo vibe identity recheck-breakglass"
+  fi
 
   _drop_pre_promote
   # Record success BEFORE the mirror goes, so a repeat request is answered

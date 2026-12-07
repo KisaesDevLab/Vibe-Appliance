@@ -153,6 +153,29 @@
     } else {
       bgPill = '<span class="badge badge--bad" title="' + esc((bg.problems || []).join(' • ')) + '">break-glass NOT ready</span>';
     }
+    // Owner 2026-12-06: OIDC-only stays allowed when the password cannot be
+    // tested, but never silently.
+    const bgUnverified = !bgNotProvided && bg && !bg.loading && !bg.error && bg.ok && !bg.passwordChecked;
+    const bgUnverifiedNote = bgUnverified
+      ? '<p class="small" style="margin:0.5rem 0 0;padding:0.4rem 0.6rem;border-left:3px solid #d97706">' +
+          '<strong>Break-glass password not tested.</strong> The account is an active admin, but this version of ' + esc(a.displayName) +
+          ' cannot confirm the stored password still signs in. OIDC-only is allowed; test the password at ' +
+          '<span class="mono">/login/local</span> before relying on it, and after any database restore.</p>'
+      : '';
+    // A re-check after a database restore found this OIDC-only app's
+    // break-glass no longer verified (identity.sh recheck-breakglass). The
+    // mode was not changed; the operator must act.
+    const al = a.breakglassAlert;
+    const alertPill = al ? '<span class="badge badge--bad" title="' + esc((al.problems || []).join(' • ')) + '">break-glass ALERT</span>' : '';
+    const alertBox = al
+      ? '<div class="small" style="margin:0.5rem 0 0;padding:0.5rem 0.6rem;border-left:3px solid #dc2626">' +
+          '<strong>Break-glass failed its re-check after ' + esc(al.reason || 'a restore') + '</strong> (' + esc(al.at || '') + '). ' +
+          esc(a.displayName) + ' is still in OIDC-only: if single sign-on goes down, nobody can get in.' +
+          '<ul style="margin:0.3rem 0 0 1rem;padding:0">' + (al.problems || []).map(p => '<li>' + esc(p) + '</li>').join('') + '</ul>' +
+          '<div class="mono" style="margin-top:0.3rem">' + esc(al.fix || ('sudo vibe identity rotate-breakglass ' + a.slug)) + '</div>' +
+          '<div class="muted" style="margin-top:0.2rem">Clears when “Re-check break-glass” comes back verified, or when the app leaves OIDC-only.</div>' +
+        '</div>'
+      : '';
     const bgBlocksOidcOnly = bgNotProvided || !a.breakglass || (bg && !bg.loading && !bg.error && bg.ok === false);
     const bgProblems = (!bgNotProvided && bg && !bg.loading && !bg.error && bg.ok === false)
       ? '<div class="small" style="margin:0.5rem 0 0;padding:0.5rem 0.6rem;border-left:3px solid #dc2626">' +
@@ -194,7 +217,7 @@
       '<article class="app-card" id="identity-app-' + esc(a.slug) + '">' +
         '<header class="app-card__head">' +
           '<h3 class="app-card__title">' + esc(a.displayName) + '</h3>' +
-          '<div class="app-card__badges">' + regPill + modePill + bgPill + detectedPill +
+          '<div class="app-card__badges">' + regPill + modePill + alertPill + bgPill + detectedPill +
             (a.edgeGate ? '<span class="badge" title="Caddy gates this app at the edge">edge-gated</span>' : '') +
           '</div>' +
         '</header>' +
@@ -204,7 +227,7 @@
           (a.breakglassService ? '<dt>break-glass in</dt><dd>' + esc(a.breakglassService) + '</dd>' : '') +
           (a.registered ? '<dt>break-glass sign-in</dt><dd><span class="mono">' + esc(a.breakglassIdentifier || 'vibe-breakglass') + '</span> at the app\'s <span class="mono">/login/local</span> page</dd>' : '') +
         '</dl>' +
-        bgProblems +
+        alertBox + bgProblems + bgUnverifiedNote +
         '<label class="muted small" style="display:block;margin:0.6rem 0 0.3rem">Sign-in mode' +
           '<select class="btn btn--ghost" style="display:block;width:100%;margin-top:0.25rem" data-mode-select="' + esc(a.slug) + '"' +
             (disableAll || !a.registered ? ' disabled' : '') +
@@ -241,6 +264,18 @@
           ? '<pre class="app-card__output">' + esc(out) + '</pre>'
           : '<pre class="app-card__output" hidden></pre>') +
       '</article>';
+  }
+
+  // Break-glass re-check alerts (after a database restore), across apps.
+  function bgAlertsHtml(apps) {
+    const hit = (apps || []).filter(a => a.breakglassAlert);
+    if (!hit.length) return '';
+    return '<div class="small" role="alert" style="margin:0.6rem 0;padding:0.6rem 0.7rem;border-left:3px solid #dc2626">' +
+      '<strong>Break-glass alert</strong> — after a database restore, these OIDC-only apps no longer have a verified break-glass sign-in. ' +
+      'Their mode was not changed. If single sign-on goes down, nobody can get into them:' +
+      '<ul style="margin:0.3rem 0 0 1rem;padding:0">' + hit.map(a => '<li>' + esc(a.displayName || a.slug) + ' — ' +
+        esc(a.breakglassAlert.state || 'unknown') + ' after ' + esc(a.breakglassAlert.reason || 'a restore') + '</li>').join('') + '</ul>' +
+    '</div>';
   }
 
   // The box's LAN address changed under every rendered URL (DHCP).
@@ -338,7 +373,7 @@
       : !v.enabled
         ? 'Vibe Auth is not installed. ' + live.length + ' enabled app(s) can use it once it is.' + more
         : reg + ' of ' + live.length + ' enabled SSO-capable app(s) registered with Vibe Auth.' + more;
-    els.broker.innerHTML = brokerHtml(v) + driftHtml(v) + portalHtml(v);
+    els.broker.innerHTML = brokerHtml(v) + bgAlertsHtml(live) + driftHtml(v) + portalHtml(v);
     els.list.innerHTML = live.length || pending.length
       ? live.map(a => appCardHtml(a, v)).join('') +
         (pending.length
@@ -453,7 +488,11 @@
         ' is already stored in the firm password manager / Recovery Kit — ' +
         'if Vibe Auth is ever down, that account is the only way in.\n\n' +
         'The switch is refused unless the app itself confirms the break-glass account is usable ' +
-        '(active admin, any required second factor enrolled, stored password still signs in).');
+        '(active admin, any required second factor enrolled, stored password still signs in).' +
+        (_bg.get(a.slug) && _bg.get(a.slug).state === 'unverified'
+          ? '\n\nWARNING: ' + name + ' cannot test the stored break-glass password. The switch is allowed, but nothing ' +
+            'proves that password still signs in. Test it at ' + name + '\'s /login/local page first.'
+          : ''));
     }
     if (action === 'rotate-breakglass') {
       return window.confirm(

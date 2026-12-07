@@ -833,6 +833,7 @@ cmd_rollback() {
   _state_app_set "$slug" status running image_tag "vibe-rollback-${slug}" swap_dirty false
   _state_app_history_append "$slug" "rolled-back" "?" "vibe-rollback-${slug}" "manual rollback"
   log_ok "rollback complete for $slug"
+  [[ "$with_db" == "--with-db" ]] && _identity_recheck_after_restore "$slug" "update --rollback --with-db"
   if [[ "$with_db" != "--with-db" ]]; then
     # The image is back but the database is whatever the update left —
     # if the update ran migrations, old code is now running against the
@@ -1120,7 +1121,7 @@ _rollback_and_die() {
 # INCOMPLETE and the caller must not tell the operator "Rolled back."
 _do_rollback() {
   local slug="$1" manifest="$2" backup_path="$3" reason="$4"
-  local rc=0
+  local rc=0 _db_restored=0
   local services
   services="$(_app_services "$manifest")"
   if [[ -z "$services" ]]; then
@@ -1159,6 +1160,7 @@ _do_rollback() {
       log_error "  sudo bash /opt/vibe/appliance/update.sh $slug --rollback --with-db=$backup_path"
     else
       _state_app_set "$slug" db_dirty false
+      _db_restored=1
     fi
   fi
 
@@ -1180,6 +1182,8 @@ _do_rollback() {
     # green-badges the app, and the retry update is refused as "nothing
     # to update" while the app silently stays on the old version.
     _state_app_set "$slug" image_tag "vibe-rollback-${slug}" swap_dirty false
+    # Only after the old image is up: the check runs inside the product.
+    (( _db_restored == 1 )) && _identity_recheck_after_restore "$slug" "the automatic database restore of a failed update"
   else
     _state_app_set "$slug" swap_dirty true
   fi
@@ -1191,6 +1195,20 @@ _do_rollback() {
   fi
   _state_app_history_append "$slug" "failed-rolled-back" "?" "?" "$reason"
   return $rc
+}
+
+# D33 (owner 2026-12-06): a restored product database can silently break the
+# stored break-glass password / account pair. A product already in
+# oidc_only never passes the mode guard again, so re-test it now. Never
+# changes the mode and never fails the rollback: a product that is not
+# `verified` gets a red alert (console, `vibe identity status`) and an
+# error line here.
+_identity_recheck_after_restore() {
+  local slug="$1" reason="$2" env="${VIBE_ENV_DIR}/$1.env"
+  [[ -f "${APPLIANCE_DIR}/lib/identity.sh" && -f "$env" ]] || return 0
+  [[ "$(sed -n 's/^VIBE_AUTH_MODE=//p' "$env" | tail -n 1 | tr -d "\"'[:space:]")" == "oidc_only" ]] || return 0
+  log_step "re-testing ${slug}'s break-glass account after ${reason} (it is in oidc_only)"
+  bash "${APPLIANCE_DIR}/lib/identity.sh" recheck-breakglass "$slug" "$reason"     || log_warn "the break-glass re-check for ${slug} could not run. Run it by hand: sudo vibe identity recheck-breakglass ${slug}" slug="$slug"
 }
 
 _pg_restore_for_app() {

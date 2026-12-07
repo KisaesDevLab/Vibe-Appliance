@@ -18,6 +18,8 @@
 #   identity.sh mode <slug> <local|both|oidc_only>
 #   identity.sh rotate-breakglass <slug>  → new break-glass password (reactivates a disabled account)
 #   identity.sh breakglass-status <slug>  → JSON: is the break-glass account really usable? (asks the product; verifies the stored password)
+#   identity.sh recheck-breakglass [slug] [reason] → re-test every product in oidc_only (after a DB restore); red alert, never a mode change
+#   identity.sh breakglass-alerts         → JSON: the open re-check alerts, by slug
 #   identity.sh access <slug> [open|restricted] [everyone|none] → who may use single sign-on for this product
 #   identity.sh setup-token              → JSON {token,done,url}
 #   identity.sh rebase                   → re-derive issuers/redirects after a routing change
@@ -560,11 +562,109 @@ _id_require_breakglass_ok() {
   fi
   js="$(id_breakglass_status "$slug")" || js='{}'
   ok="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1] or "{}").get("ok") else "0")' "$js" 2>/dev/null || echo 0)"
-  [[ "$ok" == "1" ]] && return 0
+  if [[ "$ok" == "1" ]]; then
+    # Owner 2026-12-06: "unverified" (an active admin, but the stored
+    # password could not be tested) is ALLOWED, with a warning nobody can
+    # miss. not_ready and not_provided stay refused (below / above).
+    if [[ "$js" == *'"state": "unverified"'* ]]; then
+      log_warn "WARNING: ${slug}'s break-glass account is an active admin, but the stored password could NOT be tested (the app version cannot verify it, or the check did not answer). ${why} is allowed, but nothing proves the password in the firm password manager still signs in. Test it NOW at ${slug}'s /login/local as $(_id_breakglass_identifier "$slug"); if it fails: sudo vibe identity rotate-breakglass ${slug}" slug="$slug"
+    fi
+    return 0
+  fi
   probs="$(python3 -c 'import json,sys; print("; ".join(json.loads(sys.argv[1] or "{}").get("problems") or ["break-glass status unavailable"]))' "$js" 2>/dev/null || echo "break-glass status unavailable")"
   fix="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1] or "{}").get("fix") or "")' "$js" 2>/dev/null || true)"
   die "${why} refused for ${slug}: the break-glass account is not usable — ${probs}." \
       "Diagnose: sudo vibe identity breakglass-status ${slug} ; Fix: ${fix:-sudo vibe identity register ${slug}} ; then retry. While the product stays in 'both' mode, local passwords keep working."
+}
+
+# ---------------------------------------------------------------- re-check after restore
+#
+# A product database restore (update --rollback --with-db, the automatic
+# restore after a failed update, a standby promote that places restored
+# data) can silently break the stored-password/account pair. Products
+# already in oidc_only never pass the mode guard again, so they are
+# re-checked here. The mode is NEVER changed: a product whose break-glass
+# is no longer `verified` gets a red alert (console Single sign-on panel,
+# `vibe identity status`) and an error in the log, and the operator acts.
+#
+# Alerts live in one JSON file keyed by slug; a later check that comes back
+# `verified` (or the product leaving oidc_only) clears its alert.
+
+_id_bg_alerts_file() { printf '%s' "${VIBE_BG_ALERTS_FILE:-${VIBE_DIR}/data/identity/breakglass-alerts.json}"; }
+
+# _id_bg_alert_write <slug> <set|clear> [status-json] [reason]
+_id_bg_alert_write() {
+  local f; f="$(_id_bg_alerts_file)"
+  mkdir -p "$(dirname "$f")" 2>/dev/null || true
+  python3 - "$f" "$1" "$2" "${3:-}" "${4:-}" <<'PYEOF' || log_warn "could not record the break-glass alert in ${f}" slug="$1"
+import json, os, sys, time
+path, slug, op, js, reason = sys.argv[1:6]
+try:
+    import fcntl
+    _lk = open(path + ".lock", "w"); fcntl.flock(_lk.fileno(), fcntl.LOCK_EX)
+except Exception:
+    pass
+try:
+    data = json.load(open(path))
+    if not isinstance(data, dict): data = {}
+except Exception:
+    data = {}
+if op == "clear":
+    if slug not in data: sys.exit(0)
+    data.pop(slug, None)
+else:
+    try: st = json.loads(js or "{}")
+    except Exception: st = {}
+    data[slug] = {"slug": slug, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "reason": reason or "re-check",
+                  "mode": "oidc_only", "state": st.get("state") or "unknown",
+                  "problems": st.get("problems") or ["break-glass status unavailable"], "fix": st.get("fix")}
+tmp = path + ".tmp"
+with open(tmp, "w") as fh: json.dump(data, fh)
+os.replace(tmp, path)
+PYEOF
+}
+
+# breakglass-alerts → {"<slug>": {...}} (empty object when none). Read-only.
+id_breakglass_alerts() {
+  local f; f="$(_id_bg_alerts_file)"
+  python3 - "$f" <<'PYEOF'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1])); print(json.dumps(d if isinstance(d, dict) else {}))
+except Exception:
+    print("{}")
+PYEOF
+}
+
+# recheck-breakglass [slug] [reason]: every enabled SSO product (or one) in
+# oidc_only is asked again. Never changes a mode; never fails the caller
+# for a product that is not verified (exit 0) — it alerts instead.
+id_recheck_breakglass() {
+  local only="${1:-}" reason="${2:-re-check}" slug mode js state n=0 bad=0
+  local -a slugs=()
+  if [[ -n "$only" ]]; then slugs=("$only"); else
+    while IFS= read -r slug; do [[ -n "$slug" ]] && slugs+=("$slug"); done < <(_id_enabled_sso_slugs | tr -d '\r')
+  fi
+  for slug in "${slugs[@]}"; do
+    mode="$(_extract_env_value "${VIBE_ENV_DIR}/${slug}.env" VIBE_AUTH_MODE)"
+    if [[ "$mode" != "oidc_only" ]]; then _id_bg_alert_write "$slug" clear; continue; fi
+    n=$((n + 1))
+    js="$(id_breakglass_status "$slug" 2>/dev/null)" || js=""
+    state="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1] or "{}").get("state") or "unknown")' "$js" 2>/dev/null || echo unknown)"
+    state="${state%$'\r'}"
+    if [[ "$state" == "verified" ]]; then
+      _id_bg_alert_write "$slug" clear
+      log_ok "${slug} is in oidc_only and its break-glass still signs in (after ${reason})" slug="$slug"
+    else
+      bad=$((bad + 1))
+      _id_bg_alert_write "$slug" set "$js" "$reason"
+      local probs
+      probs="$(python3 -c 'import json,sys; print("; ".join(json.loads(sys.argv[1] or "{}").get("problems") or []))' "$js" 2>/dev/null || true)"
+      log_error "BREAK-GLASS ALERT: ${slug} is in oidc_only and, after ${reason}, its break-glass account is ${state}${probs:+: ${probs}}. If single sign-on goes down nobody can get into ${slug}. The mode was NOT changed. Diagnose: sudo vibe identity breakglass-status ${slug} ; Fix: sudo vibe identity rotate-breakglass ${slug} (or move it to 'both': sudo vibe identity mode ${slug} both)" slug="$slug"
+    fi
+  done
+  log_info "break-glass re-check after ${reason}: ${n} product(s) in oidc_only, ${bad} alert(s)"
+  return 0
 }
 
 _id_require_va() {
@@ -1022,7 +1122,11 @@ id_status() {
   fi
   python3 -c 'import json,sys
 a=sys.argv[1:]
-r={"slug":a[0],"ssoCapable":a[1]=="true","registered":a[2]=="true","mode":a[3],"breakglass":a[4]=="true","issuer":a[5] or None,"vibeAuthEnabled":a[6]=="true","vibeAuthHealthy":a[7]=="true","enabled":a[8]=="true","declared":a[9]=="true","detected":a[10]=="true","breakglassIdentifier":a[11],"breakglassProvided":a[12]=="true"}
+try:
+    _al = json.loads(a[15] or "{}").get(a[0])
+except Exception:
+    _al = None
+r={"slug":a[0],"ssoCapable":a[1]=="true","registered":a[2]=="true","mode":a[3],"breakglass":a[4]=="true","issuer":a[5] or None,"vibeAuthEnabled":a[6]=="true","vibeAuthHealthy":a[7]=="true","enabled":a[8]=="true","declared":a[9]=="true","detected":a[10]=="true","breakglassIdentifier":a[11],"breakglassProvided":a[12]=="true","breakglassAlert":_al}
 if a[13] == "verify":
     try:
         c = json.loads([l for l in a[14].splitlines() if l.strip().startswith("{")][-1])
@@ -1032,7 +1136,7 @@ if a[13] == "verify":
         c = {"ok": False, "state": "unknown", "problems": ["break-glass status unavailable"]}
     r["breakglassCheck"] = c
 print(json.dumps(r))' \
-    "$slug" "$capable" "$registered" "$mode" "$bg" "$issuer" "$va_enabled" "$va_healthy" "$enabled" "$declared" "$detected" "$(_id_breakglass_identifier "$slug")" "$provided" "$verify" "$check"
+    "$slug" "$capable" "$registered" "$mode" "$bg" "$issuer" "$va_enabled" "$va_healthy" "$enabled" "$declared" "$detected" "$(_id_breakglass_identifier "$slug")" "$provided" "$verify" "$check" "$(id_breakglass_alerts 2>/dev/null)"
 }
 
 id_register() {
@@ -1169,6 +1273,8 @@ id_mode() {
   fi
   secrets_set_kv_per_app "$slug" VIBE_AUTH_MODE "$mode"
   _id_recreate "$slug"
+  # Out of oidc_only, or into it only past the guard: an old re-check alert is moot.
+  _id_bg_alert_write "$slug" clear
   log_ok "${slug}: VIBE_AUTH_MODE=${mode}"
 }
 
@@ -1282,7 +1388,12 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     rotate-breakglass) [[ -n "$slug" ]] || die "slug required"; _id_require_target "$slug"
                        _id_breakglass_provided "$slug" || die "${slug} does not provide a break-glass account (by design, per its manifest); there is nothing to rotate." "It keeps its own sign-in as the backup to single sign-on."
                        _id_breakglass "$slug" rotate || die "break-glass rotation failed for ${slug}; the stored password was NOT changed. Diagnose: sudo vibe identity breakglass-status ${slug}" ;;
-    breakglass-status) [[ -n "$slug" ]] || die "slug required"; _id_require_target "$slug"; id_breakglass_status "$slug" ;;
+    breakglass-status) [[ -n "$slug" ]] || die "slug required"; _id_require_target "$slug"
+                       _bg_out="$(id_breakglass_status "$slug")"; printf '%s\n' "$_bg_out"
+                       # A good answer (or a product no longer in oidc_only) clears a re-check alert.
+                       if [[ "$_bg_out" == *'"state": "verified"'* || "$(_extract_env_value "${VIBE_ENV_DIR}/${slug}.env" VIBE_AUTH_MODE)" != "oidc_only" ]]; then _id_bg_alert_write "$slug" clear; fi ;;
+    recheck-breakglass) [[ -z "$slug" ]] || _id_require_target "$slug"; id_recheck_breakglass "$slug" "${3:-re-check}" ;;
+    breakglass-alerts) id_breakglass_alerts ;;
     access)            [[ -n "$slug" ]] || die "slug required"; id_access "$slug" "${3:-}" "${4:-none}" ;;
     setup-token)       id_setup_token ;;
     rebase)            id_rebase ;;
@@ -1298,6 +1409,6 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         access) id_portal_gate_access "${3:-}" "${4:-none}" ;;
         *) die "usage: identity.sh portal-gate <status|on|off|access [open|restricted] [everyone|none]>" ;;
       esac ;;
-    *) die "usage: identity.sh <status|register|rotate|disable|unregister|mode|rotate-breakglass|breakglass-status|access|setup-token|rebase|address-drift|reapply-address|register-all|disable-all|portal-gate> [slug] [arg]" ;;
+    *) die "usage: identity.sh <status|register|rotate|disable|unregister|mode|rotate-breakglass|breakglass-status|recheck-breakglass|breakglass-alerts|access|setup-token|rebase|address-drift|reapply-address|register-all|disable-all|portal-gate> [slug] [arg]" ;;
   esac
 fi

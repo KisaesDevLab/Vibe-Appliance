@@ -133,7 +133,8 @@ test('registers every route with requireAdmin first', () => {
 test('GET /api/v1/identity aggregates sso-capable apps and the broker', async () => {
   const { app, spawnScript } = setup({
     'status vibe-auth': { stdout: statusJson({ slug: 'vibe-auth' }) },
-    'status vibe-tb':   { stdout: statusJson({ slug: 'vibe-tb', registered: true, mode: 'both', breakglass: true, issuer: 'https://auth.example/realm' }) },
+    'status vibe-tb':   { stdout: statusJson({ slug: 'vibe-tb', registered: true, mode: 'both', breakglass: true, issuer: 'https://auth.example/realm',
+      breakglassAlert: { slug: 'vibe-tb', state: 'not_ready', reason: 'update --rollback --with-db', problems: ['the stored password no longer signs in'] } }) },
     'status vibe-1040': { code: 3, stderr: 'env file missing — run enable first' },
     'setup-token':      { stdout: JSON.stringify({ token: 'tok-secret', done: false, url: 'https://auth.example/setup' }) },
   });
@@ -158,6 +159,9 @@ test('GET /api/v1/identity aggregates sso-capable apps and the broker', async ()
   // D33: the manifest's "no break-glass by design" reaches the panel; absent means provided.
   assert.equal(t1040.breakglassProvided, false);
   assert.equal(tb.breakglassProvided, true);
+  // A re-check alert after a database restore reaches the panel unchanged.
+  assert.equal(tb.breakglassAlert.state, 'not_ready');
+  assert.equal(tb.breakglassAlert.reason, 'update --rollback --with-db');
   // The list never docker-execs into products: verification loads lazily (GET …/breakglass).
   for (const c of spawnScript.calls.filter(c => c[1] === 'status' && c[2] !== 'vibe-auth')) {
     assert.equal(c[3], '--no-verify', 'status ' + c[2] + ' must skip break-glass verification');

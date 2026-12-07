@@ -28,6 +28,7 @@ COMMANDS
   identity <action> [slug]     Vibe Auth single sign-on: status|register|rotate|
                                disable|mode <slug> [local|both|oidc_only],
                                breakglass-status|rotate-breakglass <slug>,
+                               recheck-breakglass [slug], breakglass-alerts,
                                access <slug> [open|restricted] [everyone|none],
                                setup-token, rebase, address-drift,
                                reapply-address, register-all, disable-all,
@@ -81,6 +82,7 @@ case "$cmd" in
     # Vibe Auth single sign-on lifecycle for products — see lib/identity.sh:
     #   vibe identity status|register|rotate|disable|mode <slug> [mode]
     #   vibe identity breakglass-status|rotate-breakglass <slug>
+    #   vibe identity recheck-breakglass [slug] | breakglass-alerts
     #   vibe identity access <slug> [open|restricted] [everyone|none]
     #   vibe identity setup-token | rebase | address-drift | reapply-address
     #   vibe identity register-all | disable-all

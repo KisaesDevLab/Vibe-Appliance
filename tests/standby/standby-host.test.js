@@ -23,6 +23,8 @@ function box() {
   // appliance checkout: the real libs, a stub bootstrap that records it ran
   fs.mkdirSync(path.join(appl, 'lib'), { recursive: true });
   for (const f of ['log.sh', 'state.sh', 'standby-host.sh']) fs.copyFileSync(path.join(REPO, 'lib', f), path.join(appl, 'lib', f));
+  // identity.sh stub: records what place asks of it (the D33 break-glass re-check).
+  w(path.join(appl, 'lib', 'identity.sh'), `echo "$*" >> "${root}/identity.calls"\n`);
   w(path.join(appl, 'bootstrap.sh'), `#!/usr/bin/env bash\necho "ran\${VIBE_PARALLEL_APPS:+ parallel}\${VIBE_ENABLE_SKIP_PULL_IF_PRESENT:+ local-images}" >> "${root}/bootstrap.calls"\n`, 0o755);
   // stub docker: records calls, plays a postgres container, lists one app + tunnel as running
   w(path.join(bin, 'docker'), `#!/usr/bin/env bash
@@ -92,6 +94,8 @@ test('place: restored data and settings go in, this box keeps its identity, boot
   assert.equal(b.read('data/console/console.sqlite'), 'console db');
   assert.match(b.read('env/shared.env'), /primary-db-pw/);
   assert.equal(b.read('CREDENTIALS.txt'), 'primary credentials');
+  // D33: every product database here is a restored copy: break-glass is re-tested for oidc_only products, after bootstrap.
+  assert.deepEqual(b.calls('identity.calls'), ['recheck-breakglass  a standby promote (restored data placed)']);
   assert.equal(fs.statSync(path.join(b.vibe, 'env/shared.env')).mode & 0o777, 0o600);
 
   // not replicated: untouched or emptied, never overwritten from the primary
