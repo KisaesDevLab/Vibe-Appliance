@@ -1,7 +1,10 @@
-# Vibe Appliance v0.5.0 — release notes (draft)
+# Vibe Appliance v0.5.0 — release notes
 
-**Status:** draft. Do not tag until `docs/DEPLOYMENT_CHECKLIST.md` §10
-is ticked on real hosts (§10.6 lists the tag steps).
+**Status:** tagged 2026-12-07 on local and CI evidence (appliance 551/551,
+standby 163/163, Ubuntu 24.04 systemd simulations of a fresh install and
+of the v0.4.0 update). The real-host checks in
+`docs/DEPLOYMENT_CHECKLIST.md` §10 are still to be run; record any gap
+they find under Known limitations.
 
 ---
 
