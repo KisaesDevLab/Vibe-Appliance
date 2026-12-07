@@ -504,8 +504,9 @@ header become `?[REDACTED]` / `#[REDACTED]` (OIDC codes, magic-link
 tokens, the SSO hand-off's `#sso_token=`), on all vhosts and for all apps,
 with no manifest key. `logRedact.headers` adds request headers to delete
 from the app's vhost logs (its root-served vhost, its extra subdomains,
-and the shared single-host vhost), for values that carry client data such
-as file names. `logRedact.query` is still accepted but has no effect: the
+the shared single-host vhost, and the global log that carries error
+lines), for values that carry client data or credentials (file names,
+Payroll's kiosk tokens). `logRedact.query` is still accepted but has no effect: the
 whole query is already dropped, and Caddy takes one filter per field.
 
 ### `routing.mounts`
