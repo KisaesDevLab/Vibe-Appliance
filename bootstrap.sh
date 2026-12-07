@@ -810,24 +810,49 @@ _apply_cookie_policy() {
 #                        into caddy/Dockerfile.cloudflare manually
 #                        (out-of-band; not part of bootstrap).
 #   - BUILD_SERVICES:    built locally from Dockerfiles in this repo
-#                        (console — Node 24 + Express + better-sqlite3).
+#                        (console, and vibe-standby — Node 24 + better-sqlite3).
 phase_pull() {
   log_phase_banner 5 "Pull and build images" "pull"
   state_set_phase pull running
 
+  local out
+  out="$(mktemp)"
+
   log_step "pulling registry images (caddy, postgres, redis, duplicati, portainer, emergency-proxy)"
   if ! ( cd "$APPLIANCE_DIR" && \
-         docker compose pull caddy postgres redis duplicati portainer emergency-proxy ) >>"$VIBE_LOG_FILE" 2>&1; then
+         docker compose pull caddy postgres redis duplicati portainer emergency-proxy ) >"$out" 2>&1; then
+    cat "$out" >>"$VIBE_LOG_FILE"
     state_set_phase pull failed "registry pull failed"
-    die "Registry pull failed. See $VIBE_LOG_FILE — common cause is a transient ghcr.io / docker.io rate limit; retry in 60s."
+    log_error "Docker said:"
+    tail -n 12 "$out" | sed 's/^/    /' >&2
+    rm -f "$out"
+    die "Pulling the core images failed. Nothing is half-installed; re-running is safe.
+  Common causes: no internet or DNS on this server; a registry rate limit or outage (ghcr.io, docker.io); the disk is full.
+  Diagnose:      df -h / && curl -sSI https://ghcr.io/v2/ | head -1
+  Fix:           wait a minute, then re-run the same install command
+  Full log:      $VIBE_LOG_FILE"
   fi
+  cat "$out" >>"$VIBE_LOG_FILE"
 
-  log_step "building console image"
+  # Both images are built on this server. The first build takes a few
+  # minutes on a small server (later runs reuse the cached layers), so say
+  # so instead of leaving the screen silent.
+  log_step "building the console and Vibe Standby images (first time: several minutes on a small server)"
   if ! ( cd "$APPLIANCE_DIR" && \
-         docker compose build console ) >>"$VIBE_LOG_FILE" 2>&1; then
-    state_set_phase pull failed "console build failed"
-    die "Console image build failed. See $VIBE_LOG_FILE."
+         docker compose build console standby ) >"$out" 2>&1; then
+    cat "$out" >>"$VIBE_LOG_FILE"
+    state_set_phase pull failed "image build failed"
+    log_error "Docker said:"
+    tail -n 12 "$out" | sed 's/^/    /' >&2
+    rm -f "$out"
+    die "Building the console or Vibe Standby image failed. Re-running is safe.
+  Common causes: no internet (the build downloads packages); the disk is full; too little memory on a 1 GB server.
+  Diagnose:      df -h / && free -m
+  Fix:           free disk space or memory, then re-run the same install command
+  Full log:      $VIBE_LOG_FILE"
   fi
+  cat "$out" >>"$VIBE_LOG_FILE"
+  rm -f "$out"
 
   state_set_phase pull ok
   log_ok "core images ready"
