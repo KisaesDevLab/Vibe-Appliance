@@ -7,9 +7,10 @@
 // renderer gives every site block a `format filter` access log that keeps the
 // path and replaces the query and fragment of the request URI, the Referer
 // and the Location response header with [REDACTED]; the template's global
-// log (which carries handler-error lines with the request URI) does the same
-// for the URI and Referer. Cookie, Set-Cookie and Authorization are redacted
-// by Caddy itself unless a server sets log_credentials.
+// log (which carries handler-error lines with the request URI and headers)
+// is rendered by the same helper, with the enabled apps' logRedact headers.
+// Cookie, Set-Cookie and Authorization are redacted by Caddy itself unless a
+// server sets log_credentials.
 //
 // Rendered with the REAL embedded python, template and shipped manifests
 // (every routable app enabled), in each routing mode, so a new site block
@@ -105,16 +106,16 @@ for (const name of Object.keys(CASES)) {
       assert.match(b, /wrap console/, b);
       assert.ok(b.includes(`request>uri ${URL_FILTER}`), b);
       assert.ok(b.includes(`request>headers>Referer ${URL_FILTER}`), b);
+      // The SSO hand-off's /#sso_token=... and logout's ?id_token_hint=...
+      assert.ok(b.includes(`resp_headers>Location ${URL_FILTER}`), b);
       // One filter per field: a `request>uri query {...}` beside the
       // regexp would make Caddy keep only one of them.
       assert.doesNotMatch(b, /request>uri query/, b);
     }
-    // Site access logs (every block after the global options one) also
-    // clean Location: the SSO hand-off's /#sso_token=... and logout's
-    // ?id_token_hint=...
-    for (const b of blocks.slice(1)) {
-      assert.ok(b.includes(`resp_headers>Location ${URL_FILTER}`), b);
-    }
+    // The global (default) logger also gets handler-error lines (a 502),
+    // which carry request headers: the apps' logRedact headers go there too.
+    assert.match(blocks[0], /request>headers>X-Kiosk-Device-Token delete/, blocks[0]);
+    assert.match(blocks[0], /request>headers>X-Vibe-Name delete/, blocks[0]);
     assert.doesNotMatch(caddy, /format console/, 'an unfiltered log block is left');
     // Caddy redacts Cookie / Set-Cookie / Authorization unless this is set.
     assert.doesNotMatch(caddy, /log_credentials/);
@@ -127,6 +128,17 @@ test('routing.logRedact.headers are still deleted, on the app vhost', () => {
   assert.match(files, /request>headers>X-Vibe-Name delete/);
   assert.match(files, /request>headers>X-Vibe-Note delete/);
   assert.ok(files.includes(`request>uri ${URL_FILTER}`), 'and its URI is filtered like every other vhost');
+});
+
+test('Vibe Payroll & Time kiosk credentials are deleted from its logs, in both routing modes', () => {
+  const time = siteBlock(render('subdomain-per-app'), 'time.firm.com');
+  assert.match(time, /request>headers>X-Kiosk-Device-Token delete/);
+  assert.match(time, /request>headers>X-Kiosk-Employee-Session delete/);
+  // Single-host: path-mounted under the shared vhost, which carries the
+  // union of the enabled apps' headers.
+  const shared = siteBlock(render('single-host'), 'vibe.firm.com');
+  assert.match(shared, /request>headers>X-Kiosk-Device-Token delete/);
+  assert.match(shared, /request>headers>X-Kiosk-Employee-Session delete/);
 });
 
 test('the filter keeps the path and drops everything after ? or #', () => {

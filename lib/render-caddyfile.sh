@@ -257,9 +257,11 @@ def client_ip_lines(manifest, indent):
 # refresh tokens in a fragment (Location: /#sso_token=...&sso_refresh=...).
 # The filter keeps the path and replaces everything from the first ? or # with
 # [REDACTED], in the request URI, the Referer (the next request carries the
-# previous URL) and the Location response header. Caddy itself already writes
-# Cookie, Set-Cookie, Authorization and Proxy-Authorization as REDACTED unless
-# a server sets log_credentials, which this renderer never emits.
+# previous URL) and the Location response header; the same block is the
+# global (default) logger, which carries handler-error lines with the request
+# URI and headers. Caddy itself already writes Cookie, Set-Cookie,
+# Authorization and Proxy-Authorization as REDACTED unless a server sets
+# log_credentials, which this renderer never emits.
 # A field takes one filter, so the old per-key `query { delete k }` form of
 # routing.logRedact.query cannot sit beside this; stripping the whole query
 # covers it.
@@ -1532,6 +1534,10 @@ def main():
         return re.sub(pattern, lambda _m: replacement.rstrip("\n"), text)
 
     body = substitute_block(body, "@VIBE_GLOBAL_SNIPPET@", global_snippet)
+    # The default logger (global options) also takes the handler-error lines,
+    # which carry the request URI and headers: same filter as the sites.
+    body = substitute_block(body, "@VIBE_GLOBAL_LOG@",
+                            "\n".join(access_log_lines("\t", redact_headers(m for _s, m in enabled))))
     body = substitute_block(body, "@VIBE_VHOSTS@",         vhost_blocks)
     body = substitute_block(body, "@VIBE_PATH_HANDLERS@",  path_blocks)
     # The catch-all's console default. LAN/Tailscale: this site IS the

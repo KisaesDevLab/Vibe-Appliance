@@ -31,19 +31,11 @@
 	#
 	# This default logger also carries the handler-error lines (a 502 from
 	# a stopped app, say), and those include the request URI and headers.
-	# Same filter as every site's access log (the renderer's
-	# access_log_lines): the query and fragment hold OIDC codes, magic-link
-	# tokens and SSO hand-off tokens, so only the path is kept.
-	log {
-		output stdout
-		format filter {
-			wrap console
-			fields {
-				request>uri regexp ([?#]).*$ "${1}[REDACTED]"
-				request>headers>Referer regexp ([?#]).*$ "${1}[REDACTED]"
-			}
-		}
-	}
+	# So it is rendered by the same helper as every site's access log (the
+	# renderer's access_log_lines): the query and fragment hold OIDC codes,
+	# magic-link tokens and SSO hand-off tokens, so only the path is kept,
+	# and the enabled apps' routing.logRedact headers are deleted.
+@VIBE_GLOBAL_LOG@
 
 @VIBE_GLOBAL_SNIPPET@
 }
