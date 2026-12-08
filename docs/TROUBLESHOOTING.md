@@ -763,10 +763,35 @@ sudo tailscale serve status
 ```
 sudo tailscale up --authkey=tskey-auth-...
 ```
-**Fix (no serve config):**
+**Fix (no serve config):** the port depends on the mode. Tailscale
+mode serves on 443. LAN and domain mode serve on 8443, because Caddy
+publishes 443 itself there, and the address becomes
+`https://<host>.<tailnet>.ts.net:8443`.
 ```
-sudo tailscale serve --bg --https=443 http://127.0.0.1:80
+sudo tailscale serve --bg --https=443 http://127.0.0.1:80    # tailscale mode
+sudo tailscale serve --bg --https=8443 http://127.0.0.1:80   # lan / domain mode
 ```
+
+### LAN or domain mode — Caddy won't start: "failed to bind host port 0.0.0.0:443/tcp: address already in use"
+
+Tailscale serve holds port 443 on the tailnet address. Older releases
+served the tailnet address on 443 in every mode, which in LAN
+and domain mode keeps Caddy from starting. Pre-flight reports it as
+"Tailscale Serve is listening on port 443".
+
+**Diagnose:**
+```
+sudo tailscale serve status
+sudo docker inspect vibe-caddy --format '{{.State.Error}}'
+```
+**Fix:** re-run bootstrap. It moves the appliance's own rule to 8443
+before pre-flight, and leaves Cockpit's :9090 rule alone.
+```
+sudo bash /opt/vibe/appliance/bootstrap.sh
+```
+If the :443 rule is not the appliance's (it proxies somewhere other
+than `http://127.0.0.1:80`), turn it off yourself:
+`sudo tailscale serve --https=443 off`.
 
 ### Combo mode — apps not reachable from the tailnet
 

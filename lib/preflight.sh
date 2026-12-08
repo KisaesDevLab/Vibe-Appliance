@@ -237,7 +237,7 @@ _preflight_port_check() {
 
 # True when EVERY listener on the port is tailscaled bound to a tailnet
 # address (100.64.0.0/10 or fd7a:115c:a1e0::/48). That is what
-# `tailscale serve --https=443` (infra/tailscale-up.sh) leaves behind:
+# `tailscale serve --https=<port>` (infra/tailscale-up.sh) leaves behind:
 # tailscaled binds the port on its tailnet IP only, pinned to the
 # tailscale0 device. Without root, ss -p shows no process names, so
 # this returns false and the generic check applies.
@@ -290,12 +290,12 @@ preflight_port() {
         return 0
       fi
       log_check_fail "$title" \
-        "Tailscale Serve is listening on port ${port} of this host's tailnet address." \
-        "cause:This host was set up in tailscale mode before (bootstrap runs \`tailscale serve --https=443\`), and is now being set up in ${CONFIG_MODE:-another} mode." \
-        "cause:Someone ran \`tailscale serve\` or \`tailscale funnel\` on this host by hand." \
+        "Tailscale Serve is listening on port ${port} of this host's tailnet address, so Caddy cannot publish ${port} in ${CONFIG_MODE:-this} mode." \
+        "cause:Someone ran \`tailscale serve\` or \`tailscale funnel\` on port ${port} by hand. (Outside tailscale mode this appliance serves its tailnet address on 8443, and bootstrap moves its own older :443 rule there before this check.)" \
+        "cause:Moving this appliance's own rule off :443 failed just now; the warning above this check says why." \
         "diagnose:sudo tailscale serve status" \
-        "fix:If this host should stay in tailscale mode: sudo bash /opt/vibe/appliance/bootstrap.sh --mode tailscale" \
-        "fix:Otherwise remove the Serve rules (Tailscale itself keeps running): sudo tailscale serve reset" \
+        "fix:Turn off only the :${port} rule (Tailscale and other Serve rules keep running): sudo tailscale serve --https=${port} off" \
+        "fix:For the tailnet HTTPS address in this mode: sudo tailscale serve --bg --https=8443 http://127.0.0.1:80" \
         "fix:Re-run bootstrap. Pre-flight should now pass."
       [[ -n "$who" ]] && printf '        Listener: %s\n\n' "$who" >&2 || true
       return 1

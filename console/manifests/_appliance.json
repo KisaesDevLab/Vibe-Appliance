@@ -491,7 +491,7 @@
     {
       "name":  "LANDING_SHOW_TAILNET_HTTPS",
       "value": "false",
-      "doc":   "Whether the public landing page exposes the MagicDNS HTTPS URL (https://<host>.<tailnet>.ts.net/<slug>/) on each app card. Only renders when Tailscale daemon is Running AND `tailscale serve --https=…` is configured on this node (requires the operator to enable Tailscale Serve in the tailnet admin and run the serve command). Off by default.",
+      "doc":   "Whether the public landing page exposes the MagicDNS HTTPS URL (https://<host>.<tailnet>.ts.net/<slug>/ in tailscale mode; https://<host>.<tailnet>.ts.net:8443/<slug>/ in LAN/domain mode) on each app card. Only renders when Tailscale daemon is Running AND a `tailscale serve` rule to local Caddy is configured on this node (requires the operator to enable Tailscale Serve in the tailnet admin and run the serve command). Off by default.",
       "ui": {
         "tier":      1,
         "category":  "Landing page",

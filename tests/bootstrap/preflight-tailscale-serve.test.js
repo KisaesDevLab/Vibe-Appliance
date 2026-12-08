@@ -61,14 +61,14 @@ test('lan/domain mode: tailscaled on the tailnet IP fails with a Serve hint', ()
   for (const mode of ['lan', 'domain']) {
     const r = run([TS4], mode);
     assert.notEqual(r.status, 0, r.out);
-    assert.match(r.out, /tailscale serve reset/);
+    assert.match(r.out, /tailscale serve --https=443 off/);
   }
 });
 
 test('tailscale mode: another process alongside tailscaled still fails', () => {
   const r = run([TS4, NGINX], 'tailscale');
   assert.notEqual(r.status, 0, r.out);
-  assert.doesNotMatch(r.out, /tailscale serve reset/);
+  assert.doesNotMatch(r.out, /Tailscale Serve is listening/);
 });
 
 test('tailscale mode: tailscaled on a non-tailnet address still fails', () => {

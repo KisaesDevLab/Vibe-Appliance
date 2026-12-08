@@ -3801,8 +3801,9 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         ));
       }
       // Secondary: MagicDNS HTTPS URL — only when Tailscale Serve
-      // has been approved at the tailnet admin AND `tailscale serve
-      // --bg --https=443 http://127.0.0.1:80` is configured.
+      // has been approved at the tailnet admin AND a serve rule proxies
+      // to local Caddy (port 443 in tailscale mode, 8443 otherwise;
+      // magicdns_url carries the port).
       if (data.serve_configured && data.magicdns_url) {
         body.appendChild(_tailscaleUrlRow(
           'Also at: ', data.magicdns_url,
@@ -3831,7 +3832,7 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         ]));
         steps.appendChild(el('li', null, [
           'Run ',
-          el('span', { class: 'mono' }, ['sudo tailscale serve --bg --https=443 http://127.0.0.1:80']),
+          el('span', { class: 'mono' }, [data.serve_command || 'sudo tailscale serve --bg --https=8443 http://127.0.0.1:80']),
           ' on the host. First time only: it returns a URL like ',
           el('span', { class: 'mono' }, ['login.tailscale.com/f/serve?node=...']),
           ' — open it and approve Serve for the tailnet.',
