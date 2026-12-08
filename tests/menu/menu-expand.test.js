@@ -30,7 +30,7 @@ const CADDY_DOWN = {
   Error: 'failed to set up container networking: failed to bind host port 0.0.0.0:443/tcp: address already in use',
 };
 
-function fixture({ states = {}, dockerDown = false, standbyJson = null } = {}) {
+function fixture({ states = {}, dockerDown = false, standbyJson = null, config = { mode: 'lan', host_ip: '10.0.0.5' }, authUpdate = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-menu2-'));
   const app = path.join(root, 'appliance');
   for (const d of ['console/manifests', 'apps', 'lib', 'infra']) fs.mkdirSync(path.join(app, d), { recursive: true });
@@ -40,15 +40,15 @@ function fixture({ states = {}, dockerDown = false, standbyJson = null } = {}) {
     fs.copyFileSync(path.join(REPO, 'console', 'manifests', f), path.join(app, 'console', 'manifests', f));
   }
   for (const f of ['vibe-notes.yml', 'vibe-tb.yml']) fs.copyFileSync(path.join(REPO, 'apps', f), path.join(app, 'apps', f));
-  for (const f of ['menu.sh', 'menu_data.py']) fs.copyFileSync(path.join(REPO, 'lib', f), path.join(app, 'lib', f));
+  for (const f of ['menu.sh', 'menu_data.py', 'standby-host.sh']) fs.copyFileSync(path.join(REPO, 'lib', f), path.join(app, 'lib', f));
   fs.copyFileSync(path.join(REPO, 'docker-compose.yml'), path.join(app, 'docker-compose.yml'));
   fs.copyFileSync(path.join(REPO, 'infra', 'cloudflared.yml'), path.join(app, 'infra', 'cloudflared.yml'));
   fs.writeFileSync(path.join(app, 'console', 'package.json'), '{"version":"9.9.9"}');
   fs.writeFileSync(path.join(root, 'state.json'), JSON.stringify({
-    config: { mode: 'lan', host_ip: '10.0.0.5' },
+    config,
     apps: {
       'vibe-tb': { enabled: true, status: 'running', update_available: true },
-      'vibe-auth': { enabled: true, status: 'running' },
+      'vibe-auth': { enabled: true, status: 'running', update_available: authUpdate },
       'vibe-notes': { enabled: false, status: 'stopped' },
     },
   }));
@@ -112,7 +112,7 @@ case "$mode" in
 esac
 exit 0
 `, { mode: 0o755 });
-  fs.writeFileSync(path.join(fx.bin, 'vibe'), `#!/bin/bash\necho "$*" >> "${vlog}"\n[ "$1" = cookies ] && echo "opt-in:    not recorded"\nexit 0\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(fx.bin, 'vibe'), `#!/bin/bash\necho "$*" >> "${vlog}"\n[ "$1" = update ] && cat >/dev/null\n[ "$1" = cookies ] && echo "opt-in:    not recorded"\nexit 0\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(fx.bin, 'pager'), `#!/bin/bash\nfor a in "$@"; do f="$a"; done\ncat "$f" >> "${plog}"\n`, { mode: 0o755 });
   const r = spawnSync('bash', [path.join(fx.app, 'lib', 'menu.sh')], {
     env: env(fx, {
@@ -225,6 +225,29 @@ test('appliance: last update, standby and tunnel are read-only; cookies switch a
   assert.ok(calls.includes('cookies --lan-only'));
   assert.match(r.pager, /Could not ask Vibe Standby/);
   assert.match(r.pager, /Cloudflare Tunnel is not set up/);
+});
+
+test('update every app: both pending apps are updated even when `vibe update` reads stdin', { skip: !canDrive && 'needs Linux' }, () => {
+  const fx = fixture({ authUpdate: true });
+  const r = menuRun(fx, ['apps', 'updateall', 'yes', '<back>', 'exit']);
+  assert.deepEqual(r.vibe.trim().split('\n').sort(), ['update vibe-auth', 'update vibe-tb']);
+});
+
+test('standby: Redis stopped by Standby is not a warning and offers no restart', { skip: !canDrive && 'needs Linux' }, () => {
+  const EXITED = { Status: 'exited', StartedAt: SIX_DAYS_AGO, FinishedAt: SIX_DAYS_AGO, ExitCode: 0, Error: '' };
+  const fx = fixture({ config: { mode: 'lan', standby_mode: true }, states: { 'vibe-redis': EXITED } });
+  const rows = data(fx, 'core').trim().split('\n').map(l => l.split('\t'));
+  const redis = rows.find(r => r[0] === 'redis');
+  assert.equal(redis[2], 'standby-stopped');
+  assert.match(redis[5], /this box is a standby/);
+  const r = menuRun(fx, ['services', 'redis', '<back>', '<back>', 'exit']);
+  assert.match(r.wt, /Core services: all running/);
+  const redisScreen = r.wt.split('\n').filter(l => l.includes('--title redis')).join('\n');
+  assert.ok(redisScreen, 'the redis screen was shown');
+  assert.doesNotMatch(redisScreen, /Start it again|Restart it/);
+  // Off a standby, the same stopped Redis IS a warning.
+  const live = fixture({ states: { 'vibe-redis': EXITED } });
+  assert.match(menuRun(live, ['exit']).wt, /WARNING: core service not running: redis/);
 });
 
 test('the menu adds no surgical command and every new action is a vibe command', () => {

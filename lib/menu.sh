@@ -50,11 +50,18 @@ _size() {
   (( H > 30 )) && H=30; (( W > 100 )) && W=100
   (( H < 18 )) && H=18; (( W < 60 )) && W=60
   LH=$(( H - 9 ))
+  # A taller text (the main screen's header) leaves fewer rows for the list.
+  if [[ -n "${_MENU_TEXT_LINES:-}" ]]; then LH=$(( H - 8 - _MENU_TEXT_LINES )); fi
+  (( LH < 4 )) && LH=4
 }
 
 # _menu <title> <text> tag item [tag item…] → chosen tag on stdout; rc 1 = back.
 _menu() {
-  local t="$1" x="$2"; shift 2; _size
+  local t="$1" x="$2"; shift 2
+  _size
+  _MENU_TEXT_LINES="$(printf '%s\n' "$x" | fold -s -w $(( W - 4 )) | wc -l)"
+  _size
+  _MENU_TEXT_LINES=""
   "$WT" --title "$t" --notags --ok-button "Select" --cancel-button "Back" \
     --menu "$x" "$H" "$W" "$LH" "$@" 3>&1 1>&2 2>&3
 }
@@ -121,7 +128,8 @@ _core_summary() {
     [[ -n "$svc" ]] || continue
     [[ "$health" == - ]] && health=""
     [[ "$state" == unknown ]] && unknown=1
-    if [[ "$state" != running || "$health" == unhealthy ]]; then down+=("$svc"); fi
+    # standby-stopped: Vibe Standby stopped it on purpose (not live).
+    if [[ "$state" != running && "$state" != standby-stopped || "$health" == unhealthy ]]; then down+=("$svc"); fi
   done < <(python3 "$DATA" core 2>/dev/null)
   if (( unknown )); then printf 'WARNING: Docker is not answering. See Core services.'
   elif (( ${#down[@]} )); then printf 'WARNING: core service not running: %s. See Core services.' "${down[*]}"
@@ -170,13 +178,18 @@ _apps_menu() {
 # One app after another; a failure does not stop the rest. Ends with a
 # plain list of what worked and what did not.
 _update_all() {
-  local slug name enabled status update sso services ok=() bad=()
+  local slug name enabled status update sso services ok=() bad=() todo=() i
+  # Collect first, and give `vibe update` no stdin: anything in it that
+  # reads stdin would otherwise swallow the rest of the list.
   while IFS=$'\t' read -r slug name enabled status update sso services; do
-    [[ "$enabled" == yes && "$update" == yes ]] || continue
-    echo "----- ${name} -----"
-    if _vibe update "$slug"; then ok+=("$name"); else bad+=("$name"); fi
-    echo
+    [[ "$enabled" == yes && "$update" == yes ]] && todo+=("$slug" "$name")
   done < <(_apps)
+  for (( i = 0; i < ${#todo[@]}; i += 2 )); do
+    slug="${todo[i]}"; name="${todo[i+1]}"
+    echo "----- ${name} -----"
+    if _vibe update "$slug" </dev/null; then ok+=("$name"); else bad+=("$name"); fi
+    echo
+  done
   (( ${#ok[@]} )) && echo "Updated: ${ok[*]}"
   (( ${#bad[@]} )) && { echo "NOT updated (see above for why): ${bad[*]}"; return 1; }
   return 0
@@ -265,7 +278,10 @@ _follow() {
   trap ':' INT
   docker logs -f --tail 40 "$1" 2>&1
   trap - INT
-  echo
+  # A stopped container's log ends at once; let it be read before the
+  # menu draws over it.
+  echo; echo "(End of the log.)"
+  _pause
 }
 
 _app_follow() {
@@ -318,11 +334,15 @@ _service_menu() {
     IFS=$'\t' read -r _ cname state health since detail <<<"$row"
     [[ "$health" == - ]] && health=""; [[ "$since" == - ]] && since=""; [[ "$detail" == - ]] && detail=""
     text="State: ${state:-unknown}${health:+ ($health)}${since:+, $since}"
-    [[ -n "$detail" ]] && text+=$'\n'"Problem: ${detail}"
-    choice="$(_menu "$svc" "$text" \
-      restart "$([[ "$state" == running ]] && echo "Restart it" || echo "Start it again")" \
-      logs "Show its recent log lines" \
-      follow "Watch its log live (Ctrl-C to stop)")" || return 0
+    local items=()
+    if [[ "$state" == standby-stopped ]]; then
+      text+=$'\n'"${detail}. It starts again when this box is promoted."
+    else
+      [[ -n "$detail" ]] && text+=$'\n'"Problem: ${detail}"
+      items=(restart "$([[ "$state" == running ]] && echo "Restart it" || echo "Start it again")")
+    fi
+    items+=(logs "Show its recent log lines" follow "Watch its log live (Ctrl-C to stop)")
+    choice="$(_menu "$svc" "$text" "${items[@]}")" || return 0
     case "$choice" in
       restart)
         _yesno "Restart $svc" "Restart $svc?\n\nApps that depend on it stop answering for a few seconds." \

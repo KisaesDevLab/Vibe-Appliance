@@ -27,7 +27,7 @@ function opsBox({ config = { mode: 'lan' }, apps = {}, held = false, states = {}
   for (const d of ['logs', 'standby']) fs.mkdirSync(path.join(root, d));
   for (const f of ['vibe-tb.json', 'vibe-notes.json']) fs.copyFileSync(path.join(REPO, 'console', 'manifests', f), path.join(app, 'console', 'manifests', f));
   for (const f of ['vibe-tb.yml', 'vibe-notes.yml']) fs.copyFileSync(path.join(REPO, 'apps', f), path.join(app, 'apps', f));
-  for (const f of ['app-ops.sh', 'menu_data.py', 'log.sh', 'compose-files.sh', 'health-probe.sh']) fs.copyFileSync(path.join(REPO, 'lib', f), path.join(app, 'lib', f));
+  for (const f of ['app-ops.sh', 'menu_data.py', 'log.sh', 'compose-files.sh', 'health-probe.sh', 'standby-host.sh']) fs.copyFileSync(path.join(REPO, 'lib', f), path.join(app, 'lib', f));
   fs.copyFileSync(path.join(REPO, 'docker-compose.yml'), path.join(app, 'docker-compose.yml'));
   fs.writeFileSync(path.join(root, 'state.json'), JSON.stringify({ config, apps }));
   if (held) fs.writeFileSync(path.join(root, 'standby', 'boot-held.json'), '{"containers":[],"decision":"held"}');
@@ -131,6 +131,14 @@ test('restart <stopped core service>: compose up recreates it', { skip }, () => 
   assert.match(r.out, /OK: caddy is running/);
 });
 
+test('restart redis on a standby: refused (Standby stopped it on purpose)', { skip }, () => {
+  const b = opsBox({ config: { mode: 'lan', standby_mode: true }, states: { 'vibe-redis': { Status: 'exited', StartedAt: '', FinishedAt: '2026-12-01T00:00:00Z', ExitCode: 0, Error: '' } } });
+  const r = b.run('restart', 'redis');
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /stopped on purpose: this box is a standby/);
+  assert.doesNotMatch(r.docker, /^(restart|compose)/m);
+});
+
 test('restart <running core service>: docker restart', { skip }, () => {
   const r = opsBox().run('restart', 'console');
   assert.equal(r.status, 0, r.out);
@@ -157,7 +165,7 @@ function netBox({ hostBps = 16000000, debBps = 9000000, containerBytes = 1000000
   w('getent', dns ? 'echo "1.2.3.4 STREAM $2"' : 'exit 2');
   w('tailscale', `case "$1 $2" in "status --json") echo '${JSON.stringify(exitNode ? { ExitNodeStatus: { TailscaleIPs: [exitNode] } } : { ExitNodeStatus: null })}';; "serve status") echo "https://box.ts.net:8443 (tailnet only)";; esac`);
   w('ufw', 'echo "Status: active"');
-  w('docker', `case "$1" in info) exit 0;; image) ${image ? 'exit 0' : 'exit 1'};; run) echo ${containerBytes};; esac`);
+  w('docker', `case "$1" in info) exit 0;; image) ${image ? 'exit 0' : 'exit 1'};; run) echo "${containerBytes} 100.00 101.00";; esac`);
   // Interface MTU comes from /sys when it exists; point it at our stand-in.
   const r = spawnSync('bash', [path.join(REPO, 'lib', 'net-diagnose.sh')], {
     encoding: 'utf8', timeout: 60000,

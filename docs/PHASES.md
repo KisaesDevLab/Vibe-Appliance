@@ -2882,8 +2882,12 @@ Append to this list as phases complete. Format:
     button) ran `docker image prune -a`, which deleted the
     `vibe-rollback-<slug>` images, so "Undo the last update" then failed.
     It now removes unused images one by one and keeps rollback images.
+  - **Standby-aware.** On a standby or during a boot hold, Redis and the
+    tunnel connector are stopped on purpose (everything outside
+    `lib/standby-host.sh`'s CORE_SERVICES, read from there). They show as
+    "standby-stopped", raise no warning, and `vibe restart` refuses them.
   - **Verified.** `tests/menu/menu-expand.test.js` and `app-ops.test.js`
-    (29 tests) pass in `node:24-bookworm`, using stand-in whiptail,
+    pass with the rest of `tests/menu` (44 tests) in `node:24-bookworm`, using stand-in whiptail,
     docker, curl and tailscale.
   - **Not verified.** Not run on a real host. The `netcheck` thresholds
     (1 MB/s; containers 4x slower than the host) are a first guess.

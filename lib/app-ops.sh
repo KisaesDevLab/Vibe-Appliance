@@ -69,13 +69,22 @@ _container_state() { docker inspect --format '{{.State.Status}} {{if .State.Heal
 
 # ---- core service ---------------------------------------------------------
 restart_core() {
-  local svc="$1" cname state files=(-f "${APPLIANCE_DIR}/docker-compose.yml")
-  cname="$(cut -f2 <<<"$(_core_row "$svc")")"
-  state="$(cut -f3 <<<"$(_core_row "$svc")")"
+  local svc="$1" row cname state detail files
+  row="$(_core_row "$svc")"
+  cname="$(cut -f2 <<<"$row")"; state="$(cut -f3 <<<"$row")"; detail="$(cut -f6 <<<"$row")"
+  # Same file list every other compose call uses (base + override), plus
+  # the tunnel add-on for its connector.
+  compose_files ""
+  files=("${COMPOSE_FILES[@]}")
   if grep -qE "^  ${svc}:\s*$" "${APPLIANCE_DIR}/infra/cloudflared.yml" 2>/dev/null; then
     files+=(-f "${APPLIANCE_DIR}/infra/cloudflared.yml")
   fi
   [[ "$state" == unknown ]] && fail "Docker is not answering, so ${svc} cannot be restarted." "sudo systemctl restart docker, then try again"
+  # On a standby, or while Vibe Standby holds the apps at boot, Redis and
+  # the tunnel connector are stopped on purpose. A second live tunnel
+  # connector would send the firm's traffic to a box whose apps are off.
+  [[ "$state" == standby-stopped ]] && fail "${svc} is ${detail}." \
+    "nothing to do here; it starts when this box is promoted (web console: Standby)"
 
   if [[ "$state" == running ]]; then
     echo "Restarting ${svc} (${cname})…"
@@ -122,7 +131,7 @@ _app_gates() {
   enabled="$(cut -f3 <<<"$row")"; status="$(cut -f4 <<<"$row")"
   [[ "$enabled" == yes ]] || fail "${slug} is not turned on, so there is nothing to restart." "turn it on: sudo vibe enable ${slug}"
   case "$status" in
-    enabling|updating|disabling|rolling-back)
+    enabling|updating|stopping)   # what enable-app.sh, update.sh, disable-app.sh write
       fail "${slug} is busy (${status}). Restarting now would interrupt it." "wait for it to finish, then retry" ;;
   esac
 }

@@ -119,12 +119,14 @@ if command -v docker >/dev/null 2>&1 && timeout 10 docker info >/dev/null 2>&1; 
     if docker image inspect "$img" >/dev/null 2>&1; then c_img="$img"; break; fi
   done
   if [[ -n "$c_img" ]]; then
-    t0="$(date +%s.%N)"
-    got="$(timeout $(( SECS + 15 )) docker run --rm --pull=never --entrypoint sh "$c_img" -c \
-            "timeout $SECS wget -q -O - '$FAST_URL' 2>/dev/null | wc -c" 2>/dev/null | tr -dc 0-9)"
-    t1="$(date +%s.%N)"
-    c_fast="$(awk -v b="${got:-0}" -v a="$t0" -v z="$t1" 'BEGIN { d = z - a - 1; if (d < 0.5) d = 0.5; printf "%d", b / d }')"
-    row "Inside a container → Cloudflare" "$(speed_text "$c_fast")  (using ${c_img}; includes container start-up)"
+    # Timed INSIDE the container (/proc/uptime, 1/100 s), so container
+    # start-up on a slow box does not count against Docker's network.
+    # Prints: <bytes> <start> <end>
+    got="$(timeout $(( SECS + 30 )) docker run --rm --pull=never --entrypoint sh "$c_img" -c \
+            "a=\$(cut -d' ' -f1 /proc/uptime); n=\$(timeout $SECS wget -q -O - '$FAST_URL' 2>/dev/null | wc -c); b=\$(cut -d' ' -f1 /proc/uptime); echo \"\$n \$a \$b\"" \
+            2>/dev/null | tail -n1)"
+    c_fast="$(awk -v l="$got" 'BEGIN { split(l, f, " "); d = f[3] - f[2]; if (d < 0.05) d = 0.05; printf "%d", f[1] / d }')"
+    row "Inside a container → Cloudflare" "$(speed_text "$c_fast")  (using ${c_img})"
   else
     row "Inside a container" "skipped: no local image with wget (${PROBE_IMAGES})"
   fi

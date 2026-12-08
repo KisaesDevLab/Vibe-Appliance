@@ -175,6 +175,32 @@ def core_services():
     return pairs
 
 
+def standby_reason():
+    """Why Vibe Standby keeps some services stopped, or '' when it does not."""
+    cfg = load_state().get("config") or {}
+    if cfg.get("standby_mode") is True:
+        return "stopped on purpose: this box is a standby (Vibe Standby)"
+    held = os.path.join(os.environ.get("VIBE_STANDBY_DIR", os.path.join(VIBE_DIR, "standby")), "boot-held.json")
+    if os.path.exists(held):
+        return "stopped on purpose: Vibe Standby is holding the apps at boot"
+    return ""
+
+
+def standby_stops():
+    """Core compose services Vibe Standby stops on a standby or during a
+    boot hold: everything not in lib/standby-host.sh's CORE_SERVICES (read
+    from there, so the two cannot drift). Empty when Standby is not
+    holding anything."""
+    if not standby_reason():
+        return set()
+    try:
+        text = open(os.path.join(APPLIANCE_DIR, "lib", "standby-host.sh"), encoding="utf-8").read()
+        keep = set(re.search(r'^CORE_SERVICES="([^"]*)"', text, re.M).group(1).split())
+    except (OSError, AttributeError):
+        return set()
+    return {svc for svc, _ in core_services()} - keep
+
+
 def _ago(iso, now):
     """'5 minutes ago' from a Docker timestamp; '' for Docker's zero date."""
     if not iso or iso.startswith("0001-"):
@@ -232,6 +258,12 @@ def core():
             detail = (st.get("Error") or "").strip()
             if not detail and st.get("ExitCode") not in (None, 0):
                 detail = "exited with code %s" % st.get("ExitCode")
+        if state != "running" and svc in standby_stops():
+            # Stopped on purpose: on a standby and during a boot hold, Vibe
+            # Standby stops Redis and the tunnel connector (it is not live).
+            # Not a problem, and not something to start again here.
+            state = "standby-stopped"
+            detail = standby_reason() or detail
         rows.append((svc, cname, state, health, since, detail))
     return rows
 
@@ -242,7 +274,7 @@ def services_table():
     lines = ["%-*s  %-10s  %-10s  %s" % (w, "Service", "State", "Health", "Since / problem")]
     bad = 0
     for svc, _, state, health, since, detail in rows:
-        if state != "running" or health in ("unhealthy",):
+        if state not in ("running", "standby-stopped") or health in ("unhealthy",):
             bad += 1
         tail = since + (("  " + detail) if detail else "")
         lines.append("%-*s  %-10s  %-10s  %s" % (w, svc, state, health or "-", tail))

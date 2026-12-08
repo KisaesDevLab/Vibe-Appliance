@@ -104,7 +104,7 @@ case "$cmd" in
     ;;
   disk)
     echo "Disk space:"
-    df -h / /opt/vibe 2>/dev/null | awk 'NR==1 || !seen[$0]++' | sed 's/^/  /'
+    df -h / /opt/vibe 2>/dev/null | awk 'NR==1 || !seen[$0]++' | sed 's/^/  /' || true
     echo
     echo "Used by Docker (RECLAIMABLE is what 'clean up' could free):"
     docker system df 2>/dev/null | sed 's/^/  /' || echo "  Docker is not answering."

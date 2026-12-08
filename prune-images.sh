@@ -93,7 +93,9 @@ if (( standby == 0 )); then
       log_info "keeping rollback image" image="$ref"
       continue
     fi
-    if [[ "$ref" == "<none>:<none>" ]]; then target="$id"; else target="$ref"; fi
+    # An untagged image (pulled by digest: repo:<none>) cannot be removed
+    # by name; use its ID.
+    if [[ "$ref" == *":<none>" ]]; then target="$id"; else target="$ref"; fi
     if docker rmi "$target" >/dev/null 2>&1; then
       echo "Deleted: $ref" >&2
       # An image's size is counted once, when its last tag goes.
