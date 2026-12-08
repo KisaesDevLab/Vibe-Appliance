@@ -875,8 +875,14 @@ _do_pull() {
   # (pull_failure_hint). The file is overwritten on every pull.
   _PULL_OUT="${VIBE_LOG_DIR:-/opt/vibe/logs}/.last-pull.out"
   local rc=0
-  ( cd "$APPLIANCE_DIR" && \
-    compose_files "$slug" && docker compose "${COMPOSE_FILES[@]}" pull $services ) >"$_PULL_OUT" 2>&1 || rc=$?
+  # pull_watched (lib/compose-files.sh) stops and retries a download that
+  # stops making progress; rc 124 = stalled on every try.
+  _update_pull() {
+    local s="$1"; shift
+    cd "$APPLIANCE_DIR" && compose_files "$s" && docker compose "${COMPOSE_FILES[@]}" pull "$@"
+  }
+  # shellcheck disable=SC2086
+  pull_watched "$_PULL_OUT" _update_pull "$slug" $services || rc=$?
   cat "$_PULL_OUT" >>"$VIBE_LOG_FILE" 2>/dev/null || true
   return "$rc"
 }

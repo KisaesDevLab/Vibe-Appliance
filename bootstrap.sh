@@ -819,13 +819,27 @@ phase_pull() {
   out="$(mktemp)"
 
   log_step "pulling registry images (caddy, postgres, redis, duplicati, portainer, emergency-proxy)"
-  if ! ( cd "$APPLIANCE_DIR" && \
-         docker compose pull caddy postgres redis duplicati portainer emergency-proxy ) >"$out" 2>&1; then
+  # pull_watched (lib/compose-files.sh): a download that stops making
+  # progress is stopped and retried instead of hanging bootstrap forever.
+  _pull_core() {
+    cd "$APPLIANCE_DIR" && \
+      docker compose pull caddy postgres redis duplicati portainer emergency-proxy
+  }
+  local _pull_rc=0
+  pull_watched "$out" _pull_core || _pull_rc=$?
+  if (( _pull_rc != 0 )); then
     cat "$out" >>"$VIBE_LOG_FILE"
     state_set_phase pull failed "registry pull failed"
     log_error "Docker said:"
-    tail -n 12 "$out" | sed 's/^/    /' >&2
+    grep -v '^vibe: ' "$out" | uniq | tail -n 12 | sed 's/^/    /' >&2
     rm -f "$out"
+    if (( _pull_rc == 124 )); then
+      die "Pulling the core images stalled: the download stopped making progress, on every try. Nothing is half-installed; re-running is safe and keeps what already downloaded.
+  Common causes: a flaky connection to the registry (ghcr.io, docker.io); traffic routed through a Tailscale exit node; a network MTU below 1500 (VPN, PPPoE, some hypervisors).
+  Diagnose:      tailscale status --json | jq .ExitNodeStatus ; ip link | grep -o 'mtu [0-9]*' ; curl -o /dev/null --max-time 60 -w '%{speed_download} B/s' https://speed.cloudflare.com/__down?bytes=50000000
+  Fix:           re-run the same install command. Exit node set: sudo tailscale set --exit-node=   Low MTU: put {\"mtu\": 1400} in /etc/docker/daemon.json, then sudo systemctl restart docker
+  Full log:      $VIBE_LOG_FILE"
+    fi
     die "Pulling the core images failed. Nothing is half-installed; re-running is safe.
   Common causes: no internet or DNS on this server; a registry rate limit or outage (ghcr.io, docker.io); the disk is full.
   Diagnose:      df -h / && curl -sSI https://ghcr.io/v2/ | head -1
