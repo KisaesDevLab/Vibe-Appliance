@@ -235,6 +235,34 @@ _preflight_port_check() {
   ss -Hltn "sport = :${port}" 2>/dev/null | head -n1
 }
 
+# True when EVERY listener on the port is tailscaled bound to a tailnet
+# address (100.64.0.0/10 or fd7a:115c:a1e0::/48). That is what
+# `tailscale serve --https=443` (infra/tailscale-up.sh) leaves behind:
+# tailscaled binds the port on its tailnet IP only, pinned to the
+# tailscale0 device. Without root, ss -p shows no process names, so
+# this returns false and the generic check applies.
+_preflight_port_tailscale_only() {
+  local port="$1"
+  local lines
+  lines="$(ss -Hltnp "sport = :${port}" 2>/dev/null)"
+  [[ -n "$lines" ]] || return 1
+  local line local_addr
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" == *'"tailscaled"'* ]] || return 1
+    local_addr="$(awk '{print $4}' <<<"$line")"
+    local_addr="${local_addr#[}"
+    case "$local_addr" in
+      100.*) # 100.64.0.0/10 → second octet 64..127
+        local o2="${local_addr#100.}"; o2="${o2%%.*}"
+        [[ "$o2" =~ ^[0-9]+$ ]] && (( o2 >= 64 && o2 <= 127 )) || return 1 ;;
+      fd7a:115c:a1e0:*) ;;
+      *) return 1 ;;
+    esac
+  done <<<"$lines"
+  return 0
+}
+
 preflight_port() {
   local port="$1"
   local owner_container="${2:-vibe-caddy}"
@@ -247,6 +275,30 @@ preflight_port() {
     local who=""
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
       who="$(ss -Hltnp "sport = :${port}" 2>/dev/null | head -n1)"
+    fi
+
+    # Tailscale Serve: on a re-run in tailscale mode, tailscaled holding
+    # the port on the tailnet IP is our own `tailscale serve` rule, not a
+    # conflict — Caddy binds 127.0.0.1 in that mode (_write_compose_env_file
+    # in bootstrap.sh), and tailscaled's socket is pinned to tailscale0, so
+    # the two coexist. In domain/LAN mode Caddy binds 0.0.0.0, which the
+    # kernel refuses while tailscaled holds the same port, so it stays a
+    # failure there, with a hint aimed at the actual cause.
+    if _preflight_port_tailscale_only "$port"; then
+      if [[ "${CONFIG_MODE:-}" == "tailscale" ]]; then
+        log_check_pass "$title (tailnet address held by tailscale serve; Caddy binds 127.0.0.1)"
+        return 0
+      fi
+      log_check_fail "$title" \
+        "Tailscale Serve is listening on port ${port} of this host's tailnet address." \
+        "cause:This host was set up in tailscale mode before (bootstrap runs \`tailscale serve --https=443\`), and is now being set up in ${CONFIG_MODE:-another} mode." \
+        "cause:Someone ran \`tailscale serve\` or \`tailscale funnel\` on this host by hand." \
+        "diagnose:sudo tailscale serve status" \
+        "fix:If this host should stay in tailscale mode: sudo bash /opt/vibe/appliance/bootstrap.sh --mode tailscale" \
+        "fix:Otherwise remove the Serve rules (Tailscale itself keeps running): sudo tailscale serve reset" \
+        "fix:Re-run bootstrap. Pre-flight should now pass."
+      [[ -n "$who" ]] && printf '        Listener: %s\n\n' "$who" >&2 || true
+      return 1
     fi
 
     # Idempotency: if our own container is already running, the port
