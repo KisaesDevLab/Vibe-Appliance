@@ -69,10 +69,14 @@ ts_serve_converge() {
   if ! grep -qx "$want" <<<"$ports"; then
     log_step "moving tailscale serve for this appliance to port ${want}" mode="$mode"
     if ! timeout 30 tailscale serve --bg --https="$want" "$TS_SERVE_CADDY_TARGET" >>"${VIBE_LOG_FILE:-/dev/null}" 2>&1; then
-      log_warn "could not add the tailscale serve rule on port ${want}" \
+      log_warn "could not add the tailscale serve rule on port ${want}; the tailnet HTTPS address is off until it is added" \
         "diagnose:sudo tailscale serve status" \
         "fix:sudo timeout 30 tailscale serve --bg --https=${want} ${TS_SERVE_CADDY_TARGET}"
-      return 1
+      rc=1
+      # In tailscale mode the old rule (8443) harms nothing: keep it so
+      # the tailnet HTTPS address still works. Outside it the old rule is
+      # on 443 and keeps Caddy from starting, so it goes regardless.
+      [[ "$want" == "443" ]] && return 1
     fi
   fi
   for p in $ports; do

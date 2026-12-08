@@ -70,9 +70,13 @@ async function convergeServe(tsHost, mode, { create = false } = {}) {
     const add = await tsHost('serve', '--bg', `--https=${want}`, CADDY_TARGET);
     if (add.code !== 0) {
       result.errors.push(`serve --https=${want}: ${(add.stderr || add.stdout || '').trim()}`);
-      return result; // keep the old rule rather than leave no tailnet HTTPS at all
+      // Tailscale mode: the old rule (8443) harms nothing, so keep it and
+      // the tailnet HTTPS address keeps working. Otherwise the old rule
+      // is on 443 and keeps Caddy from starting, so it goes regardless.
+      if (want === 443) return result;
+    } else {
+      result.added = true;
     }
-    result.added = true;
   }
   for (const p of ports) {
     if (p === want) continue;

@@ -2844,11 +2844,15 @@ Append to this list as phases complete. Format:
     URL from the port the Caddy rule actually uses, and a lone :9090 rule
     no longer counts as "serve configured". Doctor fails when the port
     doesn't match the mode.
+  - **Failure handling.** If adding the 8443 rule fails outside tailscale
+    mode, the :443 rule is still removed. Caddy starting matters more than
+    the tailnet HTTPS address. Standby promote runs bootstrap before it
+    brings Caddy up, so it gets the move.
   - **Verified.** `tests/bootstrap/tailscale-serve-port.test.js` and
     `preflight-tailscale-serve.test.js` pass in `node:24-bookworm`,
     using a stand-in `tailscale` CLI.
   - **Not verified.** Not yet run on a real host. The
     `tailscale serve status --json` shape is assumed, not checked against
-    a live daemon. The ts.net origin was never in the apps' allowed
-    origins in LAN mode, so tailnet-address sign-in there is unchanged by
-    this fix.
+    a live daemon. Sign-in through `https://…ts.net:8443/<app>/` is
+    untested. A grep found no ts.net origin in LAN-mode app env
+    rendering, so this fix should not change it either way.

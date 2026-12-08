@@ -102,11 +102,17 @@ test('shell: a :443 rule that is not ours is left alone', () => {
   assert.deepEqual(r.calls, ['serve status --json']);
 });
 
-test('shell: if adding :8443 fails, the :443 rule is kept and it returns non-zero', () => {
-  const r = box({ [`${HOST}:443`]: CADDY }, { failAdd: true }).run('lan');
+test('shell: lan mode, adding :8443 fails → :443 is still released so Caddy can start', () => {
+  const r = box({ [`${HOST}:443`]: CADDY, [`${HOST}:9090`]: COCKPIT }, { failAdd: true }).run('lan');
   assert.notEqual(r.status, 0);
-  assert.deepEqual(Object.keys(r.web), [`${HOST}:443`]);
+  assert.deepEqual(Object.keys(r.web), [`${HOST}:9090`]);
   assert.match(r.stdout + r.stderr, /could not add the tailscale serve rule on port 8443/);
+});
+
+test('shell: tailscale mode, adding :443 fails → the harmless :8443 rule is kept', () => {
+  const r = box({ [`${HOST}:8443`]: CADDY }, { failAdd: true }).run('tailscale');
+  assert.notEqual(r.status, 0);
+  assert.deepEqual(Object.keys(r.web), [`${HOST}:8443`]);
 });
 
 // ---- console/lib/tailscale-serve.js ------------------------------------
@@ -159,11 +165,19 @@ test('js: convergeServe without create leaves an absent rule absent; with create
   assert.deepEqual(Object.keys(t.web), [`${HOST}:8443`]);
 });
 
-test('js: convergeServe keeps the old rule when the add fails', async () => {
+test('js: lan mode, add fails → :443 still released (Caddy must be able to start)', async () => {
   const t = fakeTsHost({ [`${HOST}:443`]: CADDY }, { failAdd: true });
   const r = await tss.convergeServe(t.fn, 'lan');
   assert.equal(r.errors.length, 1);
-  assert.deepEqual(Object.keys(t.web), [`${HOST}:443`]);
+  assert.deepEqual(r.removed, [443]);
+  assert.deepEqual(t.web, {});
+});
+
+test('js: tailscale mode, add fails → the :8443 rule is kept', async () => {
+  const t = fakeTsHost({ [`${HOST}:8443`]: CADDY }, { failAdd: true });
+  const r = await tss.convergeServe(t.fn, 'tailscale');
+  assert.equal(r.errors.length, 1);
+  assert.deepEqual(Object.keys(t.web), [`${HOST}:8443`]);
 });
 
 // ---- wiring --------------------------------------------------------------
