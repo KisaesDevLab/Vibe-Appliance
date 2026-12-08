@@ -809,9 +809,18 @@ vibe menu
 A full-screen menu opens. Use the arrow keys and Enter, and Esc or
 **Back** to go back. From it you can:
 
-- turn apps on and off, update them and undo an update;
+- turn apps on and off, update them (one app or every app with an
+  update), undo an update, restart an app, check its health and watch
+  its log live;
+- see the core services (web server, database, console, Vibe Standby)
+  and start one again. The main screen warns when one is down; if the
+  web server (Caddy) is down, no app address works;
 - run the health check;
-- update the appliance itself;
+- update the appliance, see how the last update went and how to undo it;
+- see Vibe Standby and Cloudflare Tunnel status, and switch session
+  cookies for the emergency ports;
+- diagnose slow or failing downloads (Network → Diagnose);
+- see disk space and remove images no app uses;
 - see passwords, including each app's emergency login;
 - check single sign-on, backups, logs, and network and firewall settings.
 
@@ -828,6 +837,10 @@ Two commands are handy on their own:
 | Command | What it does |
 | --- | --- |
 | `vibe apps` | Lists every app, its status and whether an update is waiting. |
+| `vibe services` | Lists the core services and why one is not running. |
+| `sudo vibe restart <service or app>` | Restarts one, or starts a stopped core service again, then checks it came back. |
+| `sudo vibe netcheck` | Explains slow or failing downloads: this server vs inside Docker, DNS, registries, MTU, Tailscale exit node. Changes nothing. |
+| `vibe disk` | Disk space and what Docker uses. |
 | `sudo vibe self-update` | Updates the appliance and shows its progress. It keeps running if your SSH session drops; `sudo vibe self-update --status` shows how it went. |
 
 ---
