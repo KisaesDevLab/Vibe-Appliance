@@ -52,6 +52,14 @@ if ! declare -F operator_owned_keys >/dev/null 2>&1; then
   . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/operator-keys.sh"
 fi
 
+# The compose pull for an app's services, as one command pull_watched can
+# run and stop. It runs in a background subshell, so the cd does not leak.
+_enable_pull() {
+  local slug="$1"; shift
+  cd "$APPLIANCE_DIR" && compose_files "$slug" && \
+    docker compose "${COMPOSE_FILES[@]}" pull --include-deps "$@"
+}
+
 # enable_app <slug>
 enable_app() {
   local slug="${1:-}"
@@ -188,8 +196,9 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
   if (( _have_all )); then
     log_info "every image for $slug is already on this box (pulled at the last sync); not contacting the registry" slug="$slug"
   # shellcheck disable=SC2086
-  elif ! ( cd "$APPLIANCE_DIR" && \
-         compose_files "$slug" && docker compose "${COMPOSE_FILES[@]}" pull --include-deps $services ) >"$_pull_out" 2>&1; then
+  # pull_watched (lib/compose-files.sh) stops and retries a stalled
+  # download; an enable started from the console would otherwise hang.
+  elif ! pull_watched "$_pull_out" _enable_pull "$slug" $services; then
     cat "$_pull_out" >>"$VIBE_LOG_FILE" 2>/dev/null || true
     local _hint
     _hint="$(pull_failure_hint "$_pull_out")"

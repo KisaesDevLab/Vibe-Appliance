@@ -77,7 +77,9 @@ compose_files() {
 # Idempotency: pure; reads the file, prints one line.
 pull_failure_hint() {
   local out="${1:-}"
-  if [[ -f "$out" ]] && grep -qiE 'unauthorized|denied|authentication required|403 Forbidden' "$out"; then
+  if [[ -f "$out" ]] && grep -q '^vibe: pull stalled' "$out"; then
+    printf '%s' "the download stopped making progress and was stopped. Usually a flaky connection to the registry: retry. If it stalls again at the same point, check for a Tailscale exit node (tailscale status --json | jq .ExitNodeStatus) or a network MTU below 1500 (set {\"mtu\": 1400} in /etc/docker/daemon.json, then systemctl restart docker)."
+  elif [[ -f "$out" ]] && grep -qiE 'unauthorized|denied|authentication required|403 Forbidden' "$out"; then
     if [[ -f "${VIBE_DIR:-/opt/vibe}/docker/config.json" ]]; then
       printf '%s' "the registry refused the image: the saved GitHub token was revoked or expired, it has no access to this image, or the image is not published. Check Configuration → System → GitHub access (Test)."
     else
@@ -93,6 +95,86 @@ pull_failure_hint() {
   else
     printf '%s' "common causes: no internet, DNS, or a registry outage or rate limit; retry in a minute."
   fi
+}
+
+# pull_watched <outfile> <command> [args...]
+#
+# Run an image pull (any command: a `docker compose ... pull`, or a
+# function wrapping one) with its output captured in <outfile>, and stop
+# it when it stalls. A registry connection can hang mid-layer forever:
+# compose keeps printing the same "Downloading 13.63MB" line and never
+# exits, so a bootstrap or an enable started from the console just sits
+# there. "Progress" is a new distinct output line: a moving download
+# changes its byte count, a stalled one repeats itself.
+#
+#   VIBE_PULL_STALL_SECS      no new line for this long = stalled (300)
+#   VIBE_PULL_ATTEMPTS        tries in total when a pull stalls (2); layers
+#                             already downloaded are kept between tries
+#   VIBE_PULL_HEARTBEAT_SECS  print the latest progress line this often (60;
+#                             0 = never), so a slow pull doesn't look hung
+#
+# Returns the command's own exit code, or 124 when every attempt
+# stalled. On a stall, <outfile> ends with a "vibe: pull stalled" line
+# that pull_failure_hint recognises.
+#
+# Idempotency: a pull is idempotent; a stopped one is simply re-run.
+# Reverse: none needed; nothing but image layers is written.
+pull_watched() {
+  local out="$1"; shift
+  local stall="${VIBE_PULL_STALL_SECS:-300}" attempts="${VIBE_PULL_ATTEMPTS:-2}"
+  local beat="${VIBE_PULL_HEARTBEAT_SECS:-60}" poll="${VIBE_PULL_POLL_SECS:-2}"
+  local try=1 pid seen n changed beat_at rc
+  : >"$out"
+  while :; do
+    "$@" >>"$out" 2>&1 &
+    pid=$!
+    seen=-1; changed=$SECONDS; beat_at=$SECONDS
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep "$poll"
+      n="$(sort -u "$out" 2>/dev/null | wc -l)" || n=0
+      if [[ "$n" != "$seen" ]]; then seen="$n"; changed=$SECONDS; fi
+      if (( SECONDS - changed >= stall )); then
+        _pull_kill_tree "$pid"
+        wait "$pid" 2>/dev/null || true
+        printf 'vibe: pull stalled: no new download progress for %ss (attempt %s of %s); stopped it.\n' \
+          "$stall" "$try" "$attempts" >>"$out"
+        break
+      fi
+      if (( beat > 0 && SECONDS - beat_at >= beat )); then
+        beat_at=$SECONDS
+        log_info "still pulling: $(grep -v '^vibe: ' "$out" 2>/dev/null | tail -n1 | cut -c1-120)"
+      fi
+    done
+    if ! tail -n1 "$out" 2>/dev/null | grep -q '^vibe: pull stalled'; then
+      rc=0; wait "$pid" || rc=$?
+      return "$rc"
+    fi
+    if (( try >= attempts )); then
+      return 124
+    fi
+    try=$((try + 1))
+    log_warn "image download stalled for ${stall}s; retrying (attempt ${try} of ${attempts})" \
+      "diagnose:tailscale status --json | jq .ExitNodeStatus; curl -sSI https://ghcr.io/v2/ | head -1"
+  done
+}
+
+# Stop a process and everything it started (docker → docker-compose).
+# Killing only the top pid would leave compose running on its own.
+_pull_kill_tree() {
+  local c
+  for c in $(_pull_children "$1"); do _pull_kill_tree "$c"; done
+  kill -TERM "$1" 2>/dev/null || true
+}
+
+# Child pids of a process. pgrep is not in the console image
+# (node:24-bookworm-slim has no procps), so fall back to /proc.
+_pull_children() {
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -P "$1" 2>/dev/null || true
+    return 0
+  fi
+  grep -l "^PPid:[[:space:]]*$1\$" /proc/[0-9]*/status 2>/dev/null \
+    | sed -E 's#^/proc/([0-9]+)/status$#\1#' || true
 }
 
 # registry_auth_env
