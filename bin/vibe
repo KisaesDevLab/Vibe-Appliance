@@ -25,6 +25,16 @@ COMMANDS
   menu                         Full-screen menu: manage everything below with
                                the arrow keys, no commands to type.
   apps                         List the apps, their status and updates.
+  services                     List the core services (Caddy, Postgres, Redis,
+                               console, …): running or not, and why not.
+  restart <service|app>        Restart a core service (a stopped one is
+                               started again) or an app's running containers,
+                               then check it came back healthy.
+  health  <app>                Ask an app's health endpoint once.
+  netcheck                     Diagnose slow or failing downloads: this
+                               server vs inside Docker, DNS, registries, MTU,
+                               Tailscale exit node. Read-only.
+  disk                         Disk space, and what Docker uses.
   self-update [--no-follow | --status]
                                Update the appliance itself (runs on its own;
                                a dropped SSH session does not stop it).
@@ -82,6 +92,25 @@ case "$cmd" in
     ;;
   apps)
     exec python3 "${APPLIANCE_DIR}/lib/menu_data.py" table
+    ;;
+  services)
+    exec python3 "${APPLIANCE_DIR}/lib/menu_data.py" services
+    ;;
+  restart|health)
+    exec /bin/bash "${APPLIANCE_DIR}/lib/app-ops.sh" "$cmd" "$@"
+    ;;
+  netcheck)
+    exec /bin/bash "${APPLIANCE_DIR}/lib/net-diagnose.sh" "$@"
+    ;;
+  disk)
+    echo "Disk space:"
+    df -h / /opt/vibe 2>/dev/null | awk 'NR==1 || !seen[$0]++' | sed 's/^/  /' || true
+    echo
+    echo "Used by Docker (RECLAIMABLE is what 'clean up' could free):"
+    docker system df 2>/dev/null | sed 's/^/  /' || echo "  Docker is not answering."
+    echo
+    echo "Free space by removing unused images (rollback images are kept):"
+    echo "  sudo bash ${APPLIANCE_DIR}/prune-images.sh"
     ;;
   self-update)
     exec /bin/bash "${APPLIANCE_DIR}/lib/self-update-launch.sh" "$@"

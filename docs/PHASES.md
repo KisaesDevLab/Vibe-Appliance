@@ -2856,3 +2856,38 @@ Append to this list as phases complete. Format:
     a live daemon. Sign-in through `https://…ts.net:8443/<app>/` is
     untested. A grep found no ts.net origin in LAN-mode app env
     rendering, so this fix should not change it either way.
+- **2026-12-07 — Text menu, second set of screens (feat).** `vibe menu`
+  gains:
+  - **Core services.** The list comes from `docker-compose.yml`, plus the
+    tunnel add-on once it is set up. Each shows its state and Docker's
+    reason when it is down, with an option to restart or start it again.
+    The main screen warns when one is down; one host's Caddy was down for
+    six days unnoticed.
+  - **App screens.** Restart, check health, watch the log live, and
+    update every app that has an update.
+  - **Network diagnosis** (`vibe netcheck`). Compares download speed from
+    this server with speed inside Docker, and checks DNS, the registries,
+    MTU, a Tailscale exit node and the firewall, then names the likely
+    cause.
+  - **Disk.** Disk space, and removing images no app uses.
+  - **Appliance section.** Update, last update and how to undo it,
+    Standby status, Tunnel status, and the session cookie switch.
+
+  Every action is a `vibe` command: `services`, `restart`, `health`,
+  `netcheck`, `disk`. The refusals live in `lib/app-ops.sh`, not in the
+  menu. An app restart is refused on a standby, during a boot hold, when
+  the app is off, or while it is busy, and it restarts only running
+  containers.
+  - **Fix found along the way.** `prune-images.sh` (also the console's
+    button) ran `docker image prune -a`, which deleted the
+    `vibe-rollback-<slug>` images, so "Undo the last update" then failed.
+    It now removes unused images one by one and keeps rollback images.
+  - **Standby-aware.** On a standby or during a boot hold, Redis and the
+    tunnel connector are stopped on purpose (everything outside
+    `lib/standby-host.sh`'s CORE_SERVICES, read from there). They show as
+    "standby-stopped", raise no warning, and `vibe restart` refuses them.
+  - **Verified.** `tests/menu/menu-expand.test.js` and `app-ops.test.js`
+    pass with the rest of `tests/menu` (44 tests) in `node:24-bookworm`, using stand-in whiptail,
+    docker, curl and tailscale.
+  - **Not verified.** Not run on a real host. The `netcheck` thresholds
+    (1 MB/s; containers 4x slower than the host) are a first guess.
