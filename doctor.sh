@@ -53,6 +53,8 @@ VIBE_DISK_HISTORY="${VIBE_DISK_HISTORY:-${VIBE_DIR}/data/.disk-history}"
 . "${APPLIANCE_DIR}/lib/preflight.sh"
 # shellcheck source=/dev/null
 . "${APPLIANCE_DIR}/lib/health-probe.sh"
+# shellcheck source=/dev/null
+. "${APPLIANCE_DIR}/lib/tailscale-serve.sh"
 log_init
 
 DOCTOR_JSON=0
@@ -738,11 +740,20 @@ print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || echo 
 check_tailscale_serve() {
   _check_begin "Tailscale serve config"
   command -v tailscale >/dev/null 2>&1 || { _check_warn "tailscale not installed; skipping"; return; }
-  if tailscale serve status 2>/dev/null | grep -q '127.0.0.1:80'; then
-    _check_pass "tailscale serve → 127.0.0.1:80 configured"
-  else
+  # Port by mode (lib/tailscale-serve.sh): 443 in tailscale mode, 8443
+  # otherwise — in LAN/domain mode Caddy needs 0.0.0.0:443 itself.
+  local want ports
+  want="$(ts_serve_port_for_mode "$(_state_get config.mode)")"
+  ports="$(ts_serve_caddy_ports | tr '\n' ' ')"
+  ports="${ports% }"
+  if [[ -z "$ports" ]]; then
     _check_fail "no tailscale serve route to local Caddy" \
-      "Fix: sudo tailscale serve --bg --https=443 http://127.0.0.1:80"
+      "Fix: sudo tailscale serve --bg --https=${want} http://127.0.0.1:80"
+  elif [[ "$ports" != "$want" ]]; then
+    _check_fail "tailscale serve fronts Caddy on port(s) ${ports}; this mode needs ${want} only" \
+      "Fix: sudo bash ${APPLIANCE_DIR}/bootstrap.sh (it moves the rule). By hand: sudo tailscale serve --bg --https=${want} http://127.0.0.1:80, then sudo tailscale serve --https=<old-port> off"
+  else
+    _check_pass "tailscale serve :${want} → 127.0.0.1:80 configured"
   fi
 }
 

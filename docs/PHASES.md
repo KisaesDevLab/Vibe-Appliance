@@ -2823,3 +2823,32 @@ Append to this list as phases complete. Format:
     held no secret.
   - **Not verified.** No fresh Ubuntu host. Lines logged before the update
     stay in Docker's log for `vibe-caddy` (TROUBLESHOOTING.md, "Logs").
+- **2026-12-07 — Tailscale serve port follows the mode (fix).** In LAN
+  and domain mode Caddy publishes `0.0.0.0:443`, and the kernel refuses
+  that bind while tailscaled holds 443 on the tailnet address. Serving
+  the tailnet address on 443 in every mode (bootstrap's `--tailscale`,
+  the console's Connect, the settings-page instructions) left Caddy
+  unable to start after its next restart; one LAN-mode host had Caddy
+  down for six days.
+  - **Rule.** Tailscale mode serves on 443. LAN and domain mode serve on
+    8443 (`https://<host>.<tailnet>.ts.net:8443`). One helper per
+    language: `lib/tailscale-serve.sh` and `console/lib/tailscale-serve.js`.
+  - **Existing hosts.** Bootstrap moves the appliance's own rule (the one
+    that proxies to `http://127.0.0.1:80`) to the mode's port before
+    pre-flight. Self-update runs bootstrap, so it gets the same move.
+    Other serve rules, including Cockpit's :9090, are left alone. The
+    console's mode switch moves the rule too: before recreating Caddy
+    when leaving tailscale mode, and after recreating it when entering.
+  - **Also.** Connect no longer runs `tailscale serve reset`, which had
+    been dropping the Cockpit :9090 rule. The console builds the tailnet
+    URL from the port the Caddy rule actually uses, and a lone :9090 rule
+    no longer counts as "serve configured". Doctor fails when the port
+    doesn't match the mode.
+  - **Verified.** `tests/bootstrap/tailscale-serve-port.test.js` and
+    `preflight-tailscale-serve.test.js` pass in `node:24-bookworm`,
+    using a stand-in `tailscale` CLI.
+  - **Not verified.** Not yet run on a real host. The
+    `tailscale serve status --json` shape is assumed, not checked against
+    a live daemon. The ts.net origin was never in the apps' allowed
+    origins in LAN mode, so tailnet-address sign-in there is unchanged by
+    this fix.

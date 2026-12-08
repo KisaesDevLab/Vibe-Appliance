@@ -532,7 +532,7 @@ phase_tailscale() {
   if [[ "$needs_tailscale" == "true" ]]; then
     log_step "running infra/tailscale-up.sh"
     export CONFIG_TAILSCALE_AUTHKEY
-    if ! ( cd "$APPLIANCE_DIR" && /bin/bash infra/tailscale-up.sh ); then
+    if ! ( cd "$APPLIANCE_DIR" && CONFIG_MODE="$CONFIG_MODE" /bin/bash infra/tailscale-up.sh ); then
       state_set_phase tailscale failed "tailscale-up failed"
       die "tailscale install/up failed. See $VIBE_LOG_FILE."
     fi
@@ -1828,6 +1828,14 @@ ${_naming_errors}
   fi
 
   log_info "bootstrap starting" mode="$CONFIG_MODE" appliance_dir="$APPLIANCE_DIR"
+
+  # Put this appliance's own `tailscale serve` rule on the port that fits
+  # the mode BEFORE pre-flight looks at :443 (lib/tailscale-serve.sh).
+  # Older releases served on :443 in every mode, which in LAN and domain
+  # mode keeps Caddy from binding 0.0.0.0:443. Only our own rule (proxy to
+  # http://127.0.0.1:80) is moved; a failure is left for pre-flight to
+  # report with its fix.
+  ts_serve_converge "$CONFIG_MODE" || true
 
   phase_preflight
   phase_docker

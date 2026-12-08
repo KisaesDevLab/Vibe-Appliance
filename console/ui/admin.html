@@ -357,6 +357,7 @@
             <li>The Tailscale panel shows <em>✓ Tailnet connected</em> with a clickable/copyable <span class="mono">https://&lt;host&gt;.&lt;your-tailnet&gt;.ts.net</span>.</li>
             <li>From any tailnet member: that URL loads <span class="mono">/admin</span> with a valid Tailscale-CA cert.</li>
             <li>Cockpit on the tailnet: <span class="mono">https://&lt;host&gt;.&lt;your-tailnet&gt;.ts.net:9090</span>.</li>
+            <li>In <em>LAN</em> or <em>Domain</em> mode the tailnet address ends in <span class="mono">:8443</span> (<span class="mono">https://&lt;host&gt;.&lt;your-tailnet&gt;.ts.net:8443</span>). Caddy uses port 443 itself in those modes, so Tailscale serves on 8443. In <em>Tailscale-only</em> mode it is the plain address on 443.</li>
           </ul>
 
           <p><strong>Gotchas</strong></p>

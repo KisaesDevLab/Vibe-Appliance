@@ -29,6 +29,7 @@ const landingOrderLib = require('./lib/landing-order');
 const landingGate = require('./lib/landing-gate');
 const { validateSettingValue } = require('./lib/settings-validate');
 const { createStandbyControl } = require('./lib/standby-control');
+const tsServe = require('./lib/tailscale-serve');
 
 // ----- config -----------------------------------------------------------
 
@@ -3760,7 +3761,7 @@ function runOnHost(shellCommand) {
 // refreshes hit /admin/status every 15s and we want < one probe
 // cost per refresh cycle while keeping the value fresh.
 const _DAEMON_TTL_MS = 10 * 1000;
-const _EMPTY_DAEMON = { backendState: null, hostname: null, ip: null, serve_configured: false };
+const _EMPTY_DAEMON = { backendState: null, hostname: null, ip: null, serve_configured: false, serve_port: null };
 let _daemonCache = { value: { ..._EMPTY_DAEMON }, ts: 0 };
 
 let _daemonInflight = null;
@@ -3807,10 +3808,14 @@ async function _liveTailscaleStateUncached() {
   // any serve rule is currently configured so the UI can decide
   // whether to surface the MagicDNS HTTPS URL alongside the IP one.
   // Only meaningful when daemon is Running; skip the probe otherwise.
+  // Only a rule that proxies to local Caddy counts (a lone Cockpit :9090
+  // rule does not), and its port goes into the URL: 443 in tailscale
+  // mode, 8443 otherwise (lib/tailscale-serve.js).
   if (out.backendState === 'Running') {
-    const serveProbe = await tsHost('serve', 'status');
-    const text = (serveProbe.stdout || '').trim();
-    out.serve_configured = serveProbe.code === 0 && text && text !== 'No serve config';
+    const serveProbe = await tsHost('serve', 'status', '--json');
+    const ports = serveProbe.code === 0 ? tsServe.caddyServePorts(serveProbe.stdout) : [];
+    out.serve_port = tsServe.activeServePort(ports, (readState().config || {}).mode);
+    out.serve_configured = out.serve_port !== null;
   }
   return out;
 }
@@ -3930,8 +3935,8 @@ const NETWORK_MODES_SET = new Set(NETWORK_MODES);
 // appliance.env + sets TAILSCALE_ENABLED=true BEFORE invoking tsHost
 // so a partial failure (auth succeeds but serve-config fails) still
 // leaves the state consistent for a panel refresh. On exit 0, also
-// runs `tailscale serve --bg --https=443 http://127.0.0.1:80` (the
-// same idempotent re-apply infra/tailscale-up.sh does) and burns
+// runs `tailscale serve --bg --https=<443|8443> http://127.0.0.1:80`
+// (port by mode; the same re-apply infra/tailscale-up.sh does) and burns
 // the auth key.
 const TAILSCALE_AUTHKEY_RE = /^tskey-(auth|client)-[A-Za-z0-9-]{10,200}$/;
 
@@ -3988,9 +3993,12 @@ app.post('/api/v1/admin/tailscale/connect', requireAdmin, testRateLimit, globalO
 
   // Re-apply serve config; idempotent. Failures here are warnings,
   // not fatal — auth succeeded, the tailnet URL just won't terminate
-  // TLS automatically.
-  const serveReset = await tsHost('serve', 'reset');
-  const serve      = await tsHost('serve', '--bg', '--https=443', 'http://127.0.0.1:80');
+  // TLS automatically. Port by mode (lib/tailscale-serve.js): 443 in
+  // tailscale mode, 8443 in LAN/domain mode, where Caddy publishes
+  // 0.0.0.0:443 and could not start if tailscaled held 443. Converges
+  // only the Caddy rule; Cockpit's :9090 rule is left in place.
+  const serveRes = await tsServe.convergeServe(tsHost, (readState().config || {}).mode, { create: true });
+  const serve = { code: serveRes.errors.length ? 1 : 0, stderr: serveRes.errors.join('; ') };
 
   // Burn the authkey from appliance.env now that we're connected.
   try { setApplianceEnv('TAILSCALE_AUTHKEY', ''); }
@@ -4144,7 +4152,9 @@ app.get('/api/v1/admin/tailscale/status', requireAdmin, async (_req, res) => {
     tailnet_ip:          null,   // 100.x.x.x — Self.TailscaleIPs[0]
     magicdns_url:        null,   // https://<hostname>
     tailnet_ip_url:      null,   // http://<tailnet-ip> — always works while daemon is up
-    serve_configured:    false,  // `tailscale serve status` reports configured rules
+    serve_configured:    false,  // a serve rule proxies to local Caddy
+    serve_port:          null,   // that rule's port (443 tailscale mode, 8443 otherwise)
+    serve_command:       null,   // the command that adds it for the current mode
     current_hostname:    null,   // Self.HostName — what the hostname-edit field shows
     key_expiry_iso:      null,
     key_expires_in_days: null,
@@ -4162,7 +4172,7 @@ app.get('/api/v1/admin/tailscale/status', requireAdmin, async (_req, res) => {
     tsHost('status', '--json'),
     runOnHost('tailscale version 2>/dev/null | head -1 || true'),
     _cachedAptAvailable(),
-    tsHost('serve', 'status'),
+    tsHost('serve', 'status', '--json'),
   ]);
 
   if (probe.code === 0) {
@@ -4222,9 +4232,18 @@ app.get('/api/v1/admin/tailscale/status', requireAdmin, async (_req, res) => {
   // serve_configured: `tailscale serve status` reports either
   // "No serve config" or a rules table. Non-zero exit code happens
   // when Tailscale Serve hasn't been approved at the tailnet admin.
+  // Only a rule proxying to local Caddy counts; its port (443 in
+  // tailscale mode, 8443 otherwise) goes into magicdns_url.
   {
-    const text = (serveResult.stdout || '').trim();
-    out.serve_configured = serveResult.code === 0 && !!text && text !== 'No serve config';
+    const mode = (readState().config || {}).mode;
+    const ports = serveResult.code === 0 ? tsServe.caddyServePorts(serveResult.stdout) : [];
+    const port = tsServe.activeServePort(ports, mode);
+    out.serve_configured = port !== null;
+    out.serve_port = port;
+    out.serve_command = tsServe.serveCommand(mode);
+    if (out.tailnet_hostname) {
+      out.magicdns_url = tsServe.tailnetBaseUrl(out.tailnet_hostname, port || tsServe.servePortForMode(mode));
+    }
   }
 
   // authkey_pending: when appliance.env has a non-empty TAILSCALE_AUTHKEY,
@@ -4458,6 +4477,23 @@ app.post('/api/v1/admin/network-mode/switch', requireAdmin, testRateLimit, globa
     // lan↔domain). Brief — Caddy's restart costs ~2-4 seconds; the
     // operator sees a transient blip if they're hitting an app at the
     // same instant.
+    //
+    // Tailscale serve follows the mode (lib/tailscale-serve.js): 443 in
+    // tailscale mode, 8443 otherwise. Order matters. Leaving tailscale
+    // mode, tailscaled must let go of 443 BEFORE Caddy is recreated on
+    // 0.0.0.0:443, or Docker cannot start Caddy at all. Entering it,
+    // Caddy must leave 0.0.0.0:443 first, so the move happens after the
+    // recreate. Only an existing Caddy rule is moved; none is created.
+    const moveServe = async () => {
+      const r = await tsServe.convergeServe(tsHost, mode);
+      if (r.errors.length) {
+        log('warn', 'tailscale serve not moved to the port for this mode', { mode, port: r.port, errors: r.errors.map(e => trim(e, 200)) });
+      } else if (r.added || r.removed.length) {
+        log('info', 'tailscale serve moved for mode switch', { mode, port: r.port, removed: r.removed });
+      }
+      _invalidateDaemonCache();
+    };
+    if (mode !== 'tailscale') await moveServe();
     const portRecreate = await new Promise((resolve) => {
       const child = trackChild(spawn('docker', [
         'compose', '-f', path.join(APPLIANCE_DIR, 'docker-compose.yml'),
@@ -4480,6 +4516,7 @@ app.post('/api/v1/admin/network-mode/switch', requireAdmin, testRateLimit, globa
     } else {
       log('info', 'Caddy compose up applied (port bind reconciled)');
     }
+    if (mode === 'tailscale') await moveServe();
 
     // Per-app env re-render. ALLOWED_ORIGIN and VITE_BASE_PATH both
     // change shape when mode/domain/tunnel_subdomain change; without
@@ -7788,8 +7825,9 @@ function appTailnetUrl(manifest, config, live) {
 }
 
 // Tailnet HTTPS URL (MagicDNS hostname). Only surfaces when the
-// operator has enabled Tailscale Serve AND HTTPS Certificates AND
-// run `tailscale serve --bg --https=443 http://127.0.0.1:80`.
+// operator has enabled Tailscale Serve AND HTTPS Certificates AND a
+// serve rule proxies to local Caddy (port 443 in tailscale mode, 8443
+// otherwise — lib/tailscale-serve.js).
 // Hidden by default; appears once `tailscale serve status` reports
 // configured rules.
 function appTailnetHostnameUrl(manifest, config, live) {
@@ -7800,7 +7838,7 @@ function appTailnetHostnameUrl(manifest, config, live) {
   }
   // rootServedOnly: no path handler exists in any mode — see appPublicUrl.
   if (manifest.rootServedOnly === true) return null;
-  return `https://${live.hostname}/${appPathPrefix(manifest)}/`;
+  return `${tsServe.tailnetBaseUrl(live.hostname, live.serve_port)}/${appPathPrefix(manifest)}/`;
 }
 
 function appPublicUrl(manifest, config, live) {
