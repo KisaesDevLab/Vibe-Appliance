@@ -1090,11 +1090,11 @@ _wait_for_extra_health() {
   # Plain join, not an f-string — escaped quotes inside an f-string reach
   # _manifest_field's eval() as an illegal escape and the whole check
   # silently disappears (see the note in lib/enable-app.sh).
-  targets="$(_manifest_field "$manifest" '"\n".join(" ".join([e["name"], e["upstream"], e["path"]]) for e in (data.get("health_extra") or []))')"
+  targets="$(_manifest_field "$manifest" '"\n".join(" ".join([e["name"], e["upstream"], e["path"], "advisory" if e.get("advisory") else "required"]) for e in (data.get("health_extra") or []))')"
   [[ -n "$targets" ]] || return 0
 
-  local name upstream path deadline rc=0
-  while read -r name upstream path; do
+  local name upstream path kind deadline rc=0
+  while read -r name upstream path kind; do
     [[ -n "$name" ]] || continue
     log_step "waiting for $slug/$name health" upstream="$upstream" path="$path"
     deadline=$(( $(date +%s) + 60 ))
@@ -1105,6 +1105,12 @@ _wait_for_extra_health() {
       fi
       sleep 3
     done
+    if [[ "$kind" == "advisory" ]]; then
+      # advisory: the app degrades without this tier — never roll back a
+      # good update because of it.
+      log_warn "$slug/$name did not answer http://${upstream}${path} within 60s; keeping the update, $slug runs without it" diagnose="sudo docker logs --tail 50 ${upstream%:*}"
+      continue
+    fi
     log_error "$slug/$name did not answer http://${upstream}${path} within 60s"
     rc=1
   done <<< "$targets"

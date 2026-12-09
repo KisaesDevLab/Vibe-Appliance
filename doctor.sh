@@ -631,10 +631,10 @@ Fix:      restart the app via the admin Apps tab (Disable, then Enable)"
   # Plain join, not an f-string — see the note in lib/enable-app.sh's
   # _wait_for_extra_health: escaped quotes inside an f-string reach
   # eval() as an illegal escape and the check silently disappears.
-  extra="$(_manifest_field "$manifest" '"\n".join(" ".join([e["name"], e["upstream"], e["path"]]) for e in (data.get("health_extra") or []))')"
+  extra="$(_manifest_field "$manifest" '"\n".join(" ".join([e["name"], e["upstream"], e["path"], "advisory" if e.get("advisory") else "required"]) for e in (data.get("health_extra") or []))')"
   [[ -n "$extra" ]] || return
-  local x_name x_upstream x_path
-  while read -r x_name x_upstream x_path; do
+  local x_name x_upstream x_path x_kind
+  while read -r x_name x_upstream x_path x_kind; do
     [[ -n "$x_name" ]] || continue
     _check_begin "App health · $slug/$x_name"
     local x_code
@@ -646,6 +646,12 @@ Fix:      restart the app via the admin Apps tab (Disable, then Enable)"
       # a very different situation from the app answering 000.
       _check_warn "probe unavailable — vibe-console is not running, so $x_upstream$x_path cannot be checked from here" \
         "Diagnose: docker ps --filter name=^vibe-console\$"
+    elif [[ "$x_kind" == "advisory" ]]; then
+      # The app runs degraded without an advisory tier: worth a warning,
+      # not a red doctor run.
+      _check_warn "$x_upstream$x_path returned HTTP ${x_code} (expected 200); $slug runs without this tier until it recovers" \
+        "Diagnose: docker logs --tail 40 ${x_upstream%:*}
+Fix:      restart the app via the admin Apps tab (Disable, then Enable)"
     else
       _check_fail "$x_upstream$x_path returned HTTP ${x_code} (expected 200)" \
         "Diagnose: docker logs --tail 40 ${x_upstream%:*}
