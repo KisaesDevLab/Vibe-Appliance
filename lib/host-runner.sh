@@ -103,10 +103,10 @@ print("\x1f".join([rid, action, slug, modules, reason, approver, ref]))
 PYEOF
 }
 
-_ha_write_done() { # <id> <action> <slug> <exit_code> <started_at> [note]
-  python3 - "$HA_DIR/done/$1.json" "$1" "$2" "$3" "$4" "$5" "${6:-}" <<'PYEOF'
+_ha_write_done() { # <id> <action> <slug> <exit_code> <started_at> [note] [summary-json]
+  python3 - "$HA_DIR/done/$1.json" "$1" "$2" "$3" "$4" "$5" "${6:-}" "${7:-}" <<'PYEOF'
 import datetime, json, os, sys
-path, rid, action, slug, code, started, note = sys.argv[1:8]
+path, rid, action, slug, code, started, note, summary = sys.argv[1:9]
 doc = {
     "id": rid, "action": action, "slug": slug,
     "exit_code": int(code),
@@ -115,6 +115,14 @@ doc = {
 }
 if note:
     doc["note"] = note
+# Why it failed, in a few lines (lib/ha-summary.py): the console's failure
+# summary. Only on a failure; never the whole transcript.
+try:
+    lines = json.loads(summary) if summary else []
+    if isinstance(lines, list) and lines:
+        doc["summary"] = [str(x)[:500] for x in lines][:40]
+except Exception:
+    pass
 tmp = path + ".tmp"
 with open(tmp, "w") as f:
     json.dump(doc, f, indent=2)
@@ -251,7 +259,22 @@ _ha_run_one() { # <queue-file>
       ;;
   esac
 
-  _ha_write_done "$rid" "$action" "$slug" "$rc" "$started" "$note"
+  # A failure leaves its reason where it is found without the transcript:
+  # in done/<id>.json for the console's failure summary, and in this
+  # runner's JSONL log (logs/host-actions.log), which outlives a cleared
+  # transcript. ha-summary.py drops anything that looks like a secret.
+  local summary=""
+  if (( rc != 0 )); then
+    summary="$(python3 "$APPLIANCE_DIR/lib/ha-summary.py" "$logf" 2>/dev/null || true)"
+    local line
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && log_warn "$action $slug: $line" id="$rid"
+    done < <(python3 -c 'import json,sys
+for l in json.loads(sys.argv[1] or "[]"): print(l)' "$summary" 2>/dev/null || true)
+    log_warn "full transcript: $logf" id="$rid"
+  fi
+
+  _ha_write_done "$rid" "$action" "$slug" "$rc" "$started" "$note" "$summary"
   rm -f "$run_file"
   log_ok "host action finished: $action $slug (exit $rc)" id="$rid"
 }

@@ -1049,6 +1049,11 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
     // break-glass credential; renders a clear button until the operator
     // confirms they saved it.
     const _transcriptPending = new Map();
+    // Slug → { id, action, lines } for a host action that failed: the few
+    // lines lib/ha-summary.py chose, shown above the transcript with a Copy
+    // details button, until the operator dismisses it or the next action
+    // on that card succeeds.
+    const _failures = new Map();
 
     // Per-slug lifecycle-action state. _inflight keeps the 15s poll's
     // re-render from resurrecting a clickable Enable while the script is
@@ -1294,6 +1299,7 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
                 `).join('')}
               </ul>
             </details>` : ''}
+          ${_failures.has(a.slug) ? renderFailure(a.slug) : ''}
           ${_lastOutput.has(a.slug)
             ? '<pre class="app-card__output">' + escapeHtml(_lastOutput.get(a.slug)) + '</pre>'
             : '<pre class="app-card__output" hidden></pre>'}
@@ -1301,9 +1307,65 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       `;
     }
 
+    // The failure summary: why the last host action on this card failed,
+    // one line each, with the step to take where the installer printed one.
+    function renderFailure(slug) {
+      const f = _failures.get(slug);
+      const lines = f.lines.length ? f.lines
+        : ['No FAIL lines were printed. The transcript below ends where it stopped.'];
+      return '<div class="error-banner failure-summary">' +
+        '<strong>' + escapeHtml(f.action) + ' failed.</strong> What the server reported:' +
+        '<ul>' + lines.map(l => '<li' + (/^(Do this:|What to do:)/.test(l) ? ' class="failure-summary__step"' : '') +
+          '>' + escapeHtml(l) + '</li>').join('') + '</ul>' +
+        '<div class="cta-row">' +
+        '<button class="btn btn--ghost" data-action="copy-failure" data-slug="' + escapeHtml(slug) + '">Copy details</button>' +
+        '<button class="btn btn--ghost" data-action="dismiss-failure" data-slug="' + escapeHtml(slug) + '">Dismiss</button>' +
+        '</div>' +
+        '<p class="muted small">Full transcript on the server: <span class="mono">sudo cat /opt/vibe/logs/host-actions/' +
+          escapeHtml(f.id) + '.log</span></p>' +
+        '</div>';
+    }
+
+    // Copy details: the summary, where the transcript is, and the end of the
+    // output, ready to paste into a support message.
+    async function copyFailure(btn, slug) {
+      const f = _failures.get(slug);
+      if (!f) return;
+      const tail = (_lastOutput.get(slug) || '').slice(-6000);
+      const text = [
+        'Vibe Appliance: ' + f.action + ' on ' + slug + ' failed (action ' + f.id + ')',
+        '',
+        ...(f.lines.length ? f.lines : ['(no FAIL lines)']),
+        '',
+        'Full transcript on the server: sudo cat /opt/vibe/logs/host-actions/' + f.id + '.log',
+        '',
+        '--- end of the output ---',
+        tail,
+      ].join('\n');
+      let ok = false;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+          ok = true;
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          ok = document.execCommand('copy');
+          ta.remove();
+        }
+      } catch (_) { ok = false; }
+      const orig = btn.textContent;
+      btn.textContent = ok ? 'Copied!' : 'Could not copy — select the text and press Ctrl-C';
+      setTimeout(() => { btn.textContent = orig; }, 2000);
+    }
+
     async function toggle(btn) {
       const slug   = btn.dataset.slug;
       const action = btn.dataset.action;
+      if (action === 'copy-failure')     { await copyFailure(btn, slug); return; }
+      if (action === 'dismiss-failure')  { _failures.delete(slug); await refresh(); return; }
       if (action === 'sentinel-setup')   { openSentinelSetup(slug); return; }
       if (action === 'clear-transcript') { await clearTranscript(slug, btn.dataset.actionId); return; }
       if (_inflight.has(slug)) return; // double-fire guard (e.g. double-click)
@@ -1446,6 +1508,15 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
           clearInterval(timer);
           _inflight.delete(slug);
           const ok = s.result && s.result.exit_code === 0;
+          if (ok) {
+            _failures.delete(slug);
+          } else {
+            _failures.set(slug, {
+              id,
+              action: (s.result && s.result.action) || 'The action',
+              lines: (s.result && Array.isArray(s.result.summary)) ? s.result.summary : [],
+            });
+          }
           if (s.result && s.result.note === 'transcript-contains-credential') {
             _transcriptPending.set(slug, id);
           }

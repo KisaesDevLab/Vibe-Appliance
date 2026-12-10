@@ -250,6 +250,9 @@ table.containers td.col-name { font-family: var(--mono); }
   border-radius: 4px;
   margin-bottom: 1rem;
 }
+.failure-summary ul { margin: 0.4rem 0 0.6rem; padding-left: 1.2rem; }
+.failure-summary li { margin: 0.15rem 0; }
+.failure-summary__step { list-style: none; margin-left: -0.2rem; font-family: var(--mono); }
 
 /* Support-the-project notice (Ko-fi) in the admin notification region.
    Informational + warm — uses the accent tint, not the error red. */
