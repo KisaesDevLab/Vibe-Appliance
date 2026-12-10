@@ -204,7 +204,13 @@
                         "description": "Which interface the publish is scoped to. `mesh` = the private-network IP only, `loopback` = 127.0.0.1 only, `lan` = an RFC1918 address, `any` = 0.0.0.0. Conflict detection treats `any` as colliding with everything on that port." },
           "label":    { "type": "string", "maxLength": 80 },
           "optional": { "type": "boolean", "default": false,
-                        "description": "True when the publish only happens behind an opt-in (NetBird's relay on 3478/udp). Conflict checks report it, but its absence is not a failure." }
+                        "description": "True when the publish only happens behind an opt-in (NetBird's relay on 3478/udp). Conflict checks report it, but its absence is not a failure." },
+          "when":     { "type": "object", "required": ["config", "equals"], "additionalProperties": false,
+                        "description": "The publish happens only when the owning installer's config holds this value. `config` is a dot path into that installer's config file (for runtime:\"sentinel\" units, /etc/vibe-sentinel/config.json), e.g. `.modules.keys.vaultwarden_mode`. Conflict checks skip the entry when the value there is absent or differs from `equals`. Vaultwarden's :443 is the case: it is published only in mesh_only mode, so in tunnel mode the appliance's Caddy owns :443 without a conflict.",
+                        "properties": {
+                          "config": { "type": "string", "pattern": "^(\\.[A-Za-z_][A-Za-z0-9_]*)+$" },
+                          "equals": { "type": ["string", "boolean", "number"] }
+                        } }
         }
       }
     },

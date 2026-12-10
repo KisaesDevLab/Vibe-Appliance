@@ -176,10 +176,28 @@ can be reverse-proxied.
 as colliding with everything on that port and two different specific binds as
 compatible. `optional: true` marks a publish that only happens behind an opt-in.
 
+`when` marks a publish that depends on the owning installer's own settings:
+
+```jsonc
+{ "port": 443, "proto": "tcp", "bind": "mesh",
+  "label": "Vaultwarden - the published endpoint in mesh_only mode",
+  "when": { "config": ".modules.keys.vaultwarden_mode", "equals": "mesh_only" } }
+```
+
+`config` is a dot path into that installer's config file (for `runtime:
+"sentinel"`, `/etc/vibe-sentinel/config.json`); `equals` is a string, boolean or
+number. A conflict check skips the entry when the value there is absent or
+different. The installer merges the compose file that publishes such a port only
+when the condition holds, and its CI fails a `when` port that the module's base
+compose publishes unconditionally.
+
 Declaring them is what lets **either** installer catch a conflict before a
-container fails to bind. The motivating case is live today: the appliance's
-Caddy binds `0.0.0.0:443` and Sentinel's Vaultwarden binds `<mesh-ip>:443` in
-`mesh_only` mode, and Sentinel's `preflight/ports.sh` does not check 443 at all.
+container fails to bind. The motivating case: the appliance's Caddy binds
+`0.0.0.0:443` and Sentinel's Vaultwarden binds `<mesh-ip>:443` in `mesh_only`
+mode. Sentinel's `preflight/ports.sh` checks it in that mode and skips it in
+tunnel mode, where Vaultwarden publishes nothing. This appliance does not run a
+host-port conflict check of its own; the declarations and the tests below are
+what it holds.
 
 Two constraints are enforced by tests: host ports are globally unique across
 every manifest, and none may fall inside `5171–5198`, which belongs to the
