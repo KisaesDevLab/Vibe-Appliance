@@ -360,6 +360,15 @@ _sm_ensure_installer() {
       log_warn "could not fetch; using the checkout already on disk" dir="$SENTINEL_INSTALLER_DIR"
     git -C "$SENTINEL_INSTALLER_DIR" checkout --quiet "$SENTINEL_INSTALLER_REF" 2>/dev/null || \
       log_warn "could not check out $SENTINEL_INSTALLER_REF; using the current worktree"
+    # A branch ref (main) checks out the LOCAL branch, which stays where the
+    # first clone left it: fetch moves only origin/<ref>. Fast-forward to it,
+    # so each Sentinel run uses the installer's current main. Fast-forward
+    # only: a checkout someone edited by hand is left alone, with a warning.
+    if git -C "$SENTINEL_INSTALLER_DIR" rev-parse --verify --quiet "refs/remotes/origin/$SENTINEL_INSTALLER_REF" >/dev/null; then
+      git -C "$SENTINEL_INSTALLER_DIR" merge --ff-only --quiet "origin/$SENTINEL_INSTALLER_REF" 2>/dev/null || \
+        log_warn "the installer checkout has local changes and cannot fast-forward to origin/$SENTINEL_INSTALLER_REF; using it as it is" \
+          dir="$SENTINEL_INSTALLER_DIR" fix="sudo git -C $SENTINEL_INSTALLER_DIR status"
+    fi
   else
     command -v git >/dev/null 2>&1 || die \
       "git is not installed, so the Sentinel installer cannot be fetched." \
