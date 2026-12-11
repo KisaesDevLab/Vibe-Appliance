@@ -38,6 +38,15 @@ function providesIdentity(m) {
   return !!(m && Array.isArray(m.provides) && m.provides.includes('identity'));
 }
 
+// Vibe Sentinel's units are installed by its own installer, on the host:
+// their sign-on settings live in /etc/vibe-sentinel, which this container
+// cannot see. Their actions run as the sentinel-identity host action and
+// their status comes from the fact the host records (identity.sh
+// report-host).
+function isSentinelUnit(m) {
+  return !!m && m.runtime === 'sentinel';
+}
+
 // The script prints one JSON document on stdout. Be lenient about any
 // stray log line ahead of it: fall back to the last line that looks
 // like an object before giving up.
@@ -97,6 +106,22 @@ module.exports = function registerIdentityRoutes(app, deps) {
   // spawnScript(argv) -> ChildProcess. server.js passes a closure that
   // adds the console's env and child tracking; the default is the plain
   // spawn so the module still works standalone.
+  // runOnHost(slug, verb) -> Promise<{ code, stdout, stderr, spawnError }>:
+  // one identity.sh verb for a Sentinel unit, run on the host (server.js
+  // queues the sentinel-identity host action). Without it (unit tests that
+  // do not pass one) Sentinel actions answer that the host is needed.
+  const runOnHost = typeof deps.runOnHost === 'function' ? deps.runOnHost : null;
+  // The long Sentinel verbs (register, rotate, disable, mode, rotate-
+  // breakglass) take minutes - Sentinel's API restarts - and a request held
+  // that long can be cut by a proxy (Cloudflare stops at ~100 s) with the
+  // one-time password in it. So they answer 202 { hostAction } at once and
+  // the panel polls GET /api/v1/identity/:slug/host-result/:id.
+  // startOnHost(slug, verb) -> id; hostResult(id) -> null while running,
+  // else the runIdentity-shaped result.
+  const startOnHost = typeof deps.startOnHost === 'function' ? deps.startOnHost : null;
+  const hostResult = typeof deps.hostResult === 'function' ? deps.hostResult : null;
+  const HA_ID_RE = deps.HA_ID_RE || /^[0-9]{10,16}-[a-f0-9]{8}$/;
+
   const spawnScript = deps.spawnScript || ((argv) => require('child_process').spawn('/bin/bash', argv, {
     env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -134,6 +159,9 @@ module.exports = function registerIdentityRoutes(app, deps) {
   }
 
   function sendResult(res, action, slug, r) {
+    if (r.spawnError && r.onHost) {
+      return res.status(500).json({ error: 'host action failed', detail: r.spawnError, action, slug });
+    }
     if (r.spawnError) {
       return res.status(500).json({
         error: 'spawn failed',
@@ -225,12 +253,45 @@ module.exports = function registerIdentityRoutes(app, deps) {
     return out;
   }
 
+  // identity.sh for this manifest: on the host for a Sentinel unit (except
+  // `access`, which only talks to the broker), here for everything else.
+  function runFor(m, argv, action, extra = {}) {
+    if (!isSentinelUnit(m) || argv[0] === 'access') return runIdentity(argv, action, extra);
+    if (!runOnHost) {
+      return Promise.resolve({ code: null, stdout: '', stderr: '', onHost: true,
+        spawnError: 'Vibe Sentinel\'s single sign-on runs on the host, and host actions are not available here' });
+    }
+    log('info', 'identity on host', { action, verb: hostVerb(argv), ...extra });
+    return runOnHost(m.slug, hostVerb(argv)).then((r) => ({ ...r, onHost: true }));
+  }
+
+  function hostVerb(argv) {
+    return argv[0] === 'mode' ? `mode:${argv[2]}` : argv[0];
+  }
+
+  // A Sentinel unit's status, as the host last recorded it.
+  function sentinelReported(m) {
+    if (!readState) return null;
+    let fact = null;
+    try { fact = ((readState().host_services || {})['sso:' + m.slug]) || null; } catch { return null; }
+    if (!fact || !fact.detail) return null;
+    try { return { ...JSON.parse(fact.detail), reportedAt: fact.at || null }; } catch { return null; }
+  }
+
   async function statusFor(m, enabled) {
     const slug = m.slug;
     // --no-verify: the list stays fast; break-glass verification (a docker
     // exec per app) loads lazily from GET …/breakglass.
-    const r = await runIdentity(['status', slug, '--no-verify'], 'sso-status', { slug });
-    const parsed = r.code === 0 ? parseJsonOutput(r.stdout) : null;
+    let parsed;
+    let r = { code: 0, stdout: '', stderr: '' };
+    if (isSentinelUnit(m)) {
+      // Not a host action per panel load: the host records it after every
+      // Sentinel sign-on action and from bootstrap and doctor.
+      parsed = sentinelReported(m);
+    } else {
+      r = await runIdentity(['status', slug, '--no-verify'], 'sso-status', { slug });
+      parsed = r.code === 0 ? parseJsonOutput(r.stdout) : null;
+    }
     const declared = isSsoCapable(m);
     const base = {
       slug,
@@ -258,7 +319,9 @@ module.exports = function registerIdentityRoutes(app, deps) {
         issuer: null,
         vibeAuthEnabled: null,
         vibeAuthHealthy: null,
-        error: r.code === 0
+        error: isSentinelUnit(m)
+          ? 'This server has not reported Sentinel\'s single sign-on yet (it does after Sentinel is installed, and on every sudo vibe doctor).'
+          : r.code === 0
           ? 'identity.sh status printed no JSON'
           : (trim(r.stderr) || `identity.sh status exited ${r.code}`),
         exit_code: r.code,
@@ -272,6 +335,10 @@ module.exports = function registerIdentityRoutes(app, deps) {
     // detection alone would drop an app registered through it.
     merged.ssoCapable = merged.declared || merged.detected || merged.registered === true;
     if (merged.enabled == null && typeof parsed.enabled === 'boolean') merged.enabled = parsed.enabled;
+    // Sentinel counts as enabled when installed on the host (it may have
+    // been installed from a shell, with no card ever enabled).
+    if (isSentinelUnit(m) && typeof parsed.enabled === 'boolean') merged.enabled = parsed.enabled;
+    if (isSentinelUnit(m)) merged.reportedAt = parsed.reportedAt || null;
     return merged;
   }
 
@@ -460,11 +527,22 @@ module.exports = function registerIdentityRoutes(app, deps) {
     const m = ssoManifestOr4xx(slug, res);
     if (!m) return;
     const lockName = 'sso-' + action;
+    if (isSentinelUnit(m) && startOnHost && hostResult) {
+      // Queued on the host; the runner runs one action at a time.
+      let id;
+      try {
+        id = startOnHost(slug, hostVerb([action, slug, ...scriptArgs]));
+      } catch (err) {
+        return res.status(500).json({ error: 'host action failed', detail: 'could not queue it: ' + err.message, action, slug });
+      }
+      log('info', 'identity on host queued', { action, slug, id });
+      return res.status(202).json({ pending: true, hostAction: id, action, slug });
+    }
     if (!acquireSlugLock(slug, lockName, res)) return;
     let released = false;
     const release = () => { if (!released) { released = true; releaseSlugLock(slug); } };
     try {
-      const r = await runIdentity([action, slug, ...scriptArgs], lockName, { slug });
+      const r = await runFor(m, [action, slug, ...scriptArgs], lockName, { slug });
       release();
       if (!res.headersSent) sendResult(res, action, slug, r);
     } catch (err) {
@@ -472,6 +550,19 @@ module.exports = function registerIdentityRoutes(app, deps) {
       if (!res.headersSent) res.status(500).json({ error: 'spawn failed', detail: err.message, action, slug });
     }
   }
+
+  // Poll target for a Sentinel action queued above: 202 while the host works
+  // on it, then the result once (its output is deleted as it is read).
+  app.get('/api/v1/identity/:slug/host-result/:id', requireAdmin, (req, res) => {
+    const m = ssoManifestOr4xx(req.params.slug, res);
+    if (!m) return;
+    if (!isSentinelUnit(m) || !hostResult) return res.status(404).json({ error: 'no host actions for this app' });
+    const id = req.params.id;
+    if (typeof id !== 'string' || !HA_ID_RE.test(id)) return res.status(400).json({ error: 'invalid action id' });
+    const r = hostResult(id);
+    if (!r) return res.status(202).json({ pending: true, hostAction: id, slug: m.slug });
+    sendResult(res, 'host-action', m.slug, { ...r, onHost: true });
+  });
 
   app.post('/api/v1/identity/:slug/register', requireAdmin, testRateLimit, (req, res) =>
     runSlugAction(req, res, 'register', []));
@@ -493,7 +584,7 @@ module.exports = function registerIdentityRoutes(app, deps) {
   app.get('/api/v1/identity/:slug/breakglass', requireAdmin, async (req, res) => {
     const m = ssoManifestOr4xx(req.params.slug, res);
     if (!m) return;
-    const r = await runIdentity(['breakglass-status', m.slug], 'sso-breakglass-status', { slug: m.slug });
+    const r = await runFor(m, ['breakglass-status', m.slug], 'sso-breakglass-status', { slug: m.slug });
     if (r.spawnError) return sendResult(res, 'breakglass-status', m.slug, r);
     const parsed = r.code === 0 ? parseJsonOutput(r.stdout) : null;
     if (!parsed) {
@@ -594,3 +685,4 @@ module.exports.ACCESS_SEEDS = ACCESS_SEEDS;
 module.exports.parseJsonOutput = parseJsonOutput;
 module.exports.isSsoCapable = isSsoCapable;
 module.exports.providesIdentity = providesIdentity;
+module.exports.isSentinelUnit = isSentinelUnit;

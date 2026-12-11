@@ -79,7 +79,7 @@ args   = r.get("args") or {}
 if not re.fullmatch(r"[0-9]{10,16}-[a-f0-9]{8}", rid):
     print("invalid id", file=sys.stderr); sys.exit(1)
 STANDBY_ACTIONS = ("standby-mode-on", "standby-mode-off", "standby-place", "standby-tunnel-up", "standby-follow-version", "standby-archive", "standby-boot-release", "standby-tunnel-teardown", "standby-drill", "standby-drill-clean")
-if action not in ("sentinel-enable", "sentinel-disable", "sentinel-health", "sentinel-install", "sentinel-enroll", "sentinel-prereqs") + STANDBY_ACTIONS:
+if action not in ("sentinel-enable", "sentinel-disable", "sentinel-health", "sentinel-install", "sentinel-enroll", "sentinel-prereqs", "sentinel-identity") + STANDBY_ACTIONS:
     print(f"unknown action {action!r}", file=sys.stderr); sys.exit(1)
 if not re.fullmatch(r"[a-z][a-z0-9-]+", slug):
     print("invalid slug", file=sys.stderr); sys.exit(1)
@@ -93,13 +93,21 @@ if action in STANDBY_ACTIONS and slug != "vibe-standby":
     print("invalid slug for a standby action", file=sys.stderr); sys.exit(1)
 if ref and not re.fullmatch(r"[0-9a-f]{7,40}", ref):
     print("invalid ref", file=sys.stderr); sys.exit(1)
+# sentinel-identity: one verb of lib/identity.sh, from a fixed list.
+verb = str(args.get("verb", ""))
+if action == "sentinel-identity" and verb not in (
+        "status", "register", "rotate", "disable", "rotate-breakglass", "breakglass-status",
+        "mode:local", "mode:both", "mode:oidc_only"):
+    print("invalid identity verb", file=sys.stderr); sys.exit(1)
+if action != "sentinel-identity":
+    verb = ""
 reason   = str(args.get("reason", ""))[:500].replace("\x1f", " ").replace("\t", " ").replace("\n", " ")
 approver = str(args.get("approver", ""))[:200].replace("\x1f", " ").replace("\t", " ").replace("\n", " ")
 # Unit Separator, not TAB: bash treats TAB as IFS *whitespace* and
 # collapses a run of them, so an empty field in the middle shifted every
 # later field left (an empty modules/reason/approver put `ref` into
 # `modules`). A non-whitespace separator keeps empty fields in place.
-print("\x1f".join([rid, action, slug, modules, reason, approver, ref]))
+print("\x1f".join([rid, action, slug, modules, reason, approver, ref, verb]))
 PYEOF
 }
 
@@ -158,8 +166,8 @@ _ha_run_one() { # <queue-file>
     rm -f "$qfile"
     return 0
   fi
-  local rid action slug modules reason approver ref
-  IFS=$'\x1f' read -r rid action slug modules reason approver ref <<<"$parsed"
+  local rid action slug modules reason approver ref verb
+  IFS=$'\x1f' read -r rid action slug modules reason approver ref verb <<<"$parsed"
 
   # The request file name must match its inner id, or a crafted file
   # could overwrite another request's result.
@@ -218,6 +226,9 @@ _ha_run_one() { # <queue-file>
           timeout 1800 env VIBE_SENTINEL_ACTION=enable \
             /bin/bash "$APPLIANCE_DIR/lib/sentinel-module.sh" "$slug" \
             </dev/null >>"$logf" 2>&1 || rc=$?
+          # The Single sign-on panel's row for Sentinel (status only, no secret).
+          timeout 300 /bin/bash "$APPLIANCE_DIR/lib/identity.sh" report-sentinel \
+            </dev/null >/dev/null 2>>"$logf" || true
           note="transcript-contains-credential"
           {
             echo ""
@@ -235,6 +246,30 @@ _ha_run_one() { # <queue-file>
       # install whose follow-on enable failed is still an install.
       ( . "$APPLIANCE_DIR/lib/preflight.sh" && preflight_sentinel_host_prereqs ) \
         </dev/null >>"$logf" 2>&1 || true
+      ;;
+    sentinel-identity)
+      # Vibe Sentinel's single sign-on (lib/identity.sh): its settings live
+      # in /etc/vibe-sentinel, which the console container cannot see. Only
+      # a unit whose manifest says runtime "sentinel". stdout - the status
+      # JSON, or a new break-glass password shown once - goes to
+      # done/<id>.out (600), which the console reads once and deletes; the
+      # transcript gets stderr only. The status fact is refreshed whatever
+      # the outcome.
+      if [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("runtime") or "appliance")' \
+              "$APPLIANCE_DIR/console/manifests/$slug.json" 2>/dev/null)" != "sentinel" ]]; then
+        echo "sentinel-identity is for Sentinel units only; $slug is not one" >>"$logf"; rc=96
+      else
+        local -a idargs=()
+        case "$verb" in
+          mode:*) idargs=(mode "$slug" "${verb#mode:}") ;;
+          status) idargs=(status "$slug" --no-verify) ;;
+          *)      idargs=("$verb" "$slug") ;;
+        esac
+        ( umask 077
+          timeout 1200 /bin/bash "$APPLIANCE_DIR/lib/identity.sh" "${idargs[@]}" \
+            >"$HA_DIR/done/$rid.out" 2>>"$logf" </dev/null ) || rc=$?
+        /bin/bash "$APPLIANCE_DIR/lib/identity.sh" report-host "$slug" >/dev/null 2>>"$logf" </dev/null || true
+      fi
       ;;
     sentinel-prereqs)
       # Facts for the console's Set up Sentinel panel, which cannot see the
@@ -316,6 +351,11 @@ for stale in "$HA_DIR"/running/*.json; do
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "interrupted by a restart; re-request the action" 2>/dev/null || true
   rm -f "$stale"
 done
+
+# A sentinel-identity result (done/<id>.out) can hold a break-glass password
+# shown once; the console reads and deletes it. One nobody collected within
+# an hour (the browser went away) is deleted here.
+find "$HA_DIR/done" -maxdepth 1 -name '*.out' -type f -mmin +60 -delete 2>/dev/null || true
 
 # Drain, oldest first (ids begin with a millisecond timestamp, so
 # lexical order is arrival order).

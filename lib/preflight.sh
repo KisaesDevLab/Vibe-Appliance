@@ -559,6 +559,9 @@ preflight_sentinel_host_prereqs() {
   # since the installer saves it before checking anything.
   if [[ -s /etc/vibe-sentinel/compose.yml ]]; then
     state_set_host_service sentinel installed
+    # Sentinel's single sign-on status, for the console's panel (it cannot
+    # read /etc/vibe-sentinel): one fact per Sentinel unit that declares sso.
+    bash "${APPLIANCE_DIR:-/opt/vibe/appliance}/lib/identity.sh" report-sentinel >/dev/null 2>&1 </dev/null || true
   else
     state_set_host_service sentinel absent
   fi

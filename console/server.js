@@ -30,6 +30,7 @@ const landingGate = require('./lib/landing-gate');
 const { validateSettingValue } = require('./lib/settings-validate');
 const sentinelSetup = require('./lib/sentinel-setup');
 const { createStandbyControl } = require('./lib/standby-control');
+const { createSentinelIdentity } = require('./lib/sentinel-identity');
 const tsServe = require('./lib/tailscale-serve');
 
 // ----- config -----------------------------------------------------------
@@ -2622,9 +2623,18 @@ app.post('/api/v1/disable/:slug', requireAdmin, testRateLimit, async (req, res) 
 // Vibe Auth SSO routes (/api/v1/identity*) — see console/identity.js.
 // Same spawn shape as runToggle: `/bin/bash lib/identity.sh <action>
 // <slug> [arg]` with an argv array, tracked children, per-slug locks.
+// Vibe Sentinel's single sign-on runs on the host: console/lib/sentinel-identity.js.
+const sentinelIdentity = createSentinelIdentity({
+  enqueueHostAction, hostActionsDir: HOST_ACTIONS_DIR, hostActionsLogDir: HOST_ACTIONS_LOG_DIR, tailFile,
+});
+
 require('./identity')(app, {
   requireAdmin, testRateLimit, MANIFESTS, APPLIANCE_DIR, VIBE_DIR, SLUG_RE, log, trim,
   acquireSlugLock, releaseSlugLock, globalOp, tryGlobalLock, readState,
+  runOnHost: sentinelIdentity.run,
+  startOnHost: sentinelIdentity.start,
+  hostResult: sentinelIdentity.result,
+  HA_ID_RE,
   spawnScript: (argv) => trackChild(spawn('/bin/bash', argv, {
     env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],

@@ -794,6 +794,19 @@ the steps are the same either way. On a fresh Ubuntu 24.04 server:
    `sudo bash /opt/vibe-sentinel-installer/install.sh`, which reuses the
    saved answers.)
 
+8. **Turn on single sign-on for Sentinel** (when Vibe Auth runs on this
+   server): the admin page's **Single sign-on (Vibe Auth)** section → Sentinel Core →
+   **Register**. It takes a few minutes (Sentinel's API restarts) and shows
+   Sentinel's **break-glass** password once: put it in the firm's password
+   manager. Then sign in once at `https://sentinel.<your domain>` through
+   Vibe Auth to check it. Leave the mode at **both** until that works; switch
+   to **oidc_only** only after signing in once with the break-glass account
+   at `https://sentinel.<your domain>/api/auth/break-glass` (username
+   `vibe-breakglass`; Sentinel raises alert SENT-V-SENT-001 for every use,
+   which is expected).
+   With Vibe Auth on another server, register Sentinel by hand (Vibe-Sentinel
+   docs/sso.md).
+
 After the install, each Sentinel card has its own Enable and Disable. Before
 it, the cards show "Not installed" and offer nothing: the one Set up button
 does the install.

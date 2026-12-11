@@ -62,6 +62,85 @@ VA_SLUG="vibe-auth"
 VA_ENV="${VIBE_ENV_DIR}/${VA_SLUG}.env"
 VA_UPSTREAM="http://vibe-auth:8080"
 
+# ---------------------------------------------------------------- Sentinel
+#
+# A unit with runtime "sentinel" (Vibe Sentinel's control plane) is installed
+# by vibe-sentinel-installer into its own compose project, not by this
+# appliance. Its sign-on settings live in the installer's .env, which keeps
+# VIBE_AUTH_MODE and VIBE_OIDC_* across its own re-runs (its lib/secrets.sh),
+# and only the installer can re-merge its compose and recreate its API
+# (modules/core/apply-identity.sh). Every step below that touches a
+# product's env file, containers or health goes through these accessors.
+# They need the host: the console runs Sentinel's sign-on actions as the
+# sentinel-identity host action (lib/host-runner.sh).
+SENTINEL_ETC="${SENTINEL_ETC:-/etc/vibe-sentinel}"
+SENTINEL_ID_ENV="${SENTINEL_ID_ENV:-${SENTINEL_ETC}/.env}"
+SENTINEL_INSTALLER_DIR="${SENTINEL_INSTALLER_DIR:-/opt/vibe-sentinel-installer}"
+SENTINEL_APPLY_IDENTITY="${SENTINEL_APPLY_IDENTITY:-${SENTINEL_INSTALLER_DIR}/modules/core/apply-identity.sh}"
+
+_id_is_sentinel() {
+  [[ "$(_id_sso_field "$1" 'data.get("runtime") or "appliance"' appliance)" == "sentinel" ]]
+}
+
+# The product's env file: the appliance's per-app file, or Sentinel's .env.
+_id_env_file() {
+  if _id_is_sentinel "$1"; then printf '%s' "$SENTINEL_ID_ENV"
+  else printf '%s/%s.env' "$VIBE_ENV_DIR" "$1"; fi
+}
+
+# Installed on this host: the installer writes the merged compose file only
+# after its preflight passes (its config.json comes earlier).
+_id_sentinel_installed() { [[ -s "${SENTINEL_ETC}/compose.yml" ]]; }
+
+# Write one key into the product's env file. Into Sentinel's .env only
+# VIBE_AUTH_MODE and VIBE_OIDC_* (the keys the installer leaves to the
+# appliance), atomically, mode 600. The value travels on stdin.
+_id_env_set() {
+  local slug="$1" k="$2" v="$3"
+  if ! _id_is_sentinel "$slug"; then secrets_set_kv_per_app "$slug" "$k" "$v"; return; fi
+  [[ "$k" == "VIBE_AUTH_MODE" || "$k" == VIBE_OIDC_* ]] \
+    || die "refusing to write ${k} into ${SENTINEL_ID_ENV}: only VIBE_AUTH_MODE and VIBE_OIDC_* are the appliance's to write there."
+  [[ -f "$SENTINEL_ID_ENV" ]] || die "${slug}: ${SENTINEL_ID_ENV} is missing, so Sentinel is not installed on this host." \
+    "Install Sentinel first (Apps → Security & Compliance → Set up Sentinel), then register it."
+  printf '%s' "$v" | python3 -c 'import os, sys
+p, k = sys.argv[1:3]
+v = sys.stdin.read()
+lines = open(p).read().split("\n")
+out, done = [], False
+for l in lines:
+    if l.split("=", 1)[0] == k:
+        if not done:
+            out.append(k + "=" + v); done = True
+        continue
+    out.append(l)
+if not done:
+    while out and out[-1] == "": out.pop()
+    out.append(k + "=" + v)
+tmp = "%s.tmp.%d" % (p, os.getpid())
+with open(tmp, "w") as f: f.write("\n".join(out).rstrip("\n") + "\n")
+os.chmod(tmp, 0o600); os.replace(tmp, p)' "$SENTINEL_ID_ENV" "$k"
+}
+
+# Sentinel's settings live on the host. The console container cannot see
+# them, so a Sentinel action there would misreport or half-apply.
+_id_sentinel_host_only() {
+  _id_is_sentinel "$1" || return 0
+  declare -F state_in_container >/dev/null && state_in_container || return 0
+  die "${1} is Vibe Sentinel, whose sign-on settings live on the host (${SENTINEL_ETC}); this cannot run in the console container. Nothing was changed." \
+      "The console's Single sign-on panel runs it as a host action. From a shell on the server: sudo vibe identity <action> ${1}"
+}
+
+# GET /auth/status from inside the Sentinel API container: the appliance's
+# networks do not reach Sentinel's (its compose project has its own).
+_id_sentinel_auth_status() {
+  local c port up
+  c="$(_id_breakglass_container "$1")"
+  [[ -n "$c" ]] || return 1
+  up="$(_id_auth_upstream "$1")"; port="${up##*:}"
+  [[ "$port" =~ ^[0-9]+$ ]] || port=4600
+  docker exec -i "$c" node -e 'fetch("http://127.0.0.1:" + process.argv[1] + "/auth/status").then(r => r.ok ? r.text() : process.exit(1)).then(t => process.stdout.write(t || "")).catch(() => process.exit(1))' "$port" 2>/dev/null </dev/null
+}
+
 # ---------------------------------------------------------------- helpers
 
 _id_manifest() { printf '%s' "${APPLIANCE_DIR}/console/manifests/$1.json"; }
@@ -137,6 +216,7 @@ _id_auth_upstream() {
 }
 
 _id_app_enabled() {
+  if _id_is_sentinel "$1"; then _id_sentinel_installed && return 0; fi
   python3 -c "import json;print('1' if (json.load(open('${VIBE_STATE_FILE}')).get('apps',{}).get('$1',{}).get('enabled')) else '0')" 2>/dev/null | grep -q 1
 }
 
@@ -163,10 +243,14 @@ _id_probe_body() {
 _id_sso_detected() {
   local slug="$1" up body
   _id_app_enabled "$slug" || return 1
-  up="$(_id_auth_upstream "$slug")"
-  [[ -n "$up" ]] || return 1
-  probe_health_200 "http://${up}/auth/status" || return 1
-  body="$(_id_probe_body "http://${up}/auth/status")"
+  if _id_is_sentinel "$slug"; then
+    body="$(_id_sentinel_auth_status "$slug")" || return 1
+  else
+    up="$(_id_auth_upstream "$slug")"
+    [[ -n "$up" ]] || return 1
+    probe_health_200 "http://${up}/auth/status" || return 1
+    body="$(_id_probe_body "http://${up}/auth/status")"
+  fi
   [[ -n "$body" ]] || return 1
   printf '%s' "$body" | python3 -c 'import json,sys
 try:
@@ -181,7 +265,7 @@ sys.exit(0 if isinstance(d, dict) and "mode" in d and isinstance(d.get("oidc"), 
 # detection must stay manageable (disable-all, rebase, the panel) even
 # while its api is down and /auth/status cannot answer.
 _id_registered() {
-  local env="${VIBE_ENV_DIR}/$1.env"
+  local env; env="$(_id_env_file "$1")"
   [[ -f "$env" && -n "$(_extract_env_value "$env" VIBE_OIDC_CLIENT_ID)" ]]
 }
 
@@ -244,7 +328,15 @@ _id_api() {
 # The product's browser base URL: ALLOWED_ORIGIN + VITE_BASE_PATH (sans
 # trailing slash), forced to https — Caddy serves :443 in every mode.
 _id_product_base_url() {
-  local slug="$1" env="${VIBE_ENV_DIR}/$1.env" origin base
+  local slug="$1" env origin base
+  env="$(_id_env_file "$slug")"
+  if _id_is_sentinel "$slug"; then
+    # The installer renders Sentinel's public address (its own ingress).
+    base="$(_extract_env_value "$env" VIBE_OIDC_PUBLIC_URL)"
+    [[ -n "$base" ]] || die "VIBE_OIDC_PUBLIC_URL missing in ${env}; re-run the Sentinel installer (sudo bash ${SENTINEL_INSTALLER_DIR}/install.sh)"
+    printf '%s' "${base%/}"
+    return 0
+  fi
   origin="$(_extract_env_value "$env" ALLOWED_ORIGIN)"
   [[ -n "$origin" ]] || die "ALLOWED_ORIGIN missing in ${env}; enable ${slug} first"
   # Scheme as rendered: http://<ip> in LAN. Rewriting to https here made the
@@ -294,7 +386,7 @@ _id_write_env_block() {
       log_info "keeping operator-set ${k} for ${slug}; the broker's value is ignored" slug="$slug"
       continue
     fi
-    secrets_set_kv_per_app "$slug" "$k" "$v"
+    _id_env_set "$slug" "$k" "$v"
   done < <(python3 -c 'import json,sys; e=json.load(sys.stdin).get("env",{}); [print(k, v, sep="\t") for k,v in e.items() if k.startswith("VIBE_OIDC_")]' <<< "$json")
 }
 
@@ -303,7 +395,7 @@ _id_write_env_block() {
 # them dropped the MFA requirement to the package default (false) for
 # every later re-registration.
 _id_clear_env_block() {
-  local slug="$1" f="${VIBE_ENV_DIR}/$1.env"
+  local slug="$1" f; f="$(_id_env_file "$1")"
   [[ -f "$f" ]] || return 0
   python3 - "$f" "$(_id_operator_keys "$slug")" <<'PYEOF'
 import os, sys
@@ -322,6 +414,18 @@ PYEOF
 # (compose bakes env_file at create; `restart` is not enough), then gate on health.
 _id_recreate() {
   local slug="$1" m services default_tag
+  if _id_is_sentinel "$slug"; then
+    # The installer re-merges its compose (which has .env baked in),
+    # recreates only the API, waits for health and checks the values
+    # reached the container.
+    [[ -f "$SENTINEL_APPLY_IDENTITY" ]] || die "${SENTINEL_APPLY_IDENTITY} is missing: the Sentinel installer on this host predates single sign-on from the appliance." \
+      "Update it: sudo git -C ${SENTINEL_INSTALLER_DIR} pull --ff-only, then retry."
+    log_step "applying identity settings to ${slug} (Sentinel installer)"
+    bash "$SENTINEL_APPLY_IDENTITY" </dev/null 2>&1 | tee -a "$VIBE_LOG_FILE" >&2 \
+      || die "${slug}: the Sentinel installer could not apply the identity settings; see the lines above." \
+             "Diagnose: sudo docker compose -p vibe-sentinel logs sentinel-api --tail 100 ; Fix: sudo vibe identity disable ${slug} to fall back to local sign-in"
+    return 0
+  fi
   m="$(_id_manifest "$slug")"
   services="$(_id_recreate_services "$slug")"
   [[ -n "$services" ]] || die "could not derive services for ${slug}"
@@ -358,6 +462,12 @@ _id_breakglass_provided() {
 _id_breakglass_key() { local u; u="$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"; printf 'VIBE_BREAKGLASS_PASSWORD_%s' "$u"; }
 
 _id_breakglass_container() {
+  if _id_is_sentinel "$1"; then
+    # A service of Sentinel's compose project; its container name is
+    # compose's, so ask the installer.
+    [[ -f "$SENTINEL_APPLY_IDENTITY" ]] && bash "$SENTINEL_APPLY_IDENTITY" --container 2>/dev/null </dev/null | head -n1
+    return 0
+  fi
   _id_sso_field "$1" 'sso.get("breakglassService") or (data["slug"] + "-server")' "$1-server"
 }
 
@@ -647,7 +757,7 @@ id_recheck_breakglass() {
     while IFS= read -r slug; do [[ -n "$slug" ]] && slugs+=("$slug"); done < <(_id_enabled_sso_slugs | tr -d '\r')
   fi
   for slug in "${slugs[@]}"; do
-    mode="$(_extract_env_value "${VIBE_ENV_DIR}/${slug}.env" VIBE_AUTH_MODE)"
+    mode="$(_extract_env_value "$(_id_env_file "$slug")" VIBE_AUTH_MODE)"
     if [[ "$mode" != "oidc_only" ]]; then _id_bg_alert_write "$slug" clear; continue; fi
     n=$((n + 1))
     js="$(id_breakglass_status "$slug" 2>/dev/null)" || js=""
@@ -678,8 +788,17 @@ _id_require_va() {
 # Providers are excluded.
 _id_enabled_sso_slugs() {
   local slug declared
-  while IFS=$'\t' read -r slug declared; do
+  local runtime
+  while IFS=$'\t' read -r slug declared runtime; do
     [[ -n "$slug" ]] || continue
+    runtime="${runtime%$'\r'}"
+    if [[ "$runtime" == "sentinel" ]]; then
+      # Installed here, and only where its settings can be read: on the
+      # host. In the console container Sentinel is left to the panel's
+      # host action.
+      declare -F state_in_container >/dev/null && state_in_container && continue
+      _id_sentinel_installed || continue
+    fi
     if [[ "$declared" == "1" ]]; then printf '%s\n' "$slug"
     elif _id_registered "$slug" || _id_sso_detected "$slug"; then printf '%s\n' "$slug"
     fi
@@ -693,8 +812,11 @@ for f in sorted(os.listdir(mdir)):
     except Exception: continue
     slug = m.get("slug") or f[:-5]
     if "identity" in (m.get("provides") or []): continue
-    if not (apps.get(slug) or {}).get("enabled"): continue
-    print(slug, "1" if (m.get("sso") or {}).get("capable") else "0", sep="\t")
+    runtime = m.get("runtime") or "appliance"
+    # A Sentinel unit counts when installed (checked in bash), whether or
+    # not the console enabled it: it may have been installed from a shell.
+    if runtime != "sentinel" and not (apps.get(slug) or {}).get("enabled"): continue
+    print(slug, "1" if (m.get("sso") or {}).get("capable") else "0", runtime, sep="\t")
 PYEOF
 )
 }
@@ -896,7 +1018,7 @@ _id_portal_host_conflicts() {
   while IFS= read -r slug; do
     [[ -n "$slug" ]] || continue
     [[ "$(_id_sso_field "$slug" 'sso.get("edgeGate", False)' false)" == "true" ]] || continue
-    [[ -f "${VIBE_ENV_DIR}/${slug}.env" ]] || continue
+    [[ -f "$(_id_env_file "$slug")" ]] || continue
     base="$(_id_product_base_url "$slug" 2>/dev/null)" || continue
     [[ "$(_id_origin_host "$base")" == "$host" ]] && printf '%s\n' "$slug"
   done < <(_id_enabled_sso_slugs)
@@ -1044,7 +1166,8 @@ id_address_drift() {
   rendered="$(_id_origin_host "$(_extract_env_value "$VA_ENV" VIBE_AUTH_APPLIANCE_ORIGIN)")"
   for slug in $(_id_enabled_sso_slugs); do
     _id_registered "$slug" || continue
-    rows+="${slug}"$'\t'"$(_id_origin_host "$(_extract_env_value "${VIBE_ENV_DIR}/${slug}.env" ALLOWED_ORIGIN)")"$'\n'
+    _id_is_sentinel "$slug" && continue   # its own ingress, not this host's IP
+    rows+="${slug}"$'\t'"$(_id_origin_host "$(_extract_env_value "$(_id_env_file "$slug")" ALLOWED_ORIGIN)")"$'\n'
   done
   python3 - "$current" "$rendered" "$rows" <<'PYEOF'
 import json, re, sys
@@ -1097,8 +1220,9 @@ id_reapply_address() {
 # lazily from breakglass-status) a registered, enabled app also gets
 # breakglassCheck: the product's own answer, password verified over stdin.
 id_status() {
-  local verify="${2:-}" slug="$1" env="${VIBE_ENV_DIR}/$1.env" capable=false registered=false mode="local" issuer="" bg=false va_enabled=false va_healthy=false
+  local verify="${2:-}" slug="$1" env capable=false registered=false mode="local" issuer="" bg=false va_enabled=false va_healthy=false
   local enabled=false declared=false detected=false
+  env="$(_id_env_file "$slug")"
   _id_app_enabled "$slug" && enabled=true
   _id_sso_declared "$slug" && declared=true
   # Probe only what the manifest does not already settle, and only running apps.
@@ -1140,10 +1264,35 @@ print(json.dumps(r))' \
     "$slug" "$capable" "$registered" "$mode" "$bg" "$issuer" "$va_enabled" "$va_healthy" "$enabled" "$declared" "$detected" "$(_id_breakglass_identifier "$slug")" "$provided" "$verify" "$check" "$(id_breakglass_alerts 2>/dev/null)"
 }
 
+# A Sentinel unit's status, recorded for the console (which cannot see
+# /etc/vibe-sentinel) as host_services["sso:<slug>"]. No secret is in it.
+id_report_host() {
+  local slug="$1" st
+  _id_is_sentinel "$slug" || die "report-host is for Sentinel units only"
+  st="$(id_status "$slug")"
+  state_set_host_service "sso:${slug}" reported "$st"
+  printf '%s\n' "$st"
+}
+
+# report-host for every Sentinel unit that declares single sign-on (bootstrap,
+# doctor, and after a console install of Sentinel).
+id_report_sentinel() {
+  local f s
+  for f in "${APPLIANCE_DIR}/console/manifests"/*.json; do
+    [[ -f "$f" ]] || continue
+    s="$(python3 -c 'import json,sys
+m = json.load(open(sys.argv[1]))
+print(m.get("slug", "") if m.get("runtime") == "sentinel" and (m.get("sso") or {}).get("capable") else "")' "$f" 2>/dev/null || true)"
+    s="${s%$'\r'}"
+    [[ -n "$s" ]] || continue
+    id_report_host "$s" >/dev/null || log_warn "could not record ${s}'s single sign-on status"
+  done
+}
+
 id_register() {
   local slug="$1"
   _id_require_va
-  [[ -f "${VIBE_ENV_DIR}/${slug}.env" ]] || die "${slug} is not enabled (no env file). Enable it first."
+  [[ -f "$(_id_env_file "$slug")" ]] || die "${slug} is not enabled (no env file at $(_id_env_file "$slug")). Enable it first."
   if ! _id_sso_declared "$slug"; then
     # An app registered earlier (client id in its env) is re-registered
     # without a fresh probe: "Fix registration" and register-all must work
@@ -1187,10 +1336,20 @@ id_register() {
   if [[ -z "$base_url" ]]; then
     # Not `die`: register-all calls this in a loop, and one product missing a
     # key is not an aborted bootstrap. The dispatch below still exits non-zero.
-    log_error "cannot derive ${slug}'s base URL: ALLOWED_ORIGIN missing in ${VIBE_ENV_DIR}/${slug}.env. Fix: sudo vibe enable ${slug} (re-renders the env from its template), then retry." slug="$slug"
+    if _id_is_sentinel "$slug"; then
+      log_error "cannot derive ${slug}'s base URL: VIBE_OIDC_PUBLIC_URL missing in $(_id_env_file "$slug"). Fix: re-run the Sentinel installer (sudo bash ${SENTINEL_INSTALLER_DIR}/install.sh), then retry." slug="$slug"
+    else
+      log_error "cannot derive ${slug}'s base URL: ALLOWED_ORIGIN missing in $(_id_env_file "$slug"). Fix: sudo vibe enable ${slug} (re-renders the env from its template), then retry." slug="$slug"
+    fi
     return 1
   fi
   body="$(_id_registration_body "$slug" "$base_url")"
+  if _id_is_sentinel "$slug"; then
+    # Sign-in works; back-channel logout does not yet: the broker posts it
+    # to sso.internalUrl container-to-container, and Sentinel's API is on
+    # its own Docker network (docs/QUESTIONS.md Q-A7).
+    log_warn "${slug}: the broker cannot reach Sentinel's API on its Docker network, so signing out of Vibe Auth does not sign people out of Sentinel at once; Sentinel's own session lifetime still applies." slug="$slug"
+  fi
   log_step "registering ${slug} with vibe-auth" base_url="$base_url"
   resp="$(_id_api POST /registrations "$body")" || die "registration failed for ${slug}"
   _id_write_env_block "$slug" "$resp"
@@ -1200,7 +1359,7 @@ id_register() {
   # without it. But say so plainly — a swallowed failure used to end in the
   # same green line as a success.
   local _bg_js="" _bg_ok="0" _bg_probs=""
-  local _mode; _mode="$(_extract_env_value "${VIBE_ENV_DIR}/${slug}.env" VIBE_AUTH_MODE)"; _mode="${_mode:-local}"
+  local _mode; _mode="$(_extract_env_value "$(_id_env_file "$slug")" VIBE_AUTH_MODE)"; _mode="${_mode:-local}"
   if ! _id_breakglass_provided "$slug"; then
     log_ok "${slug} registered with vibe-auth (mode unchanged: ${_mode}); break-glass: not provided by this product (by design), so oidc_only is not offered"
     return 0
@@ -1244,13 +1403,13 @@ id_disable() {
   _id_require_target "$slug"
   id_unregister "$slug"
   _id_clear_env_block "$slug"
-  [[ -f "${VIBE_ENV_DIR}/${slug}.env" ]] && secrets_set_kv_per_app "$slug" VIBE_AUTH_MODE local
+  [[ -f "$(_id_env_file "$slug")" ]] && _id_env_set "$slug" VIBE_AUTH_MODE local
   _id_recreate "$slug"
   log_ok "${slug}: single sign-on disabled; local sign-in only"
 }
 
 id_mode() {
-  local slug="$1" mode="$2" env="${VIBE_ENV_DIR}/$1.env"
+  local slug="$1" mode="$2" env; env="$(_id_env_file "$1")"
   case "$mode" in local|both|oidc_only) ;; *) die "mode must be local, both or oidc_only" ;; esac
   [[ -f "$env" ]] || die "${slug} is not enabled"
   _id_require_target "$slug"
@@ -1272,7 +1431,7 @@ id_mode() {
     _id_require_breakglass_ok "$slug" "oidc_only"
     log_warn "switching ${slug} to oidc_only: local passwords stop working for everyone except vibe-breakglass" slug="$slug"
   fi
-  secrets_set_kv_per_app "$slug" VIBE_AUTH_MODE "$mode"
+  _id_env_set "$slug" VIBE_AUTH_MODE "$mode"
   _id_recreate "$slug"
   # Out of oidc_only, or into it only past the guard: an old re-check alert is moot.
   _id_bg_alert_write "$slug" clear
@@ -1323,7 +1482,7 @@ id_rebase() {
   _id_require_named_host_broker
   local products="{}" slug
   for slug in $(_id_enabled_sso_slugs); do
-    [[ -n "$(_extract_env_value "${VIBE_ENV_DIR}/${slug}.env" VIBE_OIDC_CLIENT_ID)" ]] || continue
+    [[ -n "$(_extract_env_value "$(_id_env_file "$slug")" VIBE_OIDC_CLIENT_ID)" ]] || continue
     products="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d[sys.argv[2]]=sys.argv[3]; print(json.dumps(d))' "$products" "$slug" "$(_id_product_base_url "$slug")")"
   done
   local host body resp
@@ -1379,7 +1538,7 @@ id_sync_idp_name() {
     return 0
   fi
   for slug in $(_id_enabled_sso_slugs); do
-    env="${VIBE_ENV_DIR}/${slug}.env"
+    env="$(_id_env_file "$slug")"
     have="$(_extract_env_value "$env" VIBE_OIDC_CLIENT_ID)"
     [[ -n "$have" ]] || continue
     if ! resp="$(_id_api GET "/registrations/${slug}" '' 2>/dev/null)"; then
@@ -1399,7 +1558,7 @@ print((d.get("registration") or {}).get("clientId") or "", name, sep="\x1f")' <<
     if [[ "$(_extract_env_value "$env" VIBE_OIDC_IDP_NAME)" == "$want" ]]; then
       unchanged+=("$slug"); continue
     fi
-    secrets_set_kv_per_app "$slug" VIBE_OIDC_IDP_NAME "$want"
+    _id_env_set "$slug" VIBE_OIDC_IDP_NAME "$want"
     log_step "${slug}: sign-in label is now \"${want}\"; recreating" slug="$slug"
     # Subshell: _id_recreate reports failure through die (exit 1).
     if ( _id_recreate "$slug" ); then
@@ -1436,7 +1595,7 @@ id_register_all() {
 id_disable_all() {
   local slug
   for slug in $(_id_enabled_sso_slugs); do
-    [[ -n "$(_extract_env_value "${VIBE_ENV_DIR}/${slug}.env" VIBE_OIDC_CLIENT_ID)" ]] || continue
+    [[ -n "$(_extract_env_value "$(_id_env_file "$slug")" VIBE_OIDC_CLIENT_ID)" ]] || continue
     ( id_disable "$slug" ) || log_warn "could not disable SSO for ${slug}. Fix: sudo vibe identity disable ${slug}" slug="$slug"
   done
   ( id_portal_gate_off ) || true
@@ -1451,6 +1610,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   action="${1:-}"; slug="${2:-}"
   if [[ -n "$slug" && ! "$slug" =~ ^[a-z][a-z0-9-]+$ ]]; then die "invalid slug: $slug"; fi
   case "$action" in
+    status|register|rotate|disable|mode|rotate-breakglass|breakglass-status|recheck-breakglass|report-host)
+      [[ -z "$slug" ]] || _id_sentinel_host_only "$slug" ;;
+  esac
+  case "$action" in
     status)            [[ -n "$slug" ]] || die "slug required"; if [[ "${3:-}" == "--no-verify" ]]; then id_status "$slug"; else id_status "$slug" verify; fi ;;
     register)          [[ -n "$slug" ]] || die "slug required"; id_register "$slug" ;;
     rotate)            [[ -n "$slug" ]] || die "slug required"; id_rotate "$slug" ;;
@@ -1463,10 +1626,16 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     breakglass-status) [[ -n "$slug" ]] || die "slug required"; _id_require_target "$slug"
                        _bg_out="$(id_breakglass_status "$slug")"; printf '%s\n' "$_bg_out"
                        # A good answer (or a product no longer in oidc_only) clears a re-check alert.
-                       if [[ "$_bg_out" == *'"state": "verified"'* || "$(_extract_env_value "${VIBE_ENV_DIR}/${slug}.env" VIBE_AUTH_MODE)" != "oidc_only" ]]; then _id_bg_alert_write "$slug" clear; fi ;;
+                       if [[ "$_bg_out" == *'"state": "verified"'* || "$(_extract_env_value "$(_id_env_file "$slug")" VIBE_AUTH_MODE)" != "oidc_only" ]]; then _id_bg_alert_write "$slug" clear; fi ;;
     recheck-breakglass) [[ -z "$slug" ]] || _id_require_target "$slug"; id_recheck_breakglass "$slug" "${3:-re-check}" ;;
     breakglass-alerts) id_breakglass_alerts ;;
     access)            [[ -n "$slug" ]] || die "slug required"; id_access "$slug" "${3:-}" "${4:-none}" ;;
+    # The console cannot read Sentinel's settings, so the host records its
+    # status (the same JSON as `status --no-verify`) as a host fact the
+    # Single sign-on panel shows: after each sentinel-identity host action,
+    # and from bootstrap and doctor.
+    report-host)       [[ -n "$slug" ]] || die "slug required"; id_report_host "$slug" ;;
+    report-sentinel)   id_report_sentinel ;;
     setup-token)       id_setup_token ;;
     rebase)            id_rebase ;;
     address-drift)     id_address_drift ;;
@@ -1482,6 +1651,6 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         access) id_portal_gate_access "${3:-}" "${4:-none}" ;;
         *) die "usage: identity.sh portal-gate <status|on|off|access [open|restricted] [everyone|none]>" ;;
       esac ;;
-    *) die "usage: identity.sh <status|register|rotate|disable|unregister|mode|rotate-breakglass|breakglass-status|recheck-breakglass|breakglass-alerts|access|setup-token|rebase|address-drift|reapply-address|register-all|sync-idp-name|disable-all|portal-gate> [slug] [arg]" ;;
+    *) die "usage: identity.sh <status|register|rotate|disable|unregister|mode|rotate-breakglass|breakglass-status|recheck-breakglass|breakglass-alerts|access|setup-token|rebase|address-drift|reapply-address|register-all|sync-idp-name|disable-all|portal-gate|report-host|report-sentinel> [slug] [arg]" ;;
   esac
 fi
