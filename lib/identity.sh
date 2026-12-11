@@ -521,11 +521,13 @@ print((d or {}).get("status","") if d is not None else "unparsable")' <<< "$out"
     return 1
   fi
   ident="$(_id_breakglass_identifier "$slug")"
+  local where="the product's /login/local page"
+  _id_is_sentinel "$slug" && where="$(_extract_env_value "$SENTINEL_ID_ENV" VIBE_OIDC_PUBLIC_URL)/api/auth/break-glass"
   if [[ -n "$pw" ]]; then
     secrets_set_kv_per_app "$VA_SLUG" "$(_id_breakglass_key "$slug")" "$pw"
     # Shown ONCE here (console captures stdout) and archived in CREDENTIALS.txt.
-    printf '\n==== BREAK-GLASS (%s) ====\nsign in as: %s\npassword:   %s\nwhere:      the product'"'"'s /login/local page\nStored under %s in %s and in %s/CREDENTIALS.txt\n===========================\n\n' \
-      "$slug" "$ident" "$pw" "$(_id_breakglass_key "$slug")" "$VA_ENV" "$VIBE_DIR"
+    printf '\n==== BREAK-GLASS (%s) ====\nsign in as: %s\npassword:   %s\nwhere:      %s\nStored under %s in %s and in %s/CREDENTIALS.txt\n===========================\n\n' \
+      "$slug" "$ident" "$pw" "$where" "$(_id_breakglass_key "$slug")" "$VA_ENV" "$VIBE_DIR"
     declare -F secrets_write_credentials >/dev/null && secrets_write_credentials >/dev/null 2>&1 || true
   else
     log_info "break-glass admin already present for ${slug} (${status}); password unchanged" slug="$slug"
@@ -1277,6 +1279,14 @@ id_report_host() {
 # report-host for every Sentinel unit that declares single sign-on (bootstrap,
 # doctor, and after a console install of Sentinel).
 id_report_sentinel() {
+  local s
+  for s in $(_id_sentinel_sso_slugs); do
+    id_report_host "$s" >/dev/null || log_warn "could not record ${s}'s single sign-on status"
+  done
+}
+
+# Every Sentinel unit whose manifest declares single sign-on.
+_id_sentinel_sso_slugs() {
   local f s
   for f in "${APPLIANCE_DIR}/console/manifests"/*.json; do
     [[ -f "$f" ]] || continue
@@ -1284,9 +1294,54 @@ id_report_sentinel() {
 m = json.load(open(sys.argv[1]))
 print(m.get("slug", "") if m.get("runtime") == "sentinel" and (m.get("sso") or {}).get("capable") else "")' "$f" 2>/dev/null || true)"
     s="${s%$'\r'}"
-    [[ -n "$s" ]] || continue
-    id_report_host "$s" >/dev/null || log_warn "could not record ${s}'s single sign-on status"
+    [[ -n "$s" ]] && printf '%s\n' "$s"
   done
+  return 0
+}
+
+# Q-A9. In the console container, register-all and rebase skip Sentinel
+# (its settings are on the host). Queue a sentinel-identity `register` host
+# action for each Sentinel unit instead, so it follows a new Vibe Auth
+# address too. "registered" limits it to units the host reports registered
+# (a rebase moves existing registrations; register-all registers all).
+# Installed means the host's fact says so. The output, which holds a
+# break-glass password only when the account is new (it is also stored:
+# sudo vibe credentials), is deleted by the runner after an hour.
+_id_queue_sentinel_register() {
+  declare -F state_in_container >/dev/null && state_in_container || return 0
+  local only="${1:-}" s id
+  for s in $(_id_sentinel_sso_slugs); do
+    id="$(python3 - "${VIBE_STATE_FILE:-${VIBE_DIR}/state.json}" "${VIBE_DIR}/host-actions" "$s" "$only" <<'PYEOF' 2>/dev/null
+import json, os, secrets, sys, time
+state_p, ha, slug, only = sys.argv[1:5]
+try:
+    hs = json.load(open(state_p)).get("host_services") or {}
+except Exception:
+    sys.exit(0)
+if (hs.get("sentinel") or {}).get("status") != "installed":
+    sys.exit(0)
+if only == "registered":
+    try:
+        if json.loads((hs.get("sso:" + slug) or {}).get("detail") or "{}").get("registered") is not True:
+            sys.exit(0)
+    except ValueError:
+        sys.exit(0)
+rid = "%d-%s" % (int(time.time() * 1000), secrets.token_hex(4))
+os.makedirs(os.path.join(ha, "queue"), exist_ok=True)
+stage = os.path.join(ha, ".stage-" + rid)
+fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump({"id": rid, "action": "sentinel-identity", "slug": slug, "args": {"verb": "register"},
+               "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f, indent=2)
+os.replace(stage, os.path.join(ha, "queue", rid + ".json"))
+print(rid)
+PYEOF
+)" || id=""
+    id="${id%$'\r'}"
+    [[ -n "$id" ]] || continue
+    log_info "${s}: its settings are on the host; registering it there (host action ${id}). Its row in the Single sign-on panel updates when that finishes." slug="$s"
+  done
+  return 0
 }
 
 id_register() {
@@ -1500,6 +1555,7 @@ id_rebase() {
     ( _id_recreate "$slug" ) || log_warn "recreate failed for ${slug} after rebase. Fix: sudo vibe identity register ${slug}" slug="$slug"
   done < <(python3 -c 'import json,sys; d=json.load(sys.stdin); [print(p["slug"]) for p in d["products"] if p["slug"] in json.loads(sys.argv[1])]' "$products" <<< "$resp")
   log_ok "vibe-auth rebased for $(python3 -c 'import json,sys;print(len(json.loads(sys.argv[1])))' "$products") product(s)"
+  _id_queue_sentinel_register registered
   # The portal has no env file to rebase from; re-register it at the
   # address it is served at now.
   _id_portal_converge || true
@@ -1538,6 +1594,9 @@ id_sync_idp_name() {
     return 0
   fi
   for slug in $(_id_enabled_sso_slugs); do
+    # Sentinel's compose does not pass VIBE_OIDC_IDP_NAME to its API, so a
+    # new label would only restart it.
+    _id_is_sentinel "$slug" && continue
     env="$(_id_env_file "$slug")"
     have="$(_extract_env_value "$env" VIBE_OIDC_CLIENT_ID)"
     [[ -n "$have" ]] || continue
@@ -1585,6 +1644,7 @@ id_register_all() {
     # unregistered.
     ( id_register "$slug" ) || { log_warn "registration failed for ${slug}; continuing" slug="$slug"; rc=1; }
   done
+  _id_queue_sentinel_register
   # The client portal's gate follows LANDING_REQUIRE_VIBE_AUTH: this runs
   # when vibe-auth is (re-)enabled, and the setting may have been turned on
   # long before.

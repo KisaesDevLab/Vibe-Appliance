@@ -26,29 +26,31 @@ through the installer's `modules/core/apply-identity.sh`, break-glass in its
 (`host_services["sso:sentinel-core"]`). Not yet run against a built Sentinel
 image: Sentinel's docs/sso.md says its break-glass command never has been.
 
-**Q-A6. Sentinel's registration slug.**
+**Q-A6. Sentinel's registration slug. — DECIDED 2026-12-10 (owner): keep `sentinel-core`.**
 Sentinel's docs/sso.md shows the broker registration as `vibe-sentinel`;
 the appliance registers it under its manifest slug, `sentinel-core` (the
 client id, the break-glass key `VIBE_BREAKGLASS_PASSWORD_SENTINEL_CORE`, and
 `sudo vibe identity … sentinel-core`). Nothing on Sentinel's side reads the
-slug, as far as its docs say. *Needed:* confirm with Sentinel, and update its
-docs/sso.md.
+slug, as far as its docs say. Sentinel's docs/sso.md is updated to match
+(Vibe-Sentinel PR #10).
 
-**Q-A7. Back-channel logout does not reach Sentinel.**
+**Q-A7. Back-channel logout does not reach Sentinel. — DECIDED 2026-12-10 (owner): accept the gap for now.**
 The broker delivers back-channel logout to `sso.internalUrl`
 (`http://sentinel-api:4600`) container to container, and Sentinel's API is
 only on its own Docker network. Sign-in works; signing out of Vibe Auth does
 not end a Sentinel session at once (Sentinel's own session lifetime applies).
-Registration says so. *Needed:* an installer decision on joining
-`sentinel-api` to the appliance's network when both run on one host.
+Registration says so. Revisit by joining `sentinel-api` to the appliance's
+network when both run on one host (an installer change).
 
-**Q-A9. Address changes from the console skip Sentinel.**
-`register-all`, `rebase`, `reapply-address` and `sync-idp-name` run inside
-the console container, which cannot see `/etc/vibe-sentinel`, so they skip
-Sentinel. After the appliance's address or the firm name changes, register
-Sentinel again from the Single sign-on panel (or `sudo vibe identity
-register sentinel-core`); from a host shell these commands include it.
-*Needed:* run them as a host action when Sentinel is installed.
+**Q-A9. Address changes from the console skip Sentinel. — DONE 2026-12-10 (owner chose to fix it).**
+`register-all`, `rebase` and `reapply-address` run inside the console
+container, which cannot see `/etc/vibe-sentinel`. In the container they now
+queue a `sentinel-identity register` host action for each installed Sentinel
+unit (`rebase`: only one the host reports registered; `reapply-address`
+re-enables Vibe Auth, whose hook runs `register-all`). From a host shell they
+include Sentinel directly. `sync-idp-name` skips Sentinel everywhere:
+Sentinel's compose does not pass `VIBE_OIDC_IDP_NAME` to its API, so a new
+label would only restart it. *Open:* passing it is an installer change.
 
 **Q-A8. Sentinel and Vibe Auth on different servers.**
 Registration from the appliance needs Vibe Auth and Sentinel on the same

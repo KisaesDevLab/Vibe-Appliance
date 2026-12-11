@@ -224,3 +224,58 @@ id_report_host sentinel-core >/dev/null`);
   assert.doesNotMatch(fact.detail, /top-secret-value/);
   assert.equal(state.apps['vibe-auth'].enabled, true, 'the rest of state.json is kept');
 });
+
+// ----- Q-A9: register-all and rebase in the console container -------------
+
+function queued(fx) {
+  const q = path.join(fx.dir, 'host-actions', 'queue');
+  return fs.existsSync(q) ? fs.readdirSync(q).map((f) => JSON.parse(fs.readFileSync(path.join(q, f), 'utf8'))) : [];
+}
+function hostState(fx, services) {
+  fs.writeFileSync(path.join(fx.dir, 'state.json'), JSON.stringify({ apps: { 'vibe-auth': { enabled: true } }, host_services: services }));
+}
+const REGISTERED = { status: 'reported', detail: JSON.stringify({ slug: 'sentinel-core', registered: true }) };
+
+test('in the container, Sentinel is registered on the host through a queued host action', () => {
+  const fx = fixture();
+  hostState(fx, { sentinel: { status: 'installed' } });
+  run(fx, `VIBE_DIR="${posix(fx.dir)}"; _id_queue_sentinel_register 2>&1`, { inContainer: true });
+  const q = queued(fx);
+  assert.equal(q.length, 1);
+  assert.equal(q[0].action, 'sentinel-identity');
+  assert.equal(q[0].slug, 'sentinel-core');
+  assert.deepEqual(q[0].args, { verb: 'register' });
+  assert.match(q[0].id, /^[0-9]{10,16}-[a-f0-9]{8}$/, 'the id the runner and console accept');
+  if (process.platform !== 'win32') {
+    const f = fs.readdirSync(path.join(fx.dir, 'host-actions', 'queue'))[0];
+    assert.equal(fs.statSync(path.join(fx.dir, 'host-actions', 'queue', f)).mode & 0o777, 0o600);
+  }
+});
+
+test('nothing is queued when Sentinel is not installed, or on the host itself', () => {
+  const fx = fixture();
+  hostState(fx, { sentinel: { status: 'absent' } });
+  run(fx, `VIBE_DIR="${posix(fx.dir)}"; _id_queue_sentinel_register`, { inContainer: true });
+  assert.equal(queued(fx).length, 0);
+  hostState(fx, { sentinel: { status: 'installed' } });
+  run(fx, `VIBE_DIR="${posix(fx.dir)}"; _id_queue_sentinel_register`);
+  assert.equal(queued(fx).length, 0, 'on the host, register-all includes Sentinel directly');
+});
+
+test('a rebase re-registers Sentinel only when the host reports it registered', () => {
+  const fx = fixture();
+  hostState(fx, { sentinel: { status: 'installed' } });
+  run(fx, `VIBE_DIR="${posix(fx.dir)}"; _id_queue_sentinel_register registered`, { inContainer: true });
+  assert.equal(queued(fx).length, 0);
+  hostState(fx, { sentinel: { status: 'installed' }, 'sso:sentinel-core': REGISTERED });
+  run(fx, `VIBE_DIR="${posix(fx.dir)}"; _id_queue_sentinel_register registered`, { inContainer: true });
+  assert.equal(queued(fx).length, 1);
+});
+
+test('register-all and rebase call it; sync-idp-name leaves Sentinel alone', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  const body = (fn) => src.slice(src.indexOf(`${fn}() {`), src.indexOf('\n}\n', src.indexOf(`${fn}() {`)));
+  assert.match(body('id_register_all'), /_id_queue_sentinel_register\s*$/m);
+  assert.match(body('id_rebase'), /_id_queue_sentinel_register registered/);
+  assert.match(body('id_sync_idp_name'), /_id_is_sentinel "\$slug" && continue/);
+});
