@@ -16,23 +16,18 @@
 
 const runtimeOf = (m) => (m && m.runtime) || 'appliance';
 
-// Sentinel is installed on this server once any of its units is enabled:
-// lib/host-runner.sh's sentinel-install marks the card it started from
-// enabled when the installer finishes, and nothing else enables a sentinel
-// unit before the installer has run.
-function sentinelInstalled(manifests, stateApps) {
+// Sentinel is installed on this server when the host says so
+// (state.host_services.sentinel, written by bootstrap, doctor and the
+// sentinel-install / sentinel-prereqs host actions from
+// /etc/vibe-sentinel/compose.yml), or when any of its units is enabled.
+// Either is enough: a host installed from a terminal has no enabled card,
+// and one installed before the host fact existed has no fact.
+function sentinelInstalled(manifests, stateApps, hostServices) {
+  const fact = ((hostServices || {}).sentinel || {}).status;
+  if (fact === 'installed') return true;
   const apps = stateApps || {};
   return Object.values(manifests || {}).some(
     (m) => runtimeOf(m) === 'sentinel' && apps[m.slug] && apps[m.slug].enabled === true);
-}
-
-// The buttons a Sentinel card offers. Before Sentinel is installed there is
-// nothing a single card can do - Enable would only fail with "Sentinel is
-// not installed" - so the section carries one Set up Sentinel button and
-// the cards none.
-function sentinelCardActions(app, installed) {
-  if (!installed) return [];
-  return app.enabled ? ['disable'] : ['enable'];
 }
 
 // --- answers -----------------------------------------------------------
@@ -102,14 +97,18 @@ function normalizeVibeAuthUrl(raw) {
   return `https://${u.host}`;
 }
 
-// What the two health answers mean, in the installer's words
-// (preflight/identity.sh). ak/br are HTTP codes, or 0 when nothing answered.
+// What the two health answers mean, by the installer's own rule
+// (preflight/identity.sh vibe_auth_check): Authentik any 2xx, the broker
+// exactly 200, redirects not followed (a host that redirects everything to
+// a login page is not Vibe Auth). ak/br are HTTP codes, 0 when nothing
+// answered.
 function vibeAuthVerdict(ak, br) {
-  const up = (c) => c >= 200 && c < 400;
-  if (up(ak) && up(br)) return { ok: true, message: 'Vibe Auth answers: Authentik at /auth/ and the broker at /vibe-auth/.' };
+  const akUp = ak >= 200 && ak < 300;
+  const brUp = br === 200;
+  if (akUp && brUp) return { ok: true, message: 'Vibe Auth answers: Authentik at /auth/ and the broker at /vibe-auth/.' };
   if (ak === 0 && br === 0) return { ok: false, message: 'Nothing answered at that address (no DNS record, refused, or timed out).' };
-  if (up(ak)) return { ok: false, message: `Authentik answers, but the Vibe Auth broker does not (/vibe-auth/health returned ${br}). Vibe Auth is not installed on that host, or /vibe-auth/ is not routed there.` };
-  if (up(br)) return { ok: false, message: `The broker answers, but Authentik does not (/auth/-/health/live/ returned ${ak}). It may still be starting; wait a few minutes.` };
+  if (akUp) return { ok: false, message: `Authentik answers, but the Vibe Auth broker does not (/vibe-auth/health returned ${br}). Vibe Auth is not installed on that host, or /vibe-auth/ is not routed there.` };
+  if (brUp) return { ok: false, message: `The broker answers, but Authentik does not (/auth/-/health/live/ returned ${ak}). It may still be starting; wait a few minutes.` };
   return { ok: false, message: `Something answers, but it is not Vibe Auth (/auth/ returned ${ak}, /vibe-auth/ returned ${br}). Check the address.` };
 }
 
@@ -138,7 +137,7 @@ function requiredScopes(scopesDoc, modules, vaultwardenMode) {
 }
 
 const api = {
-  sentinelInstalled, sentinelCardActions,
+  sentinelInstalled,
   COMP_CONTROL_MIN_LEN, COMP_CONTROL_EXAMPLES, compControlProblem,
   checkCidr, subnetProblems,
   normalizeVibeAuthUrl, vibeAuthVerdict,

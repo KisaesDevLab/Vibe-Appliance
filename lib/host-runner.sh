@@ -231,6 +231,10 @@ _ha_run_one() { # <queue-file>
         fi
       fi
       rm -f "$payload"
+      # Record the outcome for the catalog whatever the exit code: an
+      # install whose follow-on enable failed is still an install.
+      ( . "$APPLIANCE_DIR/lib/preflight.sh" && preflight_sentinel_host_prereqs ) \
+        </dev/null >>"$logf" 2>&1 || true
       ;;
     sentinel-prereqs)
       # Read-only facts for the console's Set up Sentinel panel, which

@@ -2102,7 +2102,7 @@ app.get('/api/v1/apps', requireAdmin, async (_req, res) => {
       };
     })
     .sort((a, b) => a.displayName.localeCompare(b.displayName));
-  res.json({ apps: items, sentinel: { installed: sentinelSetup.sentinelInstalled(MANIFESTS, stateApps) } });
+  res.json({ apps: items, sentinel: { installed: sentinelSetup.sentinelInstalled(MANIFESTS, stateApps, state.host_services) } });
 });
 
 // Admin read endpoint feeding the Settings → Customer landing tab.
@@ -2325,7 +2325,7 @@ app.get('/api/v1/sentinel/prereqs', requireAdmin, async (req, res) => {
     scopesAt = fs.statSync(SENTINEL_SCOPES_FILE).mtime.toISOString();
   } catch { /* not fetched yet: the panel asks for a refresh */ }
   res.json({
-    installed: sentinelSetup.sentinelInstalled(MANIFESTS, state.apps),
+    installed: sentinelSetup.sentinelInstalled(MANIFESTS, state.apps, state.host_services),
     vibeAuth: localVibeAuth(state, live),
     auditd: hs['pkg:auditd'] || null,
     scopes, scopesAt,

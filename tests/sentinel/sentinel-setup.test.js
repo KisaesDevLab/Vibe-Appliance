@@ -14,19 +14,18 @@ const MANIFESTS = {
   'sentinel-keys': { slug: 'sentinel-keys', runtime: 'sentinel' },
 };
 
-test('Sentinel counts as installed only once one of its units is enabled', () => {
+test('Sentinel counts as installed when the host says so, or a unit is enabled', () => {
   assert.equal(S.sentinelInstalled(MANIFESTS, {}), false);
   assert.equal(S.sentinelInstalled(MANIFESTS, { 'vibe-tb': { enabled: true } }), false);
   assert.equal(S.sentinelInstalled(MANIFESTS, { 'sentinel-keys': { enabled: false } }), false);
   assert.equal(S.sentinelInstalled(MANIFESTS, { 'sentinel-core': { enabled: true } }), true);
   assert.equal(S.sentinelInstalled(MANIFESTS, undefined), false);
-});
-
-test('before install a card offers nothing; after, Enable or Disable', () => {
-  assert.deepEqual(S.sentinelCardActions({ enabled: false }, false), []);
-  assert.deepEqual(S.sentinelCardActions({ enabled: true }, false), []);
-  assert.deepEqual(S.sentinelCardActions({ enabled: false }, true), ['enable']);
-  assert.deepEqual(S.sentinelCardActions({ enabled: true }, true), ['disable']);
+  // Installed from a terminal, or an install whose follow-on enable failed:
+  // no card is enabled, but the host has the merged compose file.
+  assert.equal(S.sentinelInstalled(MANIFESTS, {}, { sentinel: { status: 'installed' } }), true);
+  assert.equal(S.sentinelInstalled(MANIFESTS, {}, { sentinel: { status: 'absent' } }), false);
+  // An enabled card wins over a stale "absent".
+  assert.equal(S.sentinelInstalled(MANIFESTS, { 'sentinel-core': { enabled: true } }, { sentinel: { status: 'absent' } }), true);
 });
 
 test('a compensating control must say what the firm uses', () => {
@@ -69,6 +68,10 @@ test('the Vibe Auth URL is https and a host, nothing else', () => {
 
 test('the Vibe Auth verdict names the half that failed', () => {
   assert.equal(S.vibeAuthVerdict(200, 200).ok, true);
+  assert.equal(S.vibeAuthVerdict(204, 200).ok, true);
+  // The installer's rule: the broker exactly 200, no redirects followed.
+  assert.equal(S.vibeAuthVerdict(302, 302).ok, false);
+  assert.equal(S.vibeAuthVerdict(200, 301).ok, false);
   assert.match(S.vibeAuthVerdict(0, 0).message, /Nothing answered/);
   assert.match(S.vibeAuthVerdict(200, 404).message, /broker does not.*returned 404/);
   assert.match(S.vibeAuthVerdict(502, 200).message, /Authentik does not.*returned 502/);

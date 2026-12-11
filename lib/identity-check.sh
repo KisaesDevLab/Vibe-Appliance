@@ -84,7 +84,8 @@ PYEOF
   fi
   if [[ -n "$authentik" ]]; then
     code="$(probe_http_code "http://${authentik}${IDENTITY_AUTHENTIK_HEALTH}")"
-    if [[ -n "$code" && "$code" != "200" ]]; then
+    # Authentik: any 2xx, as Sentinel's preflight accepts.
+    if [[ -n "$code" && "$code" != 2?? ]]; then
       echo "Authentik did not answer http://${authentik}${IDENTITY_AUTHENTIK_HEALTH} (HTTP ${code})"
     fi
   fi
