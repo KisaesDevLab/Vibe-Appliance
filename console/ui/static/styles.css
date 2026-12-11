@@ -250,6 +250,15 @@ table.containers td.col-name { font-family: var(--mono); }
   border-radius: 4px;
   margin-bottom: 1rem;
 }
+.prereq { border-top: 1px solid rgba(15,23,42,0.1); padding: 0.55rem 0; }
+.prereq__head { display: flex; gap: 0.5rem; align-items: baseline; flex-wrap: wrap; }
+.prereq__mark { width: 1.2rem; text-align: center; font-weight: 600; }
+.prereq__body { margin: 0.3rem 0 0 1.7rem; }
+.prereq__body label { display: block; margin: 0.25rem 0; }
+.prereq__body ul { margin: 0.3rem 0; padding-left: 1.1rem; }
+.ok-text  { color: var(--good, #1e7d32); }
+.bad-text { color: var(--bad); }
+.app-card--flash { outline: 2px solid var(--bad); outline-offset: 2px; }
 .failure-summary ul { margin: 0.4rem 0 0.6rem; padding-left: 1.2rem; }
 .failure-summary li { margin: 0.15rem 0; }
 .failure-summary__step { list-style: none; margin-left: -0.2rem; font-family: var(--mono); }

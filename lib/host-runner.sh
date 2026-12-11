@@ -79,7 +79,7 @@ args   = r.get("args") or {}
 if not re.fullmatch(r"[0-9]{10,16}-[a-f0-9]{8}", rid):
     print("invalid id", file=sys.stderr); sys.exit(1)
 STANDBY_ACTIONS = ("standby-mode-on", "standby-mode-off", "standby-place", "standby-tunnel-up", "standby-follow-version", "standby-archive", "standby-boot-release", "standby-tunnel-teardown", "standby-drill", "standby-drill-clean")
-if action not in ("sentinel-enable", "sentinel-disable", "sentinel-health", "sentinel-install", "sentinel-enroll") + STANDBY_ACTIONS:
+if action not in ("sentinel-enable", "sentinel-disable", "sentinel-health", "sentinel-install", "sentinel-enroll", "sentinel-prereqs") + STANDBY_ACTIONS:
     print(f"unknown action {action!r}", file=sys.stderr); sys.exit(1)
 if not re.fullmatch(r"[a-z][a-z0-9-]+", slug):
     print("invalid slug", file=sys.stderr); sys.exit(1)
@@ -231,6 +231,22 @@ _ha_run_one() { # <queue-file>
         fi
       fi
       rm -f "$payload"
+      ;;
+    sentinel-prereqs)
+      # Read-only facts for the console's Set up Sentinel panel, which
+      # cannot see the host: fetch (or update) the installer checkout and
+      # copy its Cloudflare token permission list - the installer's one
+      # list, not a copy kept in this repo - to /opt/vibe/sentinel/, and
+      # refresh the host-package attestation (auditd) bootstrap writes.
+      # Installs and changes nothing else.
+      { _ha_ensure_tools && \
+        ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && _sm_ensure_installer ) && \
+        install -d -m 755 "$VIBE_DIR/sentinel" && \
+        install -m 644 "$SENTINEL_INSTALLER_DIR/preflight/cloudflare-scopes.json" \
+          "$VIBE_DIR/sentinel/cloudflare-scopes.json"; } \
+        </dev/null >>"$logf" 2>&1 || rc=$?
+      ( . "$APPLIANCE_DIR/lib/preflight.sh" && preflight_sentinel_host_prereqs ) \
+        </dev/null >>"$logf" 2>&1 || true
       ;;
     standby-mode-on|standby-mode-off|standby-place|standby-tunnel-up|standby-follow-version|standby-archive|standby-boot-release|standby-tunnel-teardown|standby-drill|standby-drill-clean)
       # Vibe Standby's host-side half (lib/standby-host.sh). The action
