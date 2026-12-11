@@ -206,7 +206,7 @@ _ha_run_one() { # <queue-file>
         echo "firm-config payload is not valid JSON" >>"$logf"; rc=96
       else
         { _ha_ensure_tools && \
-          ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && _sm_ensure_installer ) && \
+          ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && _sm_ensure_installer update ) && \
           timeout 5400 /bin/bash "$SENTINEL_INSTALLER_DIR/install.sh" \
             --unattended --config "$payload" \
             ${modules:+--modules "$modules"}; } \
@@ -237,14 +237,17 @@ _ha_run_one() { # <queue-file>
         </dev/null >>"$logf" 2>&1 || true
       ;;
     sentinel-prereqs)
-      # Read-only facts for the console's Set up Sentinel panel, which
-      # cannot see the host: fetch (or update) the installer checkout and
-      # copy its Cloudflare token permission list - the installer's one
-      # list, not a copy kept in this repo - to /opt/vibe/sentinel/, and
-      # refresh the host-package attestation (auditd) bootstrap writes.
-      # Installs and changes nothing else.
-      { _ha_ensure_tools && \
-        ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && _sm_ensure_installer ) && \
+      # Facts for the console's Set up Sentinel panel, which cannot see the
+      # host. It downloads the Sentinel installer (with git and jq, the
+      # first time, if missing) and copies its Cloudflare token permission
+      # list - the installer's one list, not a copy kept in this repo - to
+      # /opt/vibe/sentinel/, then refreshes the host facts bootstrap writes
+      # (auditd, whether Sentinel is installed). It starts, configures and
+      # upgrades nothing: on a host where Sentinel is installed the
+      # checkout is left where it is.
+      { { [[ -d "$SENTINEL_INSTALLER_DIR/.git" ]] || _ha_ensure_tools; } && \
+        ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && \
+          if [[ -s /etc/vibe-sentinel/compose.yml ]]; then _sm_ensure_installer; else _sm_ensure_installer update; fi ) && \
         install -d -m 755 "$VIBE_DIR/sentinel" && \
         install -m 644 "$SENTINEL_INSTALLER_DIR/preflight/cloudflare-scopes.json" \
           "$VIBE_DIR/sentinel/cloudflare-scopes.json"; } \
@@ -282,10 +285,13 @@ _ha_run_one() { # <queue-file>
   # A failure leaves its reason where it is found without the transcript:
   # in done/<id>.json for the console's failure summary, and in this
   # runner's JSONL log (logs/host-actions.log), which outlives a cleared
-  # transcript. ha-summary.py drops anything that looks like a secret.
-  local summary=""
+  # transcript. ha-summary.py drops anything that looks like a secret, and
+  # for Sentinel actions (whose output can hold the one-time break-glass
+  # credential) it never falls back to the transcript's last lines.
+  local summary="" tailarg=""
+  [[ "$action" == sentinel-* ]] && tailarg="--no-tail"
   if (( rc != 0 )); then
-    summary="$(python3 "$APPLIANCE_DIR/lib/ha-summary.py" "$logf" 2>/dev/null || true)"
+    summary="$(python3 "$APPLIANCE_DIR/lib/ha-summary.py" $tailarg "$logf" 2>/dev/null || true)"
     local line
     while IFS= read -r line; do
       [[ -n "$line" ]] && log_warn "$action $slug: $line" id="$rid"

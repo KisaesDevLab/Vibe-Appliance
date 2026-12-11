@@ -46,7 +46,7 @@ function setup() {
   return { root, up, co };
 }
 
-function ensure(co, up, extra = '') {
+function ensure(co, up, extra = '', arg = 'update') {
   const fn = fnBody(fs.readFileSync(path.join(REPO, 'lib', 'sentinel-module.sh'), 'utf8'), '_sm_ensure_installer');
   const script = `
 log_step() { :; }
@@ -57,12 +57,12 @@ SENTINEL_INSTALLER_REPO="file://${posix(up)}"
 SENTINEL_INSTALLER_REF=main
 ${extra}
 ${fn}
-_sm_ensure_installer
+_sm_ensure_installer ${arg}
 `;
   return execFileSync('bash', ['-c', script], { encoding: 'utf8' });
 }
 
-test('an existing checkout moves to upstream main', () => {
+test('an existing checkout moves to upstream main (install, Set up panel)', () => {
   const { up, co } = setup();
   const v2 = commit(up, 'modules/module.sh', 'v2');
   ensure(co, up);
@@ -72,12 +72,11 @@ test('an existing checkout moves to upstream main', () => {
 
 test('a checkout with local edits is left alone, with a warning', () => {
   const { up, co } = setup();
-  const before = git(co, 'rev-parse', 'HEAD');
-  commit(co, 'local.txt', 'hand edit');
+  const local = commit(co, 'local.txt', 'hand edit');
   commit(up, 'modules/module.sh', 'v2');
   const out = ensure(co, up);
   assert.match(out, /cannot fast-forward/);
-  assert.notEqual(git(co, 'rev-parse', 'HEAD'), before, 'the local commit stays');
+  assert.equal(git(co, 'rev-parse', 'HEAD'), local, 'the local commit stays HEAD');
   assert.equal(fs.readFileSync(path.join(co, 'modules', 'module.sh'), 'utf8'), 'v1');
 });
 
@@ -88,4 +87,13 @@ test('a tag ref is checked out as it is', () => {
   commit(up, 'modules/module.sh', 'v3');
   ensure(co, up, 'SENTINEL_INSTALLER_REF=v2.0.0');
   assert.equal(git(co, 'rev-parse', 'HEAD'), v2);
+});
+
+test('module enable / disable leave an installed checkout where it is', () => {
+  const { up, co } = setup();
+  const before = git(co, 'rev-parse', 'HEAD');
+  commit(up, 'modules/module.sh', 'v2');
+  ensure(co, up, '', '');
+  assert.equal(git(co, 'rev-parse', 'HEAD'), before);
+  assert.equal(fs.readFileSync(path.join(co, 'modules', 'module.sh'), 'utf8'), 'v1');
 });
