@@ -789,7 +789,10 @@ the steps are the same either way. On a fresh Ubuntu 24.04 server:
    `sudo cat /opt/vibe/logs/host-actions/<id>.log`. After fixing, check the
    saved answers without changing anything:
    `sudo bash /opt/vibe-sentinel-installer/install.sh --preflight-only`,
-   then press Set up Sentinel again.
+   then press Set up Sentinel again. (If the cards offer Enable by then,
+   the install got far enough to count as installed: finish it with
+   `sudo bash /opt/vibe-sentinel-installer/install.sh`, which reuses the
+   saved answers.)
 
 After the install, each Sentinel card has its own Enable and Disable. Before
 it, the cards show "Not installed" and offer nothing: the one Set up button

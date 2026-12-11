@@ -65,6 +65,11 @@ function checkCidr(cidr) {
   const s = String(cidr || '').trim();
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(s);
   if (!m) return { ok: false, error: `"${s}" is not a subnet in CIDR form (for example 192.168.1.0/24).` };
+  // A leading zero (192.168.08.0) reads as octal or fails in the
+  // installer's bash arithmetic and in ufw: refuse it here.
+  if (m.slice(1, 6).some((x) => x.length > 1 && x[0] === '0')) {
+    return { ok: false, error: `"${s}" has a number with a leading zero; write it without (for example 192.168.8.0/24).` };
+  }
   const oct = m.slice(1, 5).map(Number);
   if (oct.some((n) => n > 255)) return { ok: false, error: `"${s}" has a number above 255.` };
   const prefix = Number(m[5]);

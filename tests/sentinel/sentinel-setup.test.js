@@ -56,6 +56,14 @@ test('subnets: a network passes, host bits get the network, junk is refused', ()
   ]);
 });
 
+test('a leading zero in a subnet is refused (octal in bash and ufw)', () => {
+  assert.equal(S.checkCidr('192.168.08.0/24').ok, false);
+  assert.match(S.checkCidr('192.168.08.0/24').error, /leading zero/);
+  assert.equal(S.checkCidr('10.0.0.0/08').ok, false);
+  assert.equal(S.checkCidr('10.0.0.0/8').ok, true);
+  assert.equal(S.checkCidr('0.0.0.0/0').ok, true);
+});
+
 test('the Vibe Auth URL is https and a host, nothing else', () => {
   assert.equal(S.normalizeVibeAuthUrl('https://apps.example-cpa.com/'), 'https://apps.example-cpa.com');
   assert.equal(S.normalizeVibeAuthUrl('https://apps.example-cpa.com/vibe-auth/x'), 'https://apps.example-cpa.com');

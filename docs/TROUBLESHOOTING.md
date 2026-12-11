@@ -43,7 +43,10 @@ message). The same lines are in `sudo vibe logs host-actions`.
 **Fix:** do each "Do this:" step, then check the saved answers without
 changing anything:
 `sudo bash /opt/vibe-sentinel-installer/install.sh --preflight-only`. When it
-passes, press **Set up Sentinel** again. To change one answer:
+passes, press **Set up Sentinel** again. If the cards now offer Enable
+instead, the install got far enough to count as installed and Set up is
+refused; finish it with its saved answers on the server:
+`sudo bash /opt/vibe-sentinel-installer/install.sh`. To change one answer:
 `sudo bash /opt/vibe-sentinel-installer/install.sh --reconfigure cloudflare`
 (or `vibe-auth`, `subnets`, `modules`, `smtp`).
 

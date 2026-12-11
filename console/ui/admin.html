@@ -144,7 +144,7 @@
         </div>
         <div class="cta-row">
           <button class="btn" id="sp-continue" type="button" disabled>Continue to setup →</button>
-          <button class="btn btn--ghost" value="cancel" formnovalidate>Cancel</button>
+          <button class="btn btn--ghost" type="button" id="sp-cancel">Cancel</button>
           <span class="muted small" id="sp-why" style="align-self:center"></span>
         </div>
       </form>
@@ -1399,11 +1399,15 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
     async function copyFailure(btn, slug) {
       const f = _failures.get(slug);
       if (!f) return;
-      // An install's output holds the one-time break-glass credential (printed
-      // before a later step can fail), so its tail is never copied: the
-      // summary lines are filtered for secrets, the transcript is not.
-      const tail = f.action === 'sentinel-install'
-        ? '(not copied: an install transcript can hold the one-time break-glass credential; read it on the server)'
+      // A Sentinel action's output can hold the one-time break-glass
+      // credential (an install prints it before a later step can fail), so
+      // its tail is never copied: the summary lines are filtered for
+      // secrets, the transcript is not. Decided from the card, not the
+      // result's action, which reads "interrupted" after a restart.
+      const app = (_appsCache || []).find(a => a.slug === slug);
+      const sentinelCard = !!app && (app.runtime || 'appliance') !== 'appliance';
+      const tail = (sentinelCard || /^sentinel-/.test(f.action) || f.action === 'interrupted')
+        ? '(not copied: this output can hold the one-time break-glass credential; read it on the server)'
         : (_lastOutput.get(slug) || '').slice(-6000);
       const text = [
         'Vibe Appliance: ' + f.action + ' on ' + slug + ' failed (action ' + f.id + ')',
@@ -1632,17 +1636,19 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
     // are the operator's to confirm; auditd is reported only, because the
     // Sentinel installer installs it when it is missing.
     const SS = window.SentinelSetup;
-    const _sp = { vibeAuthOk: false, vibeAuthUrl: '', prereqs: null, refreshId: null };
+    const _sp = { vibeAuthOk: false, vibeAuthUrl: '', prereqs: null, refreshId: null, vaSeq: 0 };
 
     function spUpdate() {
       const cf = document.getElementById('sp-cf-ok').checked;
       const sm = document.getElementById('sp-sm-ok').checked;
       document.getElementById('sp-cf-mark').textContent = cf ? '☑' : '☐';
       document.getElementById('sp-sm-mark').textContent = sm ? '☑' : '☐';
-      const ready = SS.prereqsReady({ vibeAuthOk: _sp.vibeAuthOk, cloudflareConfirmed: cf, smtpConfirmed: sm });
+      const installed = !!(_sp.prereqs && _sp.prereqs.installed);
+      const ready = !installed && SS.prereqsReady({ vibeAuthOk: _sp.vibeAuthOk, cloudflareConfirmed: cf, smtpConfirmed: sm });
       document.getElementById('sp-continue').disabled = !ready;
       document.getElementById('sp-why').textContent = ready ? '' :
-        !_sp.vibeAuthOk ? 'Waiting on Vibe Auth.' : 'Tick the token and SMTP boxes.';
+        installed ? 'Sentinel is already installed on this server: close this and reload the page to use each module\'s Enable.'
+        : !_sp.vibeAuthOk ? 'Waiting on Vibe Auth.' : 'Tick the token and SMTP boxes.';
     }
 
     function spVibeAuthResult(ok, message, url) {
@@ -1657,17 +1663,23 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       spUpdate();
     }
 
+    // Each check, and each change of choice, gets a number; an answer is
+    // used only if nothing newer was asked since (a slow check of this
+    // appliance must not overwrite a later "another host").
     async function spCheckVibeAuth(url) {
+      const seq = ++_sp.vaSeq;
       document.getElementById('sp-va-status').textContent = 'checking ' + url + '…';
       try {
         const r = await fetch('/api/v1/sentinel/vibe-auth-check', {
           method: 'POST', credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }),
         });
-        const d = await r.json();
+        const d = await r.json().catch(() => ({}));
+        if (seq !== _sp.vaSeq) return;
         if (!r.ok) return spVibeAuthResult(false, d.error || ('HTTP ' + r.status), '');
         spVibeAuthResult(d.ok, d.message, d.url);
       } catch (err) {
+        if (seq !== _sp.vaSeq) return;
         spVibeAuthResult(false, 'The check could not run: ' + err.message, '');
       }
     }
@@ -1681,7 +1693,7 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         return;
       }
       const all = (_appsCache || []).filter(a => (a.runtime || 'appliance') !== 'appliance')
-        .map(a => a.slug.replace(/^sentinel-/, '')).filter(m => m !== 'scan');
+        .map(a => a.slug.replace(/^sentinel-/, ''));
       const vw = (document.getElementById('ss-vw_mode') || {}).value || 'tunnel';
       const rows = SS.requiredScopes(p.scopes, all, vw);
       ul.innerHTML = rows.map(s => '<li><strong>' + escapeHtml(s.group + ' > ' + s.permission + ' > ' + s.level) + '</strong>' +
@@ -1696,8 +1708,16 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       let p;
       try {
         const r = await fetch('/api/v1/sentinel/prereqs', { credentials: 'same-origin' });
+        if (!r.ok) {
+          document.getElementById('sp-why').textContent =
+            'Could not read the checks (HTTP ' + r.status + (r.status === 401 ? ': sign in again' : '') + '). Close and reopen to try again.';
+          return;
+        }
         p = await r.json();
-      } catch (_) { return; }
+      } catch (err) {
+        document.getElementById('sp-why').textContent = 'Could not read the checks: ' + err.message;
+        return;
+      }
       _sp.prereqs = p;
       // Vibe Auth: this appliance's, if installed.
       const va = p.vibeAuth || {};
@@ -1764,12 +1784,22 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       if (va.url) spCheckVibeAuth(va.url);
     });
     document.getElementById('sp-va-remote').addEventListener('change', () => {
+      _sp.vaSeq++;
       document.getElementById('sp-va-remote-row').hidden = false;
       spVibeAuthResult(false, '', '');
       document.getElementById('sp-va-url').focus();
     });
     document.getElementById('sp-va-check').addEventListener('click', () => {
       spCheckVibeAuth(document.getElementById('sp-va-url').value.trim());
+    });
+    // Enter in the address field means Check, not "submit the dialog".
+    document.getElementById('sp-va-url').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      spCheckVibeAuth(document.getElementById('sp-va-url').value.trim());
+    });
+    document.getElementById('sp-cancel').addEventListener('click', () => {
+      document.getElementById('sentinel-prereqs').close();
     });
     document.getElementById('sp-va-install-btn').addEventListener('click', () => {
       document.getElementById('sentinel-prereqs').close();

@@ -1253,13 +1253,6 @@ app.get('/health', (_req, res) => {
   });
 });
 
-// Public: landing. Static assets get no-cache + ETag so browser
-// always revalidates after a console rebuild — without this, the
-// browser would serve a stale settings.js for up to an hour after
-// a deploy and operators would see the previous wizard / no wizard
-// at all. ETag means revalidation is cheap (304 most of the time);
-// the full body only flows when settings.js / styles.css actually
-// changed.
 // The Set up Sentinel rules (console/lib/sentinel-setup.js) run in the
 // browser too, so the form refuses what the server and the installer would.
 // Served from its one file rather than copied into ui/static.
@@ -1269,6 +1262,13 @@ app.get('/static/sentinel-setup.js', (req, res) => {
   res.sendFile(path.join(__dirname, 'lib', 'sentinel-setup.js'));
 });
 
+// Public: landing. Static assets get no-cache + ETag so browser
+// always revalidates after a console rebuild — without this, the
+// browser would serve a stale settings.js for up to an hour after
+// a deploy and operators would see the previous wizard / no wizard
+// at all. ETag means revalidation is cheap (304 most of the time);
+// the full body only flows when settings.js / styles.css actually
+// changed.
 app.use('/static', express.static(path.join(__dirname, 'ui', 'static'), {
   fallthrough: true,
   maxAge: 0,
@@ -2285,18 +2285,12 @@ app.delete('/api/v1/host-actions/:id/log', requireAdmin, (req, res) => {
   }
 });
 
-// Sentinel first install, from the console — the whole reason the
-// host-action bridge exists. The form collects the same answers the
-// installer's own TTY wizard asks and this endpoint emits the EXACT
-// config JSON shape wizard/wizard.sh writes (that shape is the
-// installer's documented --unattended --config contract). The installer
-// remains the owner of everything that happens with it.
 // ----- Set up Sentinel: the prerequisites panel ------------------------
 // What the panel shows before the setup form opens. The console cannot see
 // the host, so host facts come from what the host wrote under /opt/vibe:
 // auditd from bootstrap/doctor's attestation (state.host_services), the
 // Cloudflare permission list from the installer checkout, copied by the
-// sentinel-prereqs host action. Nothing here installs anything.
+// sentinel-prereqs host action (which downloads the installer to read it).
 const SENTINEL_SCOPES_FILE = path.join(VIBE_DIR, 'sentinel', 'cloudflare-scopes.json');
 
 // This appliance's identity provider (the unit that provides "identity"),
@@ -2352,9 +2346,21 @@ app.post('/api/v1/sentinel/vibe-auth-check', requireAdmin, testRateLimit, async 
       const r = await fetch(base + p, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(6000) });
       try { await r.body?.cancel(); } catch { /* ignore */ }
       return { code: r.status, server: String(r.headers.get('server') || '').slice(0, 40) };
-    } catch { return { code: 0, server: '' }; }
+    } catch (err) {
+      // A certificate problem is not "nothing answered": on a new server
+      // Caddy may still be getting its certificate.
+      const c = String((err && err.cause && err.cause.code) || '');
+      const tls = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|TLS|SSL|ERR_TLS/i.test(c);
+      return { code: 0, server: '', tls };
+    }
   };
   const [ak, br] = await Promise.all([probe('/auth/-/health/live/'), probe('/vibe-auth/health')]);
+  if (ak.tls || br.tls) {
+    return res.json({
+      url: base, ok: false, authentik: 0, broker: 0,
+      message: `${base} answered, but its HTTPS certificate is not valid (yet). On a new server Caddy may still be getting it: wait a few minutes and check again; sudo docker logs vibe-caddy --tail 50 on that server shows why.`,
+    });
+  }
   const v = sentinelSetup.vibeAuthVerdict(ak.code, br.code);
   const behindCloudflare = /cloudflare/i.test(ak.server + br.server);
   res.json({
@@ -2364,12 +2370,28 @@ app.post('/api/v1/sentinel/vibe-auth-check', requireAdmin, testRateLimit, async 
   });
 });
 
+// Sentinel first install, from the console — the whole reason the
+// host-action bridge exists. The form collects the same answers the
+// installer's own TTY wizard asks and this endpoint emits the EXACT
+// config JSON shape wizard/wizard.sh writes (that shape is the
+// installer's documented --unattended --config contract). The installer
+// remains the owner of everything that happens with it.
 app.post('/api/v1/sentinel/install', requireAdmin, testRateLimit, (req, res) => {
   const b = req.body || {};
   const slug = (typeof b.slug === 'string' && SLUG_RE.test(b.slug)) ? b.slug : 'sentinel-core';
   const m = MANIFESTS[slug];
   if (!m || appRuntime(m) === 'appliance') {
     return res.status(400).json({ error: 'slug is not a Sentinel module' });
+  }
+  {
+    const st = readState();
+    if (sentinelSetup.sentinelInstalled(MANIFESTS, st.apps, st.host_services)) {
+      return res.status(409).json({
+        error: 'Sentinel is already installed on this server, so Set up would run its installer over it. ' +
+          'Use each module\'s Enable and Disable. To finish or repair an install with its saved answers, run on the server: ' +
+          'sudo bash /opt/vibe-sentinel-installer/install.sh',
+      });
+    }
   }
 
   const errors = [];
