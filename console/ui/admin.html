@@ -1399,7 +1399,12 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
     async function copyFailure(btn, slug) {
       const f = _failures.get(slug);
       if (!f) return;
-      const tail = (_lastOutput.get(slug) || '').slice(-6000);
+      // An install's output holds the one-time break-glass credential (printed
+      // before a later step can fail), so its tail is never copied: the
+      // summary lines are filtered for secrets, the transcript is not.
+      const tail = f.action === 'sentinel-install'
+        ? '(not copied: an install transcript can hold the one-time break-glass credential; read it on the server)'
+        : (_lastOutput.get(slug) || '').slice(-6000);
       const text = [
         'Vibe Appliance: ' + f.action + ' on ' + slug + ' failed (action ' + f.id + ')',
         '',
@@ -1730,14 +1735,17 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       document.getElementById('sp-va-remote').checked = false;
       document.getElementById('sp-va-remote-row').hidden = true;
       document.getElementById('sentinel-prereqs').showModal();
-      const p = await spLoad();
       // Refresh the installer's permission list and the host facts once per
-      // opening (a read-only host action); poll until it is done.
-      if (p) {
+      // opening (a read-only host action), then read; poll until it is done.
+      let refreshId = null;
+      try {
+        const r = await fetch('/api/v1/sentinel/prereqs/refresh', { method: 'POST', credentials: 'same-origin' });
+        refreshId = (await r.json()).action_id;
+      } catch (_) { /* the list already on disk stays */ }
+      const p = await spLoad();
+      if (p && refreshId) {
         try {
-          const r = await fetch('/api/v1/sentinel/prereqs/refresh', { method: 'POST', credentials: 'same-origin' });
-          const d = await r.json();
-          _sp.refreshId = d.action_id;
+          _sp.refreshId = refreshId;
           const t0 = Date.now();
           const timer = setInterval(async () => {
             const dlg = document.getElementById('sentinel-prereqs');
