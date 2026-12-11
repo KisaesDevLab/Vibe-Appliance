@@ -111,6 +111,16 @@ module.exports = function registerIdentityRoutes(app, deps) {
   // queues the sentinel-identity host action). Without it (unit tests that
   // do not pass one) Sentinel actions answer that the host is needed.
   const runOnHost = typeof deps.runOnHost === 'function' ? deps.runOnHost : null;
+  // The long Sentinel verbs (register, rotate, disable, mode, rotate-
+  // breakglass) take minutes - Sentinel's API restarts - and a request held
+  // that long can be cut by a proxy (Cloudflare stops at ~100 s) with the
+  // one-time password in it. So they answer 202 { hostAction } at once and
+  // the panel polls GET /api/v1/identity/:slug/host-result/:id.
+  // startOnHost(slug, verb) -> id; hostResult(id) -> null while running,
+  // else the runIdentity-shaped result.
+  const startOnHost = typeof deps.startOnHost === 'function' ? deps.startOnHost : null;
+  const hostResult = typeof deps.hostResult === 'function' ? deps.hostResult : null;
+  const HA_ID_RE = deps.HA_ID_RE || /^[0-9]{10,16}-[a-f0-9]{8}$/;
 
   const spawnScript = deps.spawnScript || ((argv) => require('child_process').spawn('/bin/bash', argv, {
     env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
@@ -149,6 +159,9 @@ module.exports = function registerIdentityRoutes(app, deps) {
   }
 
   function sendResult(res, action, slug, r) {
+    if (r.spawnError && r.onHost) {
+      return res.status(500).json({ error: 'host action failed', detail: r.spawnError, action, slug });
+    }
     if (r.spawnError) {
       return res.status(500).json({
         error: 'spawn failed',
@@ -245,12 +258,15 @@ module.exports = function registerIdentityRoutes(app, deps) {
   function runFor(m, argv, action, extra = {}) {
     if (!isSentinelUnit(m) || argv[0] === 'access') return runIdentity(argv, action, extra);
     if (!runOnHost) {
-      return Promise.resolve({ code: null, stdout: '', stderr: '',
+      return Promise.resolve({ code: null, stdout: '', stderr: '', onHost: true,
         spawnError: 'Vibe Sentinel\'s single sign-on runs on the host, and host actions are not available here' });
     }
-    const verb = argv[0] === 'mode' ? `mode:${argv[2]}` : argv[0];
-    log('info', 'identity on host', { action, verb, ...extra });
-    return runOnHost(m.slug, verb);
+    log('info', 'identity on host', { action, verb: hostVerb(argv), ...extra });
+    return runOnHost(m.slug, hostVerb(argv)).then((r) => ({ ...r, onHost: true }));
+  }
+
+  function hostVerb(argv) {
+    return argv[0] === 'mode' ? `mode:${argv[2]}` : argv[0];
   }
 
   // A Sentinel unit's status, as the host last recorded it.
@@ -511,6 +527,17 @@ module.exports = function registerIdentityRoutes(app, deps) {
     const m = ssoManifestOr4xx(slug, res);
     if (!m) return;
     const lockName = 'sso-' + action;
+    if (isSentinelUnit(m) && startOnHost && hostResult) {
+      // Queued on the host; the runner runs one action at a time.
+      let id;
+      try {
+        id = startOnHost(slug, hostVerb([action, slug, ...scriptArgs]));
+      } catch (err) {
+        return res.status(500).json({ error: 'host action failed', detail: 'could not queue it: ' + err.message, action, slug });
+      }
+      log('info', 'identity on host queued', { action, slug, id });
+      return res.status(202).json({ pending: true, hostAction: id, action, slug });
+    }
     if (!acquireSlugLock(slug, lockName, res)) return;
     let released = false;
     const release = () => { if (!released) { released = true; releaseSlugLock(slug); } };
@@ -523,6 +550,19 @@ module.exports = function registerIdentityRoutes(app, deps) {
       if (!res.headersSent) res.status(500).json({ error: 'spawn failed', detail: err.message, action, slug });
     }
   }
+
+  // Poll target for a Sentinel action queued above: 202 while the host works
+  // on it, then the result once (its output is deleted as it is read).
+  app.get('/api/v1/identity/:slug/host-result/:id', requireAdmin, (req, res) => {
+    const m = ssoManifestOr4xx(req.params.slug, res);
+    if (!m) return;
+    if (!isSentinelUnit(m) || !hostResult) return res.status(404).json({ error: 'no host actions for this app' });
+    const id = req.params.id;
+    if (typeof id !== 'string' || !HA_ID_RE.test(id)) return res.status(400).json({ error: 'invalid action id' });
+    const r = hostResult(id);
+    if (!r) return res.status(202).json({ pending: true, hostAction: id, slug: m.slug });
+    sendResult(res, 'host-action', m.slug, { ...r, onHost: true });
+  });
 
   app.post('/api/v1/identity/:slug/register', requireAdmin, testRateLimit, (req, res) =>
     runSlugAction(req, res, 'register', []));

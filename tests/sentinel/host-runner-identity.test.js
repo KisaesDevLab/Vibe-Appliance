@@ -84,3 +84,16 @@ test('an appliance app is refused: sentinel-identity is for Sentinel units only'
   assert.deepEqual(h.calls(), []);
   assert.equal(h.done(id).exit_code, 96);
 });
+
+test('a result nobody collected for an hour is deleted; a fresh one is kept', { skip }, () => {
+  const h = setup();
+  const done = path.join(h.vibe, 'host-actions/done');
+  fs.mkdirSync(done, { recursive: true });
+  fs.writeFileSync(path.join(done, 'old.out'), 'password: stale');
+  fs.writeFileSync(path.join(done, 'new.out'), 'password: fresh');
+  const hourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  fs.utimesSync(path.join(done, 'old.out'), hourAgo, hourAgo);
+  assert.equal(h.drain().status, 0);
+  assert.ok(!fs.existsSync(path.join(done, 'old.out')));
+  assert.ok(fs.existsSync(path.join(done, 'new.out')));
+});

@@ -82,8 +82,9 @@ now**.
       and showed a break-glass password once; you stored it.
 - [ ] Signing in at `https://sentinel.<domain>` goes to Vibe Auth and back,
       signed in.
-- [ ] Signing in once at Sentinel's break-glass page as `vibe-breakglass` with
-      the stored password works.
+- [ ] Signing in once at `https://sentinel.<domain>/api/auth/break-glass` as
+      `vibe-breakglass` with the stored password works (Sentinel raises alert
+      SENT-V-SENT-001 for it: expected).
 - [ ] Mode → **both** stays; you did **not** switch to oidc_only.
 
 ## 5. Running things again is safe

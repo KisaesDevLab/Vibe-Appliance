@@ -226,6 +226,9 @@ _ha_run_one() { # <queue-file>
           timeout 1800 env VIBE_SENTINEL_ACTION=enable \
             /bin/bash "$APPLIANCE_DIR/lib/sentinel-module.sh" "$slug" \
             </dev/null >>"$logf" 2>&1 || rc=$?
+          # The Single sign-on panel's row for Sentinel (status only, no secret).
+          timeout 300 /bin/bash "$APPLIANCE_DIR/lib/identity.sh" report-sentinel \
+            </dev/null >/dev/null 2>>"$logf" || true
           note="transcript-contains-credential"
           {
             echo ""
@@ -348,6 +351,11 @@ for stale in "$HA_DIR"/running/*.json; do
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "interrupted by a restart; re-request the action" 2>/dev/null || true
   rm -f "$stale"
 done
+
+# A sentinel-identity result (done/<id>.out) can hold a break-glass password
+# shown once; the console reads and deletes it. One nobody collected within
+# an hour (the browser went away) is deleted here.
+find "$HA_DIR/done" -maxdepth 1 -name '*.out' -type f -mmin +60 -delete 2>/dev/null || true
 
 # Drain, oldest first (ids begin with a millisecond timestamp, so
 # lexical order is arrival order).

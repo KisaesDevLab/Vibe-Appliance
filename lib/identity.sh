@@ -1264,6 +1264,31 @@ print(json.dumps(r))' \
     "$slug" "$capable" "$registered" "$mode" "$bg" "$issuer" "$va_enabled" "$va_healthy" "$enabled" "$declared" "$detected" "$(_id_breakglass_identifier "$slug")" "$provided" "$verify" "$check" "$(id_breakglass_alerts 2>/dev/null)"
 }
 
+# A Sentinel unit's status, recorded for the console (which cannot see
+# /etc/vibe-sentinel) as host_services["sso:<slug>"]. No secret is in it.
+id_report_host() {
+  local slug="$1" st
+  _id_is_sentinel "$slug" || die "report-host is for Sentinel units only"
+  st="$(id_status "$slug")"
+  state_set_host_service "sso:${slug}" reported "$st"
+  printf '%s\n' "$st"
+}
+
+# report-host for every Sentinel unit that declares single sign-on (bootstrap,
+# doctor, and after a console install of Sentinel).
+id_report_sentinel() {
+  local f s
+  for f in "${APPLIANCE_DIR}/console/manifests"/*.json; do
+    [[ -f "$f" ]] || continue
+    s="$(python3 -c 'import json,sys
+m = json.load(open(sys.argv[1]))
+print(m.get("slug", "") if m.get("runtime") == "sentinel" and (m.get("sso") or {}).get("capable") else "")' "$f" 2>/dev/null || true)"
+    s="${s%$'\r'}"
+    [[ -n "$s" ]] || continue
+    id_report_host "$s" >/dev/null || log_warn "could not record ${s}'s single sign-on status"
+  done
+}
+
 id_register() {
   local slug="$1"
   _id_require_va
@@ -1609,11 +1634,8 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     # status (the same JSON as `status --no-verify`) as a host fact the
     # Single sign-on panel shows: after each sentinel-identity host action,
     # and from bootstrap and doctor.
-    report-host)       [[ -n "$slug" ]] || die "slug required"
-                       _id_is_sentinel "$slug" || die "report-host is for Sentinel units only"
-                       _rh="$(id_status "$slug")"
-                       state_set_host_service "sso:${slug}" reported "$_rh"
-                       printf '%s\n' "$_rh" ;;
+    report-host)       [[ -n "$slug" ]] || die "slug required"; id_report_host "$slug" ;;
+    report-sentinel)   id_report_sentinel ;;
     setup-token)       id_setup_token ;;
     rebase)            id_rebase ;;
     address-drift)     id_address_drift ;;
@@ -1629,6 +1651,6 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         access) id_portal_gate_access "${3:-}" "${4:-none}" ;;
         *) die "usage: identity.sh portal-gate <status|on|off|access [open|restricted] [everyone|none]>" ;;
       esac ;;
-    *) die "usage: identity.sh <status|register|rotate|disable|unregister|mode|rotate-breakglass|breakglass-status|recheck-breakglass|breakglass-alerts|access|setup-token|rebase|address-drift|reapply-address|register-all|sync-idp-name|disable-all|portal-gate|report-host> [slug] [arg]" ;;
+    *) die "usage: identity.sh <status|register|rotate|disable|unregister|mode|rotate-breakglass|breakglass-status|recheck-breakglass|breakglass-alerts|access|setup-token|rebase|address-drift|reapply-address|register-all|sync-idp-name|disable-all|portal-gate|report-host|report-sentinel> [slug] [arg]" ;;
   esac
 fi

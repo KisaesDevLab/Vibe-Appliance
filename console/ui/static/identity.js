@@ -465,6 +465,26 @@
     return ((data.stderr || '') + '\n' + (data.stdout || '')).trim() || 'done (exit 0)';
   }
 
+  async function pollHostResult(slug, id) {
+    const url = '/api/v1/identity/' + encodeURIComponent(slug) + '/host-result/' + encodeURIComponent(id);
+    const started = Date.now();
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      let r;
+      try {
+        r = await fetch(url, { credentials: 'same-origin' });
+      } catch {
+        continue; // a dropped poll is retried; the result waits on the server
+      }
+      let data = {};
+      try { data = await r.json(); } catch { /* non-JSON */ }
+      if (r.status !== 202) return { r, data };
+      if (Date.now() - started > 30 * 60 * 1000) {
+        return { r: { ok: false, status: 504 }, data: { error: 'still running on the host after 30 minutes (action ' + id + '); see sudo cat /opt/vibe/logs/host-actions/' + id + '.log' } };
+      }
+    }
+  }
+
   async function post(url, body) {
     const r = await fetch(url, {
       method: 'POST',
@@ -577,7 +597,12 @@
     _lastOut.delete(slug);
     render();
     try {
-      const { r, data } = await post(url, body);
+      let { r, data } = await post(url, body);
+      if (r.status === 202 && data && data.hostAction) {
+        // Vibe Sentinel: the host does it (Sentinel's API restarts, a few
+        // minutes); ask for the result until it is there.
+        ({ r, data } = await pollHostResult(slug, data.hostAction));
+      }
       _lastOut.set(slug, outputText(r, data));
     } catch (err) {
       _lastOut.set(slug, 'request failed: ' + err.message);

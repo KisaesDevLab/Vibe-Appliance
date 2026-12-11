@@ -700,3 +700,47 @@ test('Sentinel: without host actions the console says the host is needed', async
   assert.ok(res.statusCode >= 500);
   assert.match(JSON.stringify(res.body), /runs on the host/);
 });
+
+test('Sentinel: a long action answers 202 at once; the result is polled', async () => {
+  const app = fakeApp();
+  const results = new Map();
+  const started = [];
+  registerIdentityRoutes(app, {
+    requireAdmin, MANIFESTS: SENTINEL_MANIFESTS, APPLIANCE_DIR: '/opt/vibe/appliance', VIBE_DIR: '/opt/vibe',
+    SLUG_RE, log: noopLog, spawnScript: fakeSpawner({}),
+    startOnHost: (slug, verb) => { started.push([slug, verb]); return '1700000000000-deadbeef'; },
+    hostResult: (id) => results.get(id) || null,
+  });
+  const queued = await call(app, 'POST /api/v1/identity/:slug/register', { params: { slug: 'sentinel-core' } });
+  assert.equal(queued.statusCode, 202);
+  assert.equal(queued.body.hostAction, '1700000000000-deadbeef');
+  assert.deepEqual(started, [['sentinel-core', 'register']]);
+
+  const req = { params: { slug: 'sentinel-core', id: '1700000000000-deadbeef' } };
+  const pending = await call(app, 'GET /api/v1/identity/:slug/host-result/:id', req);
+  assert.equal(pending.statusCode, 202);
+
+  results.set('1700000000000-deadbeef', { code: 0, stdout: 'password: once', stderr: 'registered' });
+  const done = await call(app, 'GET /api/v1/identity/:slug/host-result/:id', req);
+  assert.equal(done.statusCode, 200);
+  assert.equal(done.body.stdout, 'password: once');
+
+  const bad = await call(app, 'GET /api/v1/identity/:slug/host-result/:id', { params: { slug: 'sentinel-core', id: '../../etc' } });
+  assert.equal(bad.statusCode, 400);
+  const other = await call(app, 'GET /api/v1/identity/:slug/host-result/:id', { params: { slug: 'vibe-tb', id: '1700000000000-deadbeef' } });
+  assert.equal(other.statusCode, 404);
+});
+
+test('Sentinel: a host error is reported as is, not as a missing identity.sh', async () => {
+  const app = fakeApp();
+  registerIdentityRoutes(app, {
+    requireAdmin, MANIFESTS: SENTINEL_MANIFESTS, APPLIANCE_DIR: '/opt/vibe/appliance', VIBE_DIR: '/opt/vibe',
+    SLUG_RE, log: noopLog, spawnScript: fakeSpawner({}),
+    startOnHost: () => '1700000000000-deadbeef',
+    hostResult: () => ({ code: null, stdout: '', stderr: '', spawnError: 'the host did not pick up the request' }),
+  });
+  const res = await call(app, 'GET /api/v1/identity/:slug/host-result/:id', { params: { slug: 'sentinel-core', id: '1700000000000-deadbeef' } });
+  assert.equal(res.statusCode, 500);
+  assert.match(res.body.detail, /did not pick up/);
+  assert.doesNotMatch(res.body.detail, /identity\.sh present/);
+});

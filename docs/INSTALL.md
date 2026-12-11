@@ -800,7 +800,10 @@ the steps are the same either way. On a fresh Ubuntu 24.04 server:
    Sentinel's **break-glass** password once: put it in the firm's password
    manager. Then sign in once at `https://sentinel.<your domain>` through
    Vibe Auth to check it. Leave the mode at **both** until that works; switch
-   to **oidc_only** only after signing in once with the break-glass account.
+   to **oidc_only** only after signing in once with the break-glass account
+   at `https://sentinel.<your domain>/api/auth/break-glass` (username
+   `vibe-breakglass`; Sentinel raises alert SENT-V-SENT-001 for every use,
+   which is expected).
    With Vibe Auth on another server, register Sentinel by hand (Vibe-Sentinel
    docs/sso.md).
 

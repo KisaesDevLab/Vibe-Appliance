@@ -42,6 +42,14 @@ not end a Sentinel session at once (Sentinel's own session lifetime applies).
 Registration says so. *Needed:* an installer decision on joining
 `sentinel-api` to the appliance's network when both run on one host.
 
+**Q-A9. Address changes from the console skip Sentinel.**
+`register-all`, `rebase`, `reapply-address` and `sync-idp-name` run inside
+the console container, which cannot see `/etc/vibe-sentinel`, so they skip
+Sentinel. After the appliance's address or the firm name changes, register
+Sentinel again from the Single sign-on panel (or `sudo vibe identity
+register sentinel-core`); from a host shell these commands include it.
+*Needed:* run them as a host action when Sentinel is installed.
+
 **Q-A8. Sentinel and Vibe Auth on different servers.**
 Registration from the appliance needs Vibe Auth and Sentinel on the same
 server (it writes Sentinel's `.env` and asks the local broker). When they are

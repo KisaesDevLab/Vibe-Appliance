@@ -202,3 +202,25 @@ test("an appliance app's settings still go to its own env file", () => {
   assert.equal(fs.readFileSync(path.join(fx.dir, 'appliance.calls'), 'utf8').trim(), 'appliance-env vibe-tb VIBE_OIDC_CLIENT_ID cid');
   assert.doesNotMatch(envOf(fx), /^VIBE_OIDC_CLIENT_ID=cid$/m);
 });
+
+test('report-host stores the status where the console reads it, with no secret in it',
+  { skip: process.platform === 'win32' ? 'state.sh needs fcntl' : false }, () => {
+  const fx = fixture();
+  run(fx, `_id_write_env_block sentinel-core '{"env":{"VIBE_OIDC_ISSUER":"https://apps.firm.example/auth/application/o/sentinel-core/","VIBE_OIDC_CLIENT_ID":"cid","VIBE_OIDC_CLIENT_SECRET":"top-secret-value"}}'`);
+  run(fx, `
+export VIBE_DIR="${posix(fx.dir)}"
+. "${posix(path.join(REPO, 'lib', 'state.sh'))}"
+state_in_container() { return 1; }
+_id_va_healthy() { return 0; }
+_id_sentinel_auth_status() { printf '%s' '{"mode":"both","oidc":{"enabled":true}}'; }
+id_report_host sentinel-core >/dev/null`);
+  const state = JSON.parse(fs.readFileSync(path.join(fx.dir, 'state.json'), 'utf8'));
+  const fact = state.host_services['sso:sentinel-core'];
+  assert.equal(fact.status, 'reported');
+  const detail = JSON.parse(fact.detail);
+  assert.equal(detail.slug, 'sentinel-core');
+  assert.equal(detail.registered, true);
+  assert.equal(detail.enabled, true);
+  assert.doesNotMatch(fact.detail, /top-secret-value/);
+  assert.equal(state.apps['vibe-auth'].enabled, true, 'the rest of state.json is kept');
+});
