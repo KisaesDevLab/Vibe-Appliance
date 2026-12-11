@@ -2916,9 +2916,19 @@ Append to this list as phases complete. Format:
   - **sudo docker** in every printed hint; INSTALL.md says never to join the
     docker group, and walks through Sentinel on a fresh server (§7a).
   - Decisions and open items: `docs/QUESTIONS.md` (Q-A1 to Q-A5).
-  - **Verified.** The console suite (651 tests, new ones in
+  - **Found in review.** "Installed" also comes from the host
+    (`host_services.sentinel`, from `/etc/vibe-sentinel/compose.yml`), so a
+    terminal install or one whose follow-on enable failed is not offered a
+    second install. Copy details never copies an install transcript (it can
+    hold the one-time credential). Vibe Auth is judged by the installer's
+    rule everywhere (Authentik 2xx, broker exactly 200, no redirects). The
+    installer checkout now fast-forwards to origin/main; before, a host kept
+    the installer it first cloned.
+  - **Verified.** The console suite (663 tests, new ones in
     `tests/sentinel/` and `tests/bootstrap/identity-check.test.js`) passes in
-    `node:24-bookworm`. The new endpoints and the install refusals were
+    `node:24-bookworm`. The identity check runs on the real Caddy render in
+    three modes, also after `caddy fmt`. No new shellcheck warnings; with
+    `-x`, host-runner.sh gains SC2031 info notes from its sourcing subshells. The new endpoints and the install refusals were
     exercised against a running console. `caddy fmt` + validate ran on
     caddy:2-alpine.
   - **Not verified.** No fresh-host run; the panel has not been looked at in a
