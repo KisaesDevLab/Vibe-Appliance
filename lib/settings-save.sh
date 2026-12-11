@@ -465,7 +465,7 @@ _post_save_dns_provider_switch() {
     if ! docker exec vibe-caddy caddy list-modules 2>/dev/null \
          | grep -q '^dns\.providers\.cloudflare$'; then
       log_warn "DNS_PROVIDER=cloudflare but the running Caddy lacks the dns.providers.cloudflare plugin" \
-        "fix:Switch to the custom Caddy build: cd /opt/vibe/appliance && docker compose build caddy --build-arg CADDY_BUILD=cloudflare && sudo docker compose up -d caddy" \
+        "fix:Switch to the custom Caddy build: cd /opt/vibe/appliance && sudo docker compose build caddy --build-arg CADDY_BUILD=cloudflare && sudo docker compose up -d caddy" \
         "fix:Or revert DNS_PROVIDER to http-01 in Settings → Network."
       return 1
     fi
@@ -482,7 +482,7 @@ _post_save_dns_provider_switch() {
 # detects ENABLED_STATES and may re-index lazily.
 _post_save_corpus_sync() {
   log_warn "Tax-Research-Chat corpus sync stub: app restarted with new ENABLED_STATES; full re-index endpoint pending v1.3 in upstream Vibe-Tax-Research-Chat" \
-    "diagnose:docker compose -f /opt/vibe/appliance/docker-compose.yml -f /opt/vibe/appliance/apps/vibe-tax-research.yml logs --tail 50"
+    "diagnose:sudo docker compose -f /opt/vibe/appliance/docker-compose.yml -f /opt/vibe/appliance/apps/vibe-tax-research.yml logs --tail 50"
   return 0
 }
 
@@ -949,7 +949,7 @@ _settings_restart_app() {
   services="$(_settings_app_services "$slug")"
   if [[ -z "$services" ]]; then
     log_warn "could not derive service names for $slug; refusing to recreate" \
-      "diagnose:docker compose -f ${APPLIANCE_DIR}/docker-compose.yml -f ${overlay} config --services"
+      "diagnose:sudo docker compose -f ${APPLIANCE_DIR}/docker-compose.yml -f ${overlay} config --services"
     return 1
   fi
 

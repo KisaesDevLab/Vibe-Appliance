@@ -743,6 +743,58 @@ Print them or hand them to whoever operates the box.
 
 ---
 
+## 7a. Vibe Sentinel on a fresh server — walkthrough
+
+Sentinel (security monitoring and compliance) is installed from the console
+by its own installer. It needs more of the server than any Vibe app (4 cores
+and 8 GB free for its core alone), so many firms run it on a second server;
+the steps are the same either way. On a fresh Ubuntu 24.04 server:
+
+1. **Install the appliance** (sections 1–6), in **domain mode**. Sentinel's
+   sign-in needs an https address.
+2. **Install Vibe Auth** (Apps → Vibe Auth → Enable), or have the address of
+   the Vibe Auth you run on another server. Check it in a browser: both
+   `https://<host>/auth/-/health/live/` and `https://<host>/vibe-auth/health`
+   must load. `sudo vibe doctor` shows the same check as
+   "Identity routes · vibe-auth".
+3. **Have ready** the Cloudflare API token (the next step lists exactly which
+   permissions your modules need), the SMTP relay's host, port, username,
+   password and From address, and the office subnets (for example
+   `192.168.1.0/24`).
+4. **Apps → Security & Compliance → Set up Sentinel…** The first screen checks
+   the prerequisites:
+   - **Vibe Auth** is checked live. Pick this appliance's, or "I run Vibe Auth
+     on another host", type its address and press Check. The message says
+     which half is missing (Authentik at `/auth/` or the broker at
+     `/vibe-auth/`).
+   - **auditd** is reported only. If it is missing, the Sentinel installer
+     installs it.
+   - **Cloudflare token**: the permissions are read from the Sentinel
+     installer itself. Tick the box once your token has them.
+   - **SMTP**: tick the box once you have the details.
+
+   **Continue** opens the setup form once Vibe Auth answers and both boxes
+   are ticked.
+5. **Fill in the form.** The Vibe Auth address is filled in from the first
+   screen. Subnets are checked as you type (an entry like `192.168.1.5/24`
+   offers its network, `192.168.1.0/24`). A Security Six module you leave out
+   (mesh, keys, pulse, print) needs a sentence saying what the firm uses
+   instead, for example "Firm uses 1Password Business with enforced MFA".
+6. **Install Sentinel now.** It takes 15–30 minutes and the transcript streams
+   into the card. At the end it prints a **one-time break-glass credential**:
+   put it in the firm's password manager, then press "I saved the credential —
+   clear transcript".
+7. **If it fails**, the card shows what failed and the step for each problem,
+   with **Copy details** for a support message. The full transcript is
+   `sudo cat /opt/vibe/logs/host-actions/<id>.log`. After fixing, check the
+   saved answers without changing anything:
+   `sudo bash /opt/vibe-sentinel-installer/install.sh --preflight-only`,
+   then press Set up Sentinel again.
+
+After the install, each Sentinel card has its own Enable and Disable. Before
+it, the cards show "Not installed" and offer nothing: the one Set up button
+does the install.
+
 ## 8. Configure backups
 
 In the admin console → **Infra services** → click **Duplicati
@@ -796,6 +848,20 @@ configured as the whole-tree net until the release notes say otherwise.
 
 Every admin action has a corresponding `vibe ...` CLI command if you
 prefer the terminal — see `vibe --help`.
+
+### Docker commands: always `sudo docker …`
+
+Every Docker command in this guide, in the troubleshooting guide, and in the
+"Diagnose:" and "Fix:" lines the appliance prints starts with `sudo`, for
+example `sudo docker logs vibe-caddy --tail 50`. Type it that way.
+
+Do **not** add your login to the `docker` group to drop the `sudo`. Membership
+of that group is root on the server without a password prompt or a log line:
+anyone who can run `docker` can start a container that mounts `/` and edits
+any file, including `/opt/vibe/CREDENTIALS.txt` and every app's secrets.
+The appliance never adds anyone to it, and `sudo` keeps each use in the
+system's auth log. If someone already did, undo it with
+`sudo gpasswd -d <your-login> docker` and log in again.
 
 ### Managing it from the server itself (no browser)
 
