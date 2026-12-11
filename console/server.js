@@ -2622,9 +2622,47 @@ app.post('/api/v1/disable/:slug', requireAdmin, testRateLimit, async (req, res) 
 // Vibe Auth SSO routes (/api/v1/identity*) — see console/identity.js.
 // Same spawn shape as runToggle: `/bin/bash lib/identity.sh <action>
 // <slug> [arg]` with an argv array, tracked children, per-slug locks.
+// One identity.sh verb for a Vibe Sentinel unit, run on the host (its
+// settings live in /etc/vibe-sentinel). Queues the sentinel-identity host
+// action and waits for it. stdout comes from done/<id>.out - it can hold a
+// break-glass password shown once - which is read here and deleted; it is
+// never in the transcript. Resolves like identity.js's runIdentity.
+async function runSentinelIdentity(slug, verb) {
+  const id = enqueueHostAction('sentinel-identity', slug, { verb });
+  const doneP = path.join(HOST_ACTIONS_DIR, 'done', `${id}.json`);
+  const outP = path.join(HOST_ACTIONS_DIR, 'done', `${id}.out`);
+  const queuedP = path.join(HOST_ACTIONS_DIR, 'queue', `${id}.json`);
+  const t0 = Date.now();
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  while (!fs.existsSync(doneP)) {
+    const waited = Date.now() - t0;
+    if (fs.existsSync(queuedP) && waited > 90 * 1000) {
+      return { code: null, stdout: '', stderr: '',
+        spawnError: `the host did not pick up the request in 90 seconds (action ${id}); the host-action runner is not running. Diagnose: sudo vibe doctor ; Fix: sudo bash /opt/vibe/appliance/infra/host-runner-install.sh` };
+    }
+    if (waited > 25 * 60 * 1000) {
+      return { code: null, stdout: '', stderr: '',
+        spawnError: `the host has not finished after 25 minutes (action ${id}); see sudo cat /opt/vibe/logs/host-actions/${id}.log` };
+    }
+    await sleep(1000);
+  }
+  let result = {};
+  try { result = JSON.parse(fs.readFileSync(doneP, 'utf8')); } catch { /* exit unknown */ }
+  let stdout = '';
+  try { stdout = fs.readFileSync(outP, 'utf8'); } catch { /* nothing printed */ }
+  try { fs.unlinkSync(outP); } catch { /* already gone */ }
+  let stderr = '';
+  try { stderr = tailFile(path.join(HOST_ACTIONS_LOG_DIR, `${id}.log`), 16 * 1024); } catch { /* no transcript */ }
+  if (result.action === 'rejected') {
+    return { code: null, stdout: '', stderr, spawnError: result.note || 'the host refused the request' };
+  }
+  return { code: Number.isInteger(result.exit_code) ? result.exit_code : null, stdout, stderr };
+}
+
 require('./identity')(app, {
   requireAdmin, testRateLimit, MANIFESTS, APPLIANCE_DIR, VIBE_DIR, SLUG_RE, log, trim,
   acquireSlugLock, releaseSlugLock, globalOp, tryGlobalLock, readState,
+  runOnHost: runSentinelIdentity,
   spawnScript: (argv) => trackChild(spawn('/bin/bash', argv, {
     env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],

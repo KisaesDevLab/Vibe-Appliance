@@ -2934,3 +2934,24 @@ Append to this list as phases complete. Format:
   - **Not verified.** No fresh-host run; the panel has not been looked at in a
     browser; the `sentinel-prereqs` host action and the identity check have
     not run on a real host.
+- **2026-12-10 — Single sign-on for Vibe Sentinel (Q-A2).**
+  - **Manifest.** `console/manifests/sentinel-core.json` re-synced from the
+    installer: `requires: ["identity"]`, the `sso` block, no `identity` in
+    `ownsInfra`.
+  - **identity.sh.** A `runtime: "sentinel"` unit's env file is
+    `/etc/vibe-sentinel/.env` (only `VIBE_AUTH_MODE` and `VIBE_OIDC_*` may be
+    written there), its base URL is `VIBE_OIDC_PUBLIC_URL`, it is applied by
+    the installer's `modules/core/apply-identity.sh` (re-merge, recreate
+    `sentinel-api`, check the values reached it) and its break-glass runs in
+    that container. These verbs refuse in the console container. New verb
+    `report-host` records the status as `host_services["sso:<slug>"]`.
+  - **Console.** Register, rotate, disable, mode and break-glass for Sentinel
+    run as the `sentinel-identity` host action (fixed verb list; stdout to a
+    600-mode `done/<id>.out` the console reads once and deletes, never the
+    transcript). "Who may sign in" stays in the container. The status row is
+    the host's report; doctor refreshes it.
+  - **Docs.** INSTALL §7a step 8; QUESTIONS Q-A6 (slug), Q-A7 (back-channel
+    logout), Q-A8 (different servers); `docs/NOVICE_ACCEPTANCE.md`, the
+    fresh-host test for a first-time contractor.
+  - **Not verified.** No real Sentinel image or real broker: stand-ins only.
+    Sentinel's break-glass command has never run in a built image.

@@ -559,6 +559,17 @@ preflight_sentinel_host_prereqs() {
   # since the installer saves it before checking anything.
   if [[ -s /etc/vibe-sentinel/compose.yml ]]; then
     state_set_host_service sentinel installed
+    # Sentinel's single sign-on status, for the console's panel (it cannot
+    # read /etc/vibe-sentinel): one fact per Sentinel unit that declares sso.
+    local _sf _ss
+    for _sf in "$mdir"/*.json; do
+      [[ -f "$_sf" ]] || continue
+      _ss="$(python3 -c 'import json,sys
+m = json.load(open(sys.argv[1]))
+print(m.get("slug", "") if m.get("runtime") == "sentinel" and (m.get("sso") or {}).get("capable") else "")' "$_sf" 2>/dev/null || true)"
+      [[ -n "$_ss" ]] || continue
+      bash "${APPLIANCE_DIR:-/opt/vibe/appliance}/lib/identity.sh" report-host "$_ss" >/dev/null 2>&1 </dev/null || true
+    done
   else
     state_set_host_service sentinel absent
   fi

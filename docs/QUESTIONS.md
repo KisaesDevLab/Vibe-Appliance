@@ -14,13 +14,39 @@ auditd from the host attestation (`state.host_services["pkg:auditd"]`) and
 never blocks on it. The fix prompt's "bootstrap logs already present" item
 belonged to the infra-phase option and does not apply.
 
-**Q-A2. sentinel-core.json is behind the installer.**
-The appliance's copy still lists `identity` in `ownsInfra` and lacks the
-installer's `requires: ["identity"]` and `sso` block (vibe-sentinel-installer
-Decision 27, Sentinel QUESTIONS Q-S11). Re-syncing changes how the console
-orders and registers Sentinel with Vibe Auth, so it was left out of this
-change. *Needed:* a change that re-syncs it and checks the console's
-identity handling against it.
+**Q-A2. sentinel-core.json is behind the installer. — DECIDED 2026-12-10 (owner): re-sync, and register Sentinel from the appliance.**
+The copy now matches the installer's (`requires: ["identity"]`, the `sso`
+block, no `identity` in `ownsInfra`). Registering it needed more than the
+manifest: Sentinel's settings live in `/etc/vibe-sentinel/.env` and its own
+compose project. `lib/identity.sh` reaches a `runtime: "sentinel"` unit
+through accessors (env file, base URL from `VIBE_OIDC_PUBLIC_URL`, recreate
+through the installer's `modules/core/apply-identity.sh`, break-glass in its
+`sentinel-api` container); the console runs those actions as the
+`sentinel-identity` host action and shows the status the host records
+(`host_services["sso:sentinel-core"]`). Not yet run against a built Sentinel
+image: Sentinel's docs/sso.md says its break-glass command never has been.
+
+**Q-A6. Sentinel's registration slug.**
+Sentinel's docs/sso.md shows the broker registration as `vibe-sentinel`;
+the appliance registers it under its manifest slug, `sentinel-core` (the
+client id, the break-glass key `VIBE_BREAKGLASS_PASSWORD_SENTINEL_CORE`, and
+`sudo vibe identity … sentinel-core`). Nothing on Sentinel's side reads the
+slug, as far as its docs say. *Needed:* confirm with Sentinel, and update its
+docs/sso.md.
+
+**Q-A7. Back-channel logout does not reach Sentinel.**
+The broker delivers back-channel logout to `sso.internalUrl`
+(`http://sentinel-api:4600`) container to container, and Sentinel's API is
+only on its own Docker network. Sign-in works; signing out of Vibe Auth does
+not end a Sentinel session at once (Sentinel's own session lifetime applies).
+Registration says so. *Needed:* an installer decision on joining
+`sentinel-api` to the appliance's network when both run on one host.
+
+**Q-A8. Sentinel and Vibe Auth on different servers.**
+Registration from the appliance needs Vibe Auth and Sentinel on the same
+server (it writes Sentinel's `.env` and asks the local broker). When they are
+apart, register by hand per Sentinel's docs/sso.md. *Needed:* decide whether
+the Vibe Auth appliance should register a remote Sentinel.
 
 **Q-A3. hostPorts `when` is declared, not evaluated here.**
 The schema and `sentinel-keys.json` carry it, and the installer's port check

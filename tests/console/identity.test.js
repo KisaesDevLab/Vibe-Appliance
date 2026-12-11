@@ -635,3 +635,68 @@ test('firm-name sync never runs without a res-less lock, and server.js passes on
   assert.match(src, /require\('\.\/identity'\)\(app, \{[\s\S]*?tryGlobalLock[\s\S]*?\}\);/);
   assert.match(src, /function tryGlobalLock\(action\) \{\n\s+if \(globalLockHeld\(\) \|\| selfUpdateRunning\(\) \|\| SLUG_LOCKS\.size\) return null;/);
 });
+
+// ----- Vibe Sentinel: actions on the host, status from the host fact -----
+
+const SENTINEL_MANIFESTS = {
+  ...MANIFESTS,
+  'sentinel-core': { slug: 'sentinel-core', displayName: 'Sentinel Core', runtime: 'sentinel',
+    sso: { capable: true, breakglassService: 'sentinel-api' } },
+};
+
+function setupSentinel({ fact, hostAnswer } = {}) {
+  const app = fakeApp();
+  const spawnScript = fakeSpawner({ access: { code: 0, stdout: '{"restricted":false}' } });
+  const hostCalls = [];
+  registerIdentityRoutes(app, {
+    requireAdmin, MANIFESTS: SENTINEL_MANIFESTS, APPLIANCE_DIR: '/opt/vibe/appliance', VIBE_DIR: '/opt/vibe',
+    SLUG_RE, log: noopLog, spawnScript,
+    readState: () => ({ apps: {}, host_services: fact ? { 'sso:sentinel-core': fact } : {} }),
+    runOnHost: async (slug, verb) => { hostCalls.push([slug, verb]); return hostAnswer || { code: 0, stdout: '', stderr: '' }; },
+  });
+  return { app, spawnScript, hostCalls };
+}
+
+test('Sentinel: register, mode and break-glass run on the host, never in the container', async () => {
+  const { app, spawnScript, hostCalls } = setupSentinel();
+  await call(app, 'POST /api/v1/identity/:slug/register', { params: { slug: 'sentinel-core' } });
+  await call(app, 'POST /api/v1/identity/:slug/mode', { params: { slug: 'sentinel-core' }, body: { mode: 'both' } });
+  await call(app, 'GET /api/v1/identity/:slug/breakglass', { params: { slug: 'sentinel-core' } });
+  assert.deepEqual(hostCalls, [['sentinel-core', 'register'], ['sentinel-core', 'mode:both'], ['sentinel-core', 'breakglass-status']]);
+  assert.equal(spawnScript.calls.length, 0, 'identity.sh never ran in the container for Sentinel');
+});
+
+test('Sentinel: who may sign in only talks to the broker, so it stays in the container', async () => {
+  const { app, spawnScript, hostCalls } = setupSentinel();
+  await call(app, 'GET /api/v1/identity/:slug/access', { params: { slug: 'sentinel-core' } });
+  assert.equal(hostCalls.length, 0);
+  assert.equal(spawnScript.calls.length, 1);
+});
+
+test("Sentinel: the status row is the host's report, with no host action per load", async () => {
+  const detail = JSON.stringify({ slug: 'sentinel-core', registered: true, mode: 'both', enabled: true, declared: true });
+  const { app, spawnScript, hostCalls } = setupSentinel({ fact: { status: 'reported', at: '2026-12-10T12:00:00Z', detail } });
+  const res = await call(app, 'GET /api/v1/identity/:slug', { params: { slug: 'sentinel-core' } });
+  assert.equal(res.body.registered, true);
+  assert.equal(res.body.enabled, true, 'installed on the host counts as enabled');
+  assert.equal(res.body.reportedAt, '2026-12-10T12:00:00Z');
+  assert.equal(hostCalls.length + spawnScript.calls.length, 0);
+});
+
+test('Sentinel: before the host has reported, the row says so', async () => {
+  const { app } = setupSentinel();
+  const res = await call(app, 'GET /api/v1/identity/:slug', { params: { slug: 'sentinel-core' } });
+  assert.equal(res.body.registered, false);
+  assert.match(res.body.error, /has not reported Sentinel's single sign-on yet/);
+});
+
+test('Sentinel: without host actions the console says the host is needed', async () => {
+  const app = fakeApp();
+  registerIdentityRoutes(app, {
+    requireAdmin, MANIFESTS: SENTINEL_MANIFESTS, APPLIANCE_DIR: '/opt/vibe/appliance', VIBE_DIR: '/opt/vibe',
+    SLUG_RE, log: noopLog, spawnScript: fakeSpawner({}),
+  });
+  const res = await call(app, 'POST /api/v1/identity/:slug/register', { params: { slug: 'sentinel-core' } });
+  assert.ok(res.statusCode >= 500);
+  assert.match(JSON.stringify(res.body), /runs on the host/);
+});

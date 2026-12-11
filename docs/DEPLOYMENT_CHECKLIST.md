@@ -12,6 +12,11 @@ including upgrading a box that is already on v0.4.0.
 Everything here is doable by one operator with a droplet, a domain, and
 ~30–45 minutes. Copy the boxes into an issue and tick them.
 
+**Handing it to a first-time IT contractor?** Run
+[NOVICE_ACCEPTANCE.md](NOVICE_ACCEPTANCE.md) first: one fresh server, the
+appliance, Vibe Auth and Sentinel, two planted mistakes and a re-run, with a
+log of every place the tester got stuck.
+
 ---
 
 ## 0. Before you touch a droplet

@@ -38,6 +38,15 @@ function providesIdentity(m) {
   return !!(m && Array.isArray(m.provides) && m.provides.includes('identity'));
 }
 
+// Vibe Sentinel's units are installed by its own installer, on the host:
+// their sign-on settings live in /etc/vibe-sentinel, which this container
+// cannot see. Their actions run as the sentinel-identity host action and
+// their status comes from the fact the host records (identity.sh
+// report-host).
+function isSentinelUnit(m) {
+  return !!m && m.runtime === 'sentinel';
+}
+
 // The script prints one JSON document on stdout. Be lenient about any
 // stray log line ahead of it: fall back to the last line that looks
 // like an object before giving up.
@@ -97,6 +106,12 @@ module.exports = function registerIdentityRoutes(app, deps) {
   // spawnScript(argv) -> ChildProcess. server.js passes a closure that
   // adds the console's env and child tracking; the default is the plain
   // spawn so the module still works standalone.
+  // runOnHost(slug, verb) -> Promise<{ code, stdout, stderr, spawnError }>:
+  // one identity.sh verb for a Sentinel unit, run on the host (server.js
+  // queues the sentinel-identity host action). Without it (unit tests that
+  // do not pass one) Sentinel actions answer that the host is needed.
+  const runOnHost = typeof deps.runOnHost === 'function' ? deps.runOnHost : null;
+
   const spawnScript = deps.spawnScript || ((argv) => require('child_process').spawn('/bin/bash', argv, {
     env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -225,12 +240,42 @@ module.exports = function registerIdentityRoutes(app, deps) {
     return out;
   }
 
+  // identity.sh for this manifest: on the host for a Sentinel unit (except
+  // `access`, which only talks to the broker), here for everything else.
+  function runFor(m, argv, action, extra = {}) {
+    if (!isSentinelUnit(m) || argv[0] === 'access') return runIdentity(argv, action, extra);
+    if (!runOnHost) {
+      return Promise.resolve({ code: null, stdout: '', stderr: '',
+        spawnError: 'Vibe Sentinel\'s single sign-on runs on the host, and host actions are not available here' });
+    }
+    const verb = argv[0] === 'mode' ? `mode:${argv[2]}` : argv[0];
+    log('info', 'identity on host', { action, verb, ...extra });
+    return runOnHost(m.slug, verb);
+  }
+
+  // A Sentinel unit's status, as the host last recorded it.
+  function sentinelReported(m) {
+    if (!readState) return null;
+    let fact = null;
+    try { fact = ((readState().host_services || {})['sso:' + m.slug]) || null; } catch { return null; }
+    if (!fact || !fact.detail) return null;
+    try { return { ...JSON.parse(fact.detail), reportedAt: fact.at || null }; } catch { return null; }
+  }
+
   async function statusFor(m, enabled) {
     const slug = m.slug;
     // --no-verify: the list stays fast; break-glass verification (a docker
     // exec per app) loads lazily from GET …/breakglass.
-    const r = await runIdentity(['status', slug, '--no-verify'], 'sso-status', { slug });
-    const parsed = r.code === 0 ? parseJsonOutput(r.stdout) : null;
+    let parsed;
+    let r = { code: 0, stdout: '', stderr: '' };
+    if (isSentinelUnit(m)) {
+      // Not a host action per panel load: the host records it after every
+      // Sentinel sign-on action and from bootstrap and doctor.
+      parsed = sentinelReported(m);
+    } else {
+      r = await runIdentity(['status', slug, '--no-verify'], 'sso-status', { slug });
+      parsed = r.code === 0 ? parseJsonOutput(r.stdout) : null;
+    }
     const declared = isSsoCapable(m);
     const base = {
       slug,
@@ -258,7 +303,9 @@ module.exports = function registerIdentityRoutes(app, deps) {
         issuer: null,
         vibeAuthEnabled: null,
         vibeAuthHealthy: null,
-        error: r.code === 0
+        error: isSentinelUnit(m)
+          ? 'This server has not reported Sentinel\'s single sign-on yet (it does after Sentinel is installed, and on every sudo vibe doctor).'
+          : r.code === 0
           ? 'identity.sh status printed no JSON'
           : (trim(r.stderr) || `identity.sh status exited ${r.code}`),
         exit_code: r.code,
@@ -272,6 +319,10 @@ module.exports = function registerIdentityRoutes(app, deps) {
     // detection alone would drop an app registered through it.
     merged.ssoCapable = merged.declared || merged.detected || merged.registered === true;
     if (merged.enabled == null && typeof parsed.enabled === 'boolean') merged.enabled = parsed.enabled;
+    // Sentinel counts as enabled when installed on the host (it may have
+    // been installed from a shell, with no card ever enabled).
+    if (isSentinelUnit(m) && typeof parsed.enabled === 'boolean') merged.enabled = parsed.enabled;
+    if (isSentinelUnit(m)) merged.reportedAt = parsed.reportedAt || null;
     return merged;
   }
 
@@ -464,7 +515,7 @@ module.exports = function registerIdentityRoutes(app, deps) {
     let released = false;
     const release = () => { if (!released) { released = true; releaseSlugLock(slug); } };
     try {
-      const r = await runIdentity([action, slug, ...scriptArgs], lockName, { slug });
+      const r = await runFor(m, [action, slug, ...scriptArgs], lockName, { slug });
       release();
       if (!res.headersSent) sendResult(res, action, slug, r);
     } catch (err) {
@@ -493,7 +544,7 @@ module.exports = function registerIdentityRoutes(app, deps) {
   app.get('/api/v1/identity/:slug/breakglass', requireAdmin, async (req, res) => {
     const m = ssoManifestOr4xx(req.params.slug, res);
     if (!m) return;
-    const r = await runIdentity(['breakglass-status', m.slug], 'sso-breakglass-status', { slug: m.slug });
+    const r = await runFor(m, ['breakglass-status', m.slug], 'sso-breakglass-status', { slug: m.slug });
     if (r.spawnError) return sendResult(res, 'breakglass-status', m.slug, r);
     const parsed = r.code === 0 ? parseJsonOutput(r.stdout) : null;
     if (!parsed) {
@@ -594,3 +645,4 @@ module.exports.ACCESS_SEEDS = ACCESS_SEEDS;
 module.exports.parseJsonOutput = parseJsonOutput;
 module.exports.isSsoCapable = isSsoCapable;
 module.exports.providesIdentity = providesIdentity;
+module.exports.isSentinelUnit = isSentinelUnit;
