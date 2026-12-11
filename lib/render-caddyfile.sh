@@ -1654,7 +1654,7 @@ reload_caddyfile() {
       log_info "caddy reloaded"
       return 0
     else
-      die "caddy reload failed. Check 'docker logs vibe-caddy'."
+      die "caddy reload failed. Check 'sudo docker logs vibe-caddy'."
     fi
   fi
 

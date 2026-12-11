@@ -705,7 +705,7 @@ check_cert_expiry() {
   if [[ -z "$end_date" ]]; then
     _check_fail "could not retrieve TLS cert for $host" \
       "Diagnose: openssl s_client -connect ${host}:443 -servername ${host} </dev/null
-Fix:      check Caddy logs (docker logs vibe-caddy) for ACME failures"
+Fix:      check Caddy logs (sudo docker logs vibe-caddy) for ACME failures"
     return
   fi
   local end_epoch now_epoch
@@ -721,7 +721,7 @@ Fix:      check Caddy logs (docker logs vibe-caddy) for ACME failures"
       "Fix: sudo docker exec vibe-caddy caddy reload --config /etc/caddy/Caddyfile  # forces reissue"
   elif (( days_left <= 14 )); then
     _check_warn "cert expires in $days_left days — Caddy auto-renews at 30 days" \
-      "If renewal isn't happening, check 'docker logs vibe-caddy' for ACME errors."
+      "If renewal isn't happening, check 'sudo docker logs vibe-caddy' for ACME errors."
   else
     _check_pass "cert valid for $days_left more days"
   fi
