@@ -40,7 +40,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   APPLIANCE_DIR="${APPLIANCE_DIR:-$(cd "${_self_dir}/.." && pwd)}"
   export APPLIANCE_DIR
   # shellcheck source=/dev/null
-  for _f in log.sh compose-files.sh state.sh secrets.sh health-probe.sh db-bootstrap.sh render-caddyfile.sh render-haproxy.sh; do
+  for _f in log.sh compose-files.sh state.sh secrets.sh health-probe.sh identity-check.sh db-bootstrap.sh render-caddyfile.sh render-haproxy.sh; do
     . "${_self_dir}/${_f}"
   done
   log_init
@@ -364,12 +364,34 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
       || log_warn "haproxy.cfg re-render failed; emergency access for $slug not yet available. Run: sudo bash /opt/vibe/appliance/lib/render-haproxy.sh"
   fi
 
+  # 8a. An identity provider (provides: ["identity"]) is only useful if
+  # other products can reach it the way they will: Authentik at /auth/
+  # and the broker at /vibe-auth/ through Caddy. Check the render just
+  # reloaded and both health paths. Not fatal - the provider itself is
+  # up - but loud, with the step to take, and recorded on the card.
+  local identity_problems=""
+  if declare -F identity_routes_problems >/dev/null && \
+     [[ "$(_manifest_field "$manifest" '"identity" in (data.get("provides") or [])')" == "True" ]]; then
+    log_step "checking $slug's /auth/ and /vibe-auth/ routes"
+    identity_problems="$(identity_routes_problems "$manifest" "$VIBE_CADDYFILE")"
+    if [[ -n "$identity_problems" ]]; then
+      while IFS= read -r _p; do log_error "$slug: $_p"; done <<<"$identity_problems"
+      log_error "Diagnose: sudo grep -n 'auth' /opt/vibe/data/caddy/Caddyfile; sudo docker logs --tail 40 $slug"
+      log_error "Fix:      re-run sudo bash /opt/vibe/appliance/bootstrap.sh (re-renders Caddy); if the broker is down, Disable then Enable $slug"
+    else
+      log_ok "$slug answers at /auth/ and /vibe-auth/ through Caddy's routes"
+    fi
+  fi
+
   _state_app_set "$slug" enabled true status running image_tag "$default_tag"
   # Clear any stale failure messages from a prior enable attempt. Without
   # this the admin card renders a "compose up failed" banner alongside
   # the running badge after a successful retry, because _state_app_set
   # only merges keys — it never removes them.
   _state_app_clear_keys "$slug" error update_error swap_dirty db_dirty
+  if [[ -n "$identity_problems" ]]; then
+    _state_app_set "$slug" error "routes: $(head -1 <<<"$identity_problems")"
+  fi
 
   # 8b. Vibe Auth (single sign-on). Two directions, both non-fatal — SSO
   # is additive and a product must come up on local sign-in regardless:

@@ -54,6 +54,8 @@ VIBE_DISK_HISTORY="${VIBE_DISK_HISTORY:-${VIBE_DIR}/data/.disk-history}"
 # shellcheck source=/dev/null
 . "${APPLIANCE_DIR}/lib/health-probe.sh"
 # shellcheck source=/dev/null
+. "${APPLIANCE_DIR}/lib/identity-check.sh"
+# shellcheck source=/dev/null
 . "${APPLIANCE_DIR}/lib/tailscale-serve.sh"
 log_init
 
@@ -554,6 +556,27 @@ Fix:      sudo docker compose -f /opt/vibe/appliance/docker-compose.yml restart 
     _check_fail "Caddy returned HTTP $code (expected 200) for $target" \
       "Diagnose: docker logs vibe-console --tail 40"
   fi
+}
+
+# The identity provider as other products reach it: Caddy routes /auth/
+# (Authentik) and /vibe-auth/ (the broker), and both answer
+# (lib/identity-check.sh). Vibe Sentinel's install fails without them.
+check_identity_routes() {
+  local manifest
+  while IFS= read -r manifest; do
+    [[ -n "$manifest" ]] || continue
+    local slug; slug="$(basename "$manifest" .json)"
+    grep -qx "$slug" <<<"$(_enabled_slugs)" || continue
+    _check_begin "Identity routes · $slug"
+    local problems
+    problems="$(identity_routes_problems "$manifest" "${VIBE_CADDYFILE:-/opt/vibe/data/caddy/Caddyfile}")"
+    if [[ -z "$problems" ]]; then
+      _check_pass "/auth/ and /vibe-auth/ are routed and answer"
+    else
+      _check_fail "$(paste -sd ';' <<<"$problems")" "Diagnose: sudo grep -n 'auth' /opt/vibe/data/caddy/Caddyfile; sudo docker logs --tail 40 ${slug}
+Fix:      sudo bash /opt/vibe/appliance/bootstrap.sh (re-renders Caddy); if the broker is down, Disable then Enable ${slug} in the Apps tab"
+    fi
+  done < <(identity_provider_manifests "${APPLIANCE_DIR}/console/manifests")
 }
 
 check_app_health() {
@@ -1322,6 +1345,7 @@ while IFS= read -r slug; do
   [[ -z "$slug" ]] && continue
   check_app_health "$slug"
 done < <(_enabled_slugs)
+check_identity_routes
 
 # --- domain-mode public hostname checks -------------------------------
 #
