@@ -46,7 +46,7 @@ if ! docker info >/dev/null 2>&1; then
     - /var/run/docker.sock is not mounted into this container
     - the calling user lacks access to the docker socket
 
-  Diagnose: docker info
+  Diagnose: sudo docker info
   Fix:      sudo systemctl start docker
   Next:     re-run this script"
   exit 1
@@ -73,7 +73,7 @@ rc=$?
 printf '%s\n' "$prune_out" >&2
 if [[ $rc -ne 0 ]]; then
   log_error "docker image prune failed (exit $rc)" \
-    "diagnose:docker info; df -h /var/lib/docker" \
+    "diagnose:sudo docker info; df -h /var/lib/docker" \
     "fix:sudo systemctl restart docker, then retry"
   exit "$rc"
 fi

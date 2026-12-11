@@ -553,6 +553,15 @@ preflight_https_soft() {
 preflight_sentinel_host_prereqs() {
   local mdir="${APPLIANCE_DIR:-/opt/vibe/appliance}/console/manifests"
   [[ -d "$mdir" ]] || return 0
+  # Whether Sentinel is installed on this host, for the console's catalog
+  # (it cannot see /etc/vibe-sentinel). The merged compose file is written
+  # only after the installer's preflight passes; config.json is not proof,
+  # since the installer saves it before checking anything.
+  if [[ -s /etc/vibe-sentinel/compose.yml ]]; then
+    state_set_host_service sentinel installed
+  else
+    state_set_host_service sentinel absent
+  fi
   local reqs
   reqs="$(python3 - "$mdir" <<'PYEOF' 2>/dev/null
 import json, os, sys

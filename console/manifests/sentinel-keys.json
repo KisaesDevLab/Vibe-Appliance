@@ -5,7 +5,7 @@
   "description": "The firm password manager - Security Six. Runs on the shared Sentinel Postgres, separate database.",
   "runtime": "sentinel",
   "userFacing": false,
-  "_doc": "THE :443 CONFLICT. On a host that also runs the Vibe Appliance, its Caddy binds 0.0.0.0:443 and wins over this specific bind. Use tunnel mode there - which is what most firms should pick anyway, since Bitwarden clients cannot complete an interactive Cloudflare Access login. Access protects /admin only. Vaultwarden migrates its schema one-way over the firm's entire vault, which is why it is harness-gated. NOT CUSTOMER-FACING: userFacing is false because the ONLY manifest-level gate on the public landing page and on the Settings > Customer landing tab is `userFacing !== false`. Without it an operator could toggle Wazuh, CrowdSec or Vaultwarden onto a firm's client-facing page - and the URL the console would print for it 404s anyway, since this appliance renders no route for a foreign runtime. These are staff and infrastructure surfaces reached through Sentinel's own ingress.",
+  "_doc": "THE :443 CONFLICT. On a host that also runs the Vibe Appliance, its Caddy binds 0.0.0.0:443 and wins over this specific bind. Use tunnel mode there - which is what most firms should pick anyway, since Bitwarden clients cannot complete an interactive Cloudflare Access login. Access protects /admin only. Vaultwarden migrates its schema one-way over the firm's entire vault, which is why it is harness-gated. SINGLE SIGN-ON IS STAGED (Decision 28): VAULTWARDEN_SSO_MODE=off|mixed|sso_only, default off. Vaultwarden's OIDC support needs >= 1.34.0, and the harness must verify the SSO_* behaviour (SSO_ENABLED/SSO_ONLY/SSO_SIGNUPS_MATCH_EMAIL against the firm's Authentik) before the gate opens; sso-mode.sh refuses mixed/sso_only until the pinned tag meets the floor AND harness_passed is true, and refuses sso_only without a recorded identity-outage drill. The authority is the firm's Authentik as served by Vibe Auth (Decision 27); Sentinel hosts no identity provider. NOT CUSTOMER-FACING: userFacing is false because the ONLY manifest-level gate on the public landing page and on the Settings > Customer landing tab is `userFacing !== false`. Without it an operator could toggle Wazuh, CrowdSec or Vaultwarden onto a firm's client-facing page - and the URL the console would print for it 404s anyway, since this appliance renders no route for a foreign runtime. These are staff and infrastructure surfaces reached through Sentinel's own ingress.",
   "bootOrder": 50,
   "requiredApps": [
     "sentinel-core"
@@ -15,7 +15,11 @@
       "port": 443,
       "proto": "tcp",
       "bind": "mesh",
-      "label": "Vaultwarden - the published endpoint in mesh_only mode"
+      "label": "Vaultwarden - the published endpoint in mesh_only mode",
+      "when": {
+        "config": ".modules.keys.vaultwarden_mode",
+        "equals": "mesh_only"
+      }
     }
   ],
   "resources": {

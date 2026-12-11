@@ -79,7 +79,7 @@ args   = r.get("args") or {}
 if not re.fullmatch(r"[0-9]{10,16}-[a-f0-9]{8}", rid):
     print("invalid id", file=sys.stderr); sys.exit(1)
 STANDBY_ACTIONS = ("standby-mode-on", "standby-mode-off", "standby-place", "standby-tunnel-up", "standby-follow-version", "standby-archive", "standby-boot-release", "standby-tunnel-teardown", "standby-drill", "standby-drill-clean")
-if action not in ("sentinel-enable", "sentinel-disable", "sentinel-health", "sentinel-install", "sentinel-enroll") + STANDBY_ACTIONS:
+if action not in ("sentinel-enable", "sentinel-disable", "sentinel-health", "sentinel-install", "sentinel-enroll", "sentinel-prereqs") + STANDBY_ACTIONS:
     print(f"unknown action {action!r}", file=sys.stderr); sys.exit(1)
 if not re.fullmatch(r"[a-z][a-z0-9-]+", slug):
     print("invalid slug", file=sys.stderr); sys.exit(1)
@@ -103,10 +103,10 @@ print("\x1f".join([rid, action, slug, modules, reason, approver, ref]))
 PYEOF
 }
 
-_ha_write_done() { # <id> <action> <slug> <exit_code> <started_at> [note]
-  python3 - "$HA_DIR/done/$1.json" "$1" "$2" "$3" "$4" "$5" "${6:-}" <<'PYEOF'
+_ha_write_done() { # <id> <action> <slug> <exit_code> <started_at> [note] [summary-json]
+  python3 - "$HA_DIR/done/$1.json" "$1" "$2" "$3" "$4" "$5" "${6:-}" "${7:-}" <<'PYEOF'
 import datetime, json, os, sys
-path, rid, action, slug, code, started, note = sys.argv[1:8]
+path, rid, action, slug, code, started, note, summary = sys.argv[1:9]
 doc = {
     "id": rid, "action": action, "slug": slug,
     "exit_code": int(code),
@@ -115,6 +115,14 @@ doc = {
 }
 if note:
     doc["note"] = note
+# Why it failed, in a few lines (lib/ha-summary.py): the console's failure
+# summary. Only on a failure; never the whole transcript.
+try:
+    lines = json.loads(summary) if summary else []
+    if isinstance(lines, list) and lines:
+        doc["summary"] = [str(x)[:500] for x in lines][:40]
+except Exception:
+    pass
 tmp = path + ".tmp"
 with open(tmp, "w") as f:
     json.dump(doc, f, indent=2)
@@ -198,7 +206,7 @@ _ha_run_one() { # <queue-file>
         echo "firm-config payload is not valid JSON" >>"$logf"; rc=96
       else
         { _ha_ensure_tools && \
-          ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && _sm_ensure_installer ) && \
+          ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && _sm_ensure_installer update ) && \
           timeout 5400 /bin/bash "$SENTINEL_INSTALLER_DIR/install.sh" \
             --unattended --config "$payload" \
             ${modules:+--modules "$modules"}; } \
@@ -223,6 +231,29 @@ _ha_run_one() { # <queue-file>
         fi
       fi
       rm -f "$payload"
+      # Record the outcome for the catalog whatever the exit code: an
+      # install whose follow-on enable failed is still an install.
+      ( . "$APPLIANCE_DIR/lib/preflight.sh" && preflight_sentinel_host_prereqs ) \
+        </dev/null >>"$logf" 2>&1 || true
+      ;;
+    sentinel-prereqs)
+      # Facts for the console's Set up Sentinel panel, which cannot see the
+      # host. It downloads the Sentinel installer (with git and jq, the
+      # first time, if missing) and copies its Cloudflare token permission
+      # list - the installer's one list, not a copy kept in this repo - to
+      # /opt/vibe/sentinel/, then refreshes the host facts bootstrap writes
+      # (auditd, whether Sentinel is installed). It starts, configures and
+      # upgrades nothing: on a host where Sentinel is installed the
+      # checkout is left where it is.
+      { { [[ -d "$SENTINEL_INSTALLER_DIR/.git" ]] || _ha_ensure_tools; } && \
+        ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && \
+          if [[ -s /etc/vibe-sentinel/compose.yml ]]; then _sm_ensure_installer; else _sm_ensure_installer update; fi ) && \
+        install -d -m 755 "$VIBE_DIR/sentinel" && \
+        install -m 644 "$SENTINEL_INSTALLER_DIR/preflight/cloudflare-scopes.json" \
+          "$VIBE_DIR/sentinel/cloudflare-scopes.json"; } \
+        </dev/null >>"$logf" 2>&1 || rc=$?
+      ( . "$APPLIANCE_DIR/lib/preflight.sh" && preflight_sentinel_host_prereqs ) \
+        </dev/null >>"$logf" 2>&1 || true
       ;;
     standby-mode-on|standby-mode-off|standby-place|standby-tunnel-up|standby-follow-version|standby-archive|standby-boot-release|standby-tunnel-teardown|standby-drill|standby-drill-clean)
       # Vibe Standby's host-side half (lib/standby-host.sh). The action
@@ -251,7 +282,25 @@ _ha_run_one() { # <queue-file>
       ;;
   esac
 
-  _ha_write_done "$rid" "$action" "$slug" "$rc" "$started" "$note"
+  # A failure leaves its reason where it is found without the transcript:
+  # in done/<id>.json for the console's failure summary, and in this
+  # runner's JSONL log (logs/host-actions.log), which outlives a cleared
+  # transcript. ha-summary.py drops anything that looks like a secret, and
+  # for Sentinel actions (whose output can hold the one-time break-glass
+  # credential) it never falls back to the transcript's last lines.
+  local summary="" tailarg=""
+  [[ "$action" == sentinel-* ]] && tailarg="--no-tail"
+  if (( rc != 0 )); then
+    summary="$(python3 "$APPLIANCE_DIR/lib/ha-summary.py" $tailarg "$logf" 2>/dev/null || true)"
+    local line
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && log_warn "$action $slug: $line" id="$rid"
+    done < <(python3 -c 'import json,sys
+for l in json.loads(sys.argv[1] or "[]"): print(l)' "$summary" 2>/dev/null || true)
+    log_warn "full transcript: $logf" id="$rid"
+  fi
+
+  _ha_write_done "$rid" "$action" "$slug" "$rc" "$started" "$note" "$summary"
   rm -f "$run_file"
   log_ok "host action finished: $action $slug (exit $rc)" id="$rid"
 }

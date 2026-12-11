@@ -28,6 +28,7 @@ const Database    = require('better-sqlite3');
 const landingOrderLib = require('./lib/landing-order');
 const landingGate = require('./lib/landing-gate');
 const { validateSettingValue } = require('./lib/settings-validate');
+const sentinelSetup = require('./lib/sentinel-setup');
 const { createStandbyControl } = require('./lib/standby-control');
 const tsServe = require('./lib/tailscale-serve');
 
@@ -1252,6 +1253,15 @@ app.get('/health', (_req, res) => {
   });
 });
 
+// The Set up Sentinel rules (console/lib/sentinel-setup.js) run in the
+// browser too, so the form refuses what the server and the installer would.
+// Served from its one file rather than copied into ui/static.
+app.get('/static/sentinel-setup.js', (req, res) => {
+  res.type('application/javascript');
+  res.set('Cache-Control', 'no-cache');
+  res.sendFile(path.join(__dirname, 'lib', 'sentinel-setup.js'));
+});
+
 // Public: landing. Static assets get no-cache + ETag so browser
 // always revalidates after a console rebuild — without this, the
 // browser would serve a stale settings.js for up to an hour after
@@ -2092,7 +2102,7 @@ app.get('/api/v1/apps', requireAdmin, async (_req, res) => {
       };
     })
     .sort((a, b) => a.displayName.localeCompare(b.displayName));
-  res.json({ apps: items });
+  res.json({ apps: items, sentinel: { installed: sentinelSetup.sentinelInstalled(MANIFESTS, stateApps, state.host_services) } });
 });
 
 // Admin read endpoint feeding the Settings → Customer landing tab.
@@ -2275,6 +2285,91 @@ app.delete('/api/v1/host-actions/:id/log', requireAdmin, (req, res) => {
   }
 });
 
+// ----- Set up Sentinel: the prerequisites panel ------------------------
+// What the panel shows before the setup form opens. The console cannot see
+// the host, so host facts come from what the host wrote under /opt/vibe:
+// auditd from bootstrap/doctor's attestation (state.host_services), the
+// Cloudflare permission list from the installer checkout, copied by the
+// sentinel-prereqs host action (which downloads the installer to read it).
+const SENTINEL_SCOPES_FILE = path.join(VIBE_DIR, 'sentinel', 'cloudflare-scopes.json');
+
+// This appliance's identity provider (the unit that provides "identity"),
+// and the base URL Sentinel would reach it at: the origin of its public
+// URL, which serves /auth/ (Authentik) and /vibe-auth/ (the broker).
+function localVibeAuth(state, live) {
+  const m = Object.values(MANIFESTS).find((mm) =>
+    appRuntime(mm) === 'appliance' && Array.isArray(mm.provides) && mm.provides.includes('identity'));
+  if (!m) return { installed: false, url: null };
+  const s = ((state.apps || {})[m.slug]) || {};
+  let url = null;
+  try {
+    const pub = appPublicUrl(m, state.config || {}, live);
+    url = sentinelSetup.normalizeVibeAuthUrl(pub);
+  } catch { /* no URL in this mode */ }
+  return { installed: s.enabled === true, slug: m.slug, displayName: m.displayName, url };
+}
+
+app.get('/api/v1/sentinel/prereqs', requireAdmin, async (req, res) => {
+  const state = readState();
+  const live = await _liveTailscaleState().catch(() => null);
+  const hs = state.host_services || {};
+  let scopes = null, scopesAt = null;
+  try {
+    scopes = JSON.parse(fs.readFileSync(SENTINEL_SCOPES_FILE, 'utf8'));
+    scopesAt = fs.statSync(SENTINEL_SCOPES_FILE).mtime.toISOString();
+  } catch { /* not fetched yet: the panel asks for a refresh */ }
+  res.json({
+    installed: sentinelSetup.sentinelInstalled(MANIFESTS, state.apps, state.host_services),
+    vibeAuth: localVibeAuth(state, live),
+    auditd: hs['pkg:auditd'] || null,
+    scopes, scopesAt,
+    refreshing: _haPending('sentinel-core', 'sentinel-prereqs'),
+  });
+});
+
+// Fetch the installer checkout and re-read the host facts (host action).
+app.post('/api/v1/sentinel/prereqs/refresh', requireAdmin, (req, res) => {
+  const existing = _haPending('sentinel-core', 'sentinel-prereqs');
+  const id = existing || enqueueHostAction('sentinel-prereqs', 'sentinel-core', {});
+  res.status(202).json({ queued: true, action_id: id, deduped: !!existing });
+});
+
+// Is Vibe Auth answering at this URL? Asked from the server because the
+// browser cannot read another origin's status codes. The URL is the
+// operator's, so the probe is narrow: https only, two fixed paths, no
+// redirects followed, 6 seconds each, and only status codes come back.
+app.post('/api/v1/sentinel/vibe-auth-check', requireAdmin, testRateLimit, async (req, res) => {
+  const base = sentinelSetup.normalizeVibeAuthUrl((req.body || {}).url);
+  if (!base) return res.status(400).json({ error: 'Give an https:// address with a host name, e.g. https://apps.example-cpa.com' });
+  const probe = async (p) => {
+    try {
+      const r = await fetch(base + p, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(6000) });
+      try { await r.body?.cancel(); } catch { /* ignore */ }
+      return { code: r.status, server: String(r.headers.get('server') || '').slice(0, 40) };
+    } catch (err) {
+      // A certificate problem is not "nothing answered": on a new server
+      // Caddy may still be getting its certificate.
+      const c = String((err && err.cause && err.cause.code) || '');
+      const tls = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|TLS|SSL|ERR_TLS/i.test(c);
+      return { code: 0, server: '', tls };
+    }
+  };
+  const [ak, br] = await Promise.all([probe('/auth/-/health/live/'), probe('/vibe-auth/health')]);
+  if (ak.tls || br.tls) {
+    return res.json({
+      url: base, ok: false, authentik: 0, broker: 0,
+      message: `${base} answered, but its HTTPS certificate is not valid (yet). On a new server Caddy may still be getting it: wait a few minutes and check again; sudo docker logs vibe-caddy --tail 50 on that server shows why.`,
+    });
+  }
+  const v = sentinelSetup.vibeAuthVerdict(ak.code, br.code);
+  const behindCloudflare = /cloudflare/i.test(ak.server + br.server);
+  res.json({
+    url: base, ok: v.ok, authentik: ak.code, broker: br.code,
+    message: v.message + (!v.ok && behindCloudflare
+      ? ' The answer came through Cloudflare: check which server the DNS record or tunnel for this host points to.' : ''),
+  });
+});
+
 // Sentinel first install, from the console — the whole reason the
 // host-action bridge exists. The form collects the same answers the
 // installer's own TTY wizard asks and this endpoint emits the EXACT
@@ -2287,6 +2382,16 @@ app.post('/api/v1/sentinel/install', requireAdmin, testRateLimit, (req, res) => 
   const m = MANIFESTS[slug];
   if (!m || appRuntime(m) === 'appliance') {
     return res.status(400).json({ error: 'slug is not a Sentinel module' });
+  }
+  {
+    const st = readState();
+    if (sentinelSetup.sentinelInstalled(MANIFESTS, st.apps, st.host_services)) {
+      return res.status(409).json({
+        error: 'Sentinel is already installed on this server, so Set up would run its installer over it. ' +
+          'Use each module\'s Enable and Disable. To finish or repair an install with its saved answers, run on the server: ' +
+          'sudo bash /opt/vibe-sentinel-installer/install.sh',
+      });
+    }
   }
 
   const errors = [];
@@ -2331,9 +2436,19 @@ app.post('/api/v1/sentinel/install', requireAdmin, testRateLimit, (req, res) => 
   const maint_window   = str('maint_window', 30, false) || 'Sun 22:00-24:00';
   const onsite_subnets = (str('onsite_subnets', 300, false) || '192.168.1.0/24')
     .split(',').map((s) => s.trim()).filter(Boolean);
-  for (const cidr of onsite_subnets) {
-    if (!/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(cidr)) errors.push(`"${cidr}" is not a CIDR subnet (e.g. 192.168.1.0/24)`);
+  // The installer's own check (lib/validate.sh cidr_check): a host-bits
+  // entry like 192.168.1.5/24 is refused with the network to use.
+  errors.push(...sentinelSetup.subnetProblems(onsite_subnets));
+  // Vibe Auth: the installer's identity preflight needs its base URL. The
+  // Set up panel pre-fills it (this appliance's own Vibe Auth) or the
+  // operator types another host's.
+  const vibe_auth_url = sentinelSetup.normalizeVibeAuthUrl(str('vibe_auth_url', 300, false));
+  if (!vibe_auth_url) {
+    errors.push(b.vibe_auth_url
+      ? 'Vibe Auth URL must be https:// and a host name, e.g. https://apps.example-cpa.com'
+      : 'Vibe Auth URL is required: Sentinel signs everyone in through the firm\'s Vibe Auth. Install it first, or give the address of the one you run on another host.');
   }
+  const authentik_api_token = str('authentik_api_token', 300, false);
   const archive_years = int('archive_years', 3, 1, 30);
   const ai_mode   = choice('ai_mode', ['local', 'cloud_optin'], 'local');
   const vw_mode   = choice('vw_mode', ['tunnel', 'mesh_only'], 'tunnel');
@@ -2364,9 +2479,11 @@ app.post('/api/v1/sentinel/install', requireAdmin, testRateLimit, (req, res) => 
   for (const mm of Object.values(MANIFESTS)) {
     if (appRuntime(mm) === 'appliance' || mm.disableRequires !== 'compensating-control') continue;
     const mod = mm.slug.replace(/^sentinel-/, '');
-    if (!modulesSelected.includes(mod) && !comp_controls[mod]) {
-      errors.push(`${mm.displayName} is a Security Six control — record the compensating control the firm uses instead, or include the module`);
-    }
+    if (modulesSelected.includes(mod)) continue;
+    // Same rule the installer applies to the config it is handed: an
+    // answer the scorecard can stand on, not "none" or the module name.
+    const problem = sentinelSetup.compControlProblem(mod, comp_controls[mod]);
+    if (problem) errors.push(`${mm.displayName} is a Security Six control left out: ${problem}`);
   }
 
   if (errors.length) return res.status(400).json({ error: 'validation', errors });
@@ -2392,6 +2509,7 @@ app.post('/api/v1/sentinel/install', requireAdmin, testRateLimit, (req, res) => 
       onsite_subnets_csv: onsite_subnets.join(','),
     },
     cloudflare: { api_token: cf_token },
+    identity: { vibe_auth_url: vibe_auth_url || '', authentik_api_token: authentik_api_token || '' },
     smtp: { host: smtp_host, port: smtp_port, username: smtp_user, password: smtp_pass, from: smtp_from },
     modules: {
       selected: modulesSelected,

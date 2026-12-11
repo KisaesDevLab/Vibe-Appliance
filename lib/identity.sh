@@ -206,7 +206,7 @@ _id_require_target() {
            "Diagnose: ls ${APPLIANCE_DIR}/console/manifests/ ; Fix: use a slug from that list, or update the appliance from the console's Updates panel and retry."
   _id_sso_capable "$slug" && return 0
   die "${slug} is not SSO-capable and not registered with vibe-auth: its manifest declares no sso block, its env has no VIBE_OIDC_CLIENT_ID and its api does not answer /auth/status. Nothing was changed." \
-      "Diagnose: sudo vibe identity status ${slug} ; docker exec vibe-console curl -s -o /dev/null -w '%{http_code}\n' http://$(_id_auth_upstream "$slug")/auth/status (200 = SSO support). Fix: update ${slug} to a release with Vibe Auth support, then Register it on the console's Single sign-on panel."
+      "Diagnose: sudo vibe identity status ${slug} ; sudo docker exec vibe-console curl -s -o /dev/null -w '%{http_code}\n' http://$(_id_auth_upstream "$slug")/auth/status (200 = SSO support). Fix: update ${slug} to a release with Vibe Auth support, then Register it on the console's Single sign-on panel."
 }
 
 _id_va_enabled() {
@@ -333,7 +333,7 @@ _id_recreate() {
     2>&1 | tee -a "$VIBE_LOG_FILE" >&2 \
     || die "compose up failed for ${slug}; see ${VIBE_LOG_FILE}"
   _wait_for_app_health "$slug" "$m" \
-    || die "${slug} did not become healthy after recreate. Diagnose: docker logs $(_id_breakglass_container "$slug") --tail 100 ; Fix: sudo vibe identity disable ${slug} to fall back to local sign-in"
+    || die "${slug} did not become healthy after recreate. Diagnose: sudo docker logs $(_id_breakglass_container "$slug") --tail 100 ; Fix: sudo vibe identity disable ${slug} to fall back to local sign-in"
 }
 
 # ---------------------------------------------------------------- break-glass
@@ -386,7 +386,7 @@ _id_breakglass() {
   log_step "provisioning break-glass admin in ${container}" slug="$slug"
   if ! out="$(docker exec -i "$container" "${cmd[@]}" 2>>"$VIBE_LOG_FILE" </dev/null)"; then
     log_warn "break-glass provisioning failed in ${container}; oidc_only will stay refused for ${slug}. Common causes: the app image predates Vibe Auth support, or the manifest's sso.breakglassService / sso.breakglassCommand do not match the image." slug="$slug"
-    log_warn "Diagnose: docker exec -it ${container} ${cmd[*]} ; Fix: update ${slug} and the appliance, then: sudo vibe identity register ${slug}" slug="$slug"
+    log_warn "Diagnose: sudo docker exec -it ${container} ${cmd[*]} ; Fix: update ${slug} and the appliance, then: sudo vibe identity register ${slug}" slug="$slug"
     return 1
   fi
   local pw status ident
@@ -407,7 +407,7 @@ for l in reversed([x for x in t.splitlines() if x.strip().startswith("{")]):
     except Exception: pass
 print((d or {}).get("status","") if d is not None else "unparsable")' <<< "$out" 2>/dev/null || true)"
   if [[ "$status" == "unparsable" || -z "$status" ]]; then
-    log_warn "break-glass CLI in ${container} printed no JSON; treating it as a failure. Diagnose: docker exec -it ${container} ${cmd[*]}" slug="$slug"
+    log_warn "break-glass CLI in ${container} printed no JSON; treating it as a failure. Diagnose: sudo docker exec -it ${container} ${cmd[*]}" slug="$slug"
     return 1
   fi
   ident="$(_id_breakglass_identifier "$slug")"
@@ -670,7 +670,7 @@ id_recheck_breakglass() {
 
 _id_require_va() {
   _id_va_enabled || die "vibe-auth is not enabled. Enable it from the Apps panel or: sudo vibe enable vibe-auth"
-  _id_va_healthy || die "vibe-auth is not healthy yet (broker/authentik still starting). Diagnose: docker logs vibe-auth --tail 50 ; then retry."
+  _id_va_healthy || die "vibe-auth is not healthy yet (broker/authentik still starting). Diagnose: sudo docker logs vibe-auth --tail 50 ; then retry."
 }
 
 # Every ENABLED app that is SSO-capable: declared in its manifest,
@@ -735,7 +735,7 @@ PYEOF
 _id_require_broker() {
   local want="$1" what="$2" have
   have="$(_id_va_version)" || have=""
-  [[ -n "$have" ]] || die "${what}: could not read the vibe-auth version (GET /version). Diagnose: docker logs vibe-auth --tail 50 ; Fix: wait for vibe-auth to become healthy, then retry."
+  [[ -n "$have" ]] || die "${what}: could not read the vibe-auth version (GET /version). Diagnose: sudo docker logs vibe-auth --tail 50 ; Fix: wait for vibe-auth to become healthy, then retry."
   _id_version_ge "$have" "$want" && return 0
   die "${what} needs vibe-auth ${want} or newer; this appliance runs ${have}." \
       "Fix: update Vibe Auth from the console's Updates panel (or: sudo vibe update vibe-auth), then retry. Nothing was changed."
@@ -825,7 +825,7 @@ _id_access_core() {
   case "$want" in open|restricted) ;; *) die "usage: identity.sh access <slug> [open|restricted] [everyone|none]" ;; esac
   case "$seed" in everyone|none) ;; *) die "seed must be 'everyone' (start with every active user ticked) or 'none' (administrators only)" ;; esac
   body="$(python3 -c 'import json,sys; print(json.dumps({"restricted": sys.argv[1] == "restricted", "seed": sys.argv[2]}))' "$want" "$seed")"
-  resp="$(_id_api PUT "/registrations/${slug}/access" "$body")" || die "could not change access for ${slug}. Diagnose: docker logs vibe-auth --tail 50"
+  resp="$(_id_api PUT "/registrations/${slug}/access" "$body")" || die "could not change access for ${slug}. Diagnose: sudo docker logs vibe-auth --tail 50"
   if [[ "$want" == "restricted" ]]; then
     log_ok "${slug}: single sign-on restricted to ticked users and vibe-admin members$( [[ "$seed" == "everyone" ]] && printf ' (started with every active user ticked)')"
     log_info "Tick or untick people in Vibe Auth → Users." slug="$slug"
@@ -931,7 +931,7 @@ id_portal_gate_on() {
   log_step "registering the client portal's sign-in gate with vibe-auth" base_url="$base"
   _id_api POST /registrations "$body" >/dev/null \
     || die "vibe-auth refused the client portal's registration. Nothing else was changed." \
-           "Diagnose: docker logs vibe-auth --tail 50 ; Fix: once vibe-auth is healthy, turn the setting on again (or: sudo vibe identity portal-gate on)"
+           "Diagnose: sudo docker logs vibe-auth --tail 50 ; Fix: once vibe-auth is healthy, turn the setting on again (or: sudo vibe identity portal-gate on)"
   log_ok "client portal registered with vibe-auth at ${base}; Caddy gates it once the Caddyfile is re-rendered"
 }
 
@@ -947,7 +947,7 @@ id_portal_gate_off() {
     return 0
   fi
   _id_api DELETE "/registrations/${PG_SLUG}" '' >/dev/null \
-    || die "could not drop the client portal's vibe-auth registration. Diagnose: docker logs vibe-auth --tail 50 ; Fix: sudo vibe identity portal-gate off"
+    || die "could not drop the client portal's vibe-auth registration. Diagnose: sudo docker logs vibe-auth --tail 50 ; Fix: sudo vibe identity portal-gate off"
   log_ok "client portal: Vibe Auth registration dropped"
 }
 
@@ -1150,7 +1150,7 @@ id_register() {
     # for it even while its api is still starting.
     if ! _id_registered "$slug"; then
       _id_sso_detected "$slug" || die "${slug} is not SSO-capable: its manifest declares no sso block and its api does not answer /auth/status." \
-        "Diagnose: docker exec vibe-console curl -s -o /dev/null -w '%{http_code}\n' http://$(_id_auth_upstream "$slug")/auth/status ; docker logs $(_id_breakglass_container "$slug") --tail 50. Fix: update the app (and then the appliance) to a release with Vibe Auth support, then retry Register."
+        "Diagnose: sudo docker exec vibe-console curl -s -o /dev/null -w '%{http_code}\n' http://$(_id_auth_upstream "$slug")/auth/status ; sudo docker logs $(_id_breakglass_container "$slug") --tail 50. Fix: update the app (and then the appliance) to a release with Vibe Auth support, then retry Register."
     fi
     log_warn "${slug} supports SSO (it answers /auth/status, or was registered before) but its vendored manifest predates SSO: registering with the package defaults (redirect /auth/oidc/callback, back-channel /auth/oidc/backchannel, no public paths). Update the appliance for the app's full sso block and break-glass command." slug="$slug"
   fi
@@ -1166,7 +1166,7 @@ id_register() {
       sleep "${VIBE_IDENTITY_PROBE_SLEEP:-3}"
     done
     [[ "$_seen" == true ]] || die "${slug} declares single sign-on in its manifest but its running image does not answer /auth/status, so it has no Vibe Auth support yet. Nothing was changed." \
-      "Diagnose: docker exec vibe-console curl -s -o /dev/null -w '%{http_code}\n' http://$(_id_auth_upstream "$slug")/auth/status ; Fix: update ${slug} from the console's Updates panel (or: sudo vibe update ${slug}), then Register it again."
+      "Diagnose: sudo docker exec vibe-console curl -s -o /dev/null -w '%{http_code}\n' http://$(_id_auth_upstream "$slug")/auth/status ; Fix: update ${slug} from the console's Updates panel (or: sudo vibe update ${slug}), then Register it again."
   fi
   _id_require_broker "$(_id_product_min_broker "$slug")" "registering ${slug}"
   _id_require_named_host_broker
@@ -1263,7 +1263,7 @@ id_mode() {
     _id_require_va
     _id_api GET "/registrations/${slug}" '' >/dev/null 2>&1 \
       || die "${mode} refused for ${slug}: vibe-auth did not confirm a registration for it. Common causes: the app was disabled and re-enabled (the broker registration was dropped, the env block kept), or the broker's database was reset." \
-             "Diagnose: sudo vibe identity status ${slug} ; docker logs vibe-auth --tail 50. Fix: sudo vibe identity register ${slug} (or the panel's Fix registration), then set the mode again."
+             "Diagnose: sudo vibe identity status ${slug} ; sudo docker logs vibe-auth --tail 50. Fix: sudo vibe identity register ${slug} (or the panel's Fix registration), then set the mode again."
   fi
   if [[ "$mode" == "oidc_only" ]]; then
     # A stored password string proves nothing: the account may be gone,

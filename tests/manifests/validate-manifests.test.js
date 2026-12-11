@@ -706,6 +706,36 @@ test('hostPorts are well-formed and globally unique across every manifest', () =
   }
 });
 
+test('a hostPort `when` names a config path and a plain value', () => {
+  // `when` makes a publish conditional on the owning installer's config
+  // (vibe-sentinel-installer reads it against /etc/vibe-sentinel/config.json;
+  // a missing value means "not published"). A malformed one would make that
+  // check silently treat the port as never published.
+  const PATH_RE = /^(\.[A-Za-z_][A-Za-z0-9_]*)+$/;
+  for (const { file, data } of manifests) {
+    for (const p of data.hostPorts || []) {
+      if (p.when === undefined) continue;
+      assert.deepStrictEqual(Object.keys(p.when).sort(), ['config', 'equals'],
+        `${file}: hostPorts ${p.port} when must have exactly config and equals`);
+      assert.match(p.when.config, PATH_RE,
+        `${file}: hostPorts ${p.port} when.config is not a dot path`);
+      assert.ok(['string', 'boolean', 'number'].includes(typeof p.when.equals),
+        `${file}: hostPorts ${p.port} when.equals must be a string, boolean or number`);
+    }
+  }
+});
+
+test('Vaultwarden\'s :443 is published only in mesh_only mode', () => {
+  // In tunnel mode (the default beside this appliance) nothing binds :443
+  // but the appliance's Caddy; the installer's port check skips the entry.
+  const keys = manifests.find(({ data }) => data.slug === 'sentinel-keys');
+  assert.ok(keys, 'sentinel-keys manifest missing');
+  const p443 = (keys.data.hostPorts || []).find((p) => p.port === 443);
+  assert.ok(p443, 'sentinel-keys declares no :443');
+  assert.deepStrictEqual(p443.when,
+    { config: '.modules.keys.vaultwarden_mode', equals: 'mesh_only' });
+});
+
 test('a hostPort never lands in the emergency proxy\'s reserved range', () => {
   // 5171-5198 belongs to lib/render-haproxy.sh, which publishes them from
   // docker-compose.yml unconditionally. A unit binding one of them directly

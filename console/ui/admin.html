@@ -98,6 +98,58 @@
       #ss-modules label { display:block; margin:0.2rem 0; }
       #ss-modules input[type=text] { width: 90%; }
     </style>
+    <script src="/static/sentinel-setup.js"></script>
+    <dialog id="sentinel-prereqs" style="max-width:44rem;width:92%;border:1px solid #0f172a33;border-radius:10px;padding:1.2rem 1.4rem;">
+      <form method="dialog" id="sp-form">
+        <h3 style="margin-top:0">Before you set up Sentinel</h3>
+        <p class="muted small">Sentinel needs these in place first. The checks below run
+          against this server and your Vibe Auth; Continue opens the setup form once the
+          first one passes and you have ticked the other two.</p>
+        <div class="prereq" id="sp-vibeauth">
+          <div class="prereq__head"><span class="prereq__mark" id="sp-va-mark">…</span>
+            <strong>Vibe Auth</strong> <span class="muted" id="sp-va-status">checking…</span></div>
+          <div class="prereq__body">
+            <label><input type="radio" name="sp-va-where" value="local" id="sp-va-local">
+              On this appliance <span class="mono" id="sp-va-local-url"></span></label>
+            <div id="sp-va-install" class="muted small" hidden>Vibe Auth is not installed here.
+              <button class="btn btn--ghost" type="button" id="sp-va-install-btn">Install Vibe Auth first →</button></div>
+            <label><input type="radio" name="sp-va-where" value="remote" id="sp-va-remote">
+              I run Vibe Auth on another host</label>
+            <div id="sp-va-remote-row" hidden>
+              <input id="sp-va-url" placeholder="https://apps.example-cpa.com" style="width:60%">
+              <button class="btn btn--ghost" type="button" id="sp-va-check">Check</button>
+            </div>
+            <p class="small" id="sp-va-result" hidden></p>
+          </div>
+        </div>
+        <div class="prereq" id="sp-auditd">
+          <div class="prereq__head"><span class="prereq__mark" id="sp-au-mark">…</span>
+            <strong>auditd</strong> <span class="muted" id="sp-au-status">checking…</span></div>
+        </div>
+        <div class="prereq" id="sp-cloudflare">
+          <div class="prereq__head"><span class="prereq__mark" id="sp-cf-mark">☐</span>
+            <strong>Cloudflare API token</strong> <span class="muted">with these permissions for the modules you pick:</span></div>
+          <div class="prereq__body">
+            <ul class="small" id="sp-cf-scopes"><li class="muted">reading the list from the Sentinel installer…</li></ul>
+            <p class="muted small" id="sp-cf-how"></p>
+            <label><input type="checkbox" id="sp-cf-ok"> I have a token with these permissions</label>
+          </div>
+        </div>
+        <div class="prereq" id="sp-smtp">
+          <div class="prereq__head"><span class="prereq__mark" id="sp-sm-mark">☐</span><strong>SMTP</strong></div>
+          <div class="prereq__body">
+            <label><input type="checkbox" id="sp-sm-ok"> I have the relay's host, port, username,
+              password and a From address. The install sends a real test message.</label>
+          </div>
+        </div>
+        <div class="cta-row">
+          <button class="btn" id="sp-continue" type="button" disabled>Continue to setup →</button>
+          <button class="btn btn--ghost" type="button" id="sp-cancel">Cancel</button>
+          <span class="muted small" id="sp-why" style="align-self:center"></span>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="sentinel-setup" style="max-width:44rem;width:92%;border:1px solid #0f172a33;border-radius:10px;padding:1.2rem 1.4rem;">
       <form method="dialog" id="ss-form">
         <h3 style="margin-top:0">Set up Vibe Sentinel on this server</h3>
@@ -121,6 +173,10 @@
           <label>Firm domain on Cloudflare <input id="ss-domain" required placeholder="example-cpa.com"></label>
           <label>Cloudflare API token <input id="ss-cf_token" type="password" required></label>
           <label>Office subnets (comma-separated CIDRs) <input id="ss-onsite_subnets" value="192.168.1.0/24"></label>
+          <div class="small" id="ss-subnet-msg" hidden></div>
+          <label>Vibe Auth URL <input id="ss-vibe_auth_url" required placeholder="https://apps.example-cpa.com"></label>
+          <label>Authentik API token <span class="muted">(optional: lets Sentinel check offboarding and set up the mesh's sign-in)</span>
+            <input id="ss-authentik_api_token" type="password"></label>
         </fieldset>
         <fieldset style="border:0;padding:0;margin:0 0 0.6rem">
           <legend style="font-weight:600">Alert email (SMTP)</legend>
@@ -169,6 +225,11 @@
         own ingress. This console lists them, reports what they need, and starts and stops them.
       </p>
       <p class="muted section-note" id="sentinel-licence" hidden></p>
+      <div class="cta-row" id="sentinel-setup-row" hidden>
+        <button class="btn" id="sentinel-setup-btn" type="button">Set up Sentinel…</button>
+        <span class="muted" style="align-self:center">Not installed on this server. One setup installs
+          the modules you pick; after that each card has its own Enable and Disable.</span>
+      </div>
       <div class="cta-row">
         <button class="btn btn--ghost" id="sentinel-connect-btn" type="button"
           title="For firms with several boxes: join this box to the mesh and enroll its monitoring agent with the Sentinel host">
@@ -605,6 +666,7 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         _hostCapacity = (status.host && typeof status.host.mem_available_mb === 'number')
           ? { cores: status.host.cpus || 0, memAvailableMb: status.host.mem_available_mb }
           : null;
+        _sentinelInstalled = !apps.sentinel || apps.sentinel.installed !== false;
         renderApps(apps.apps || []);
         renderInfra((infra && infra.infra) || []);
         renderFirstLogin((firstLogin && firstLogin.first_login) || []);
@@ -1049,6 +1111,14 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
     // break-glass credential; renders a clear button until the operator
     // confirms they saved it.
     const _transcriptPending = new Map();
+    // Slug → { id, action, lines } for a host action that failed: the few
+    // lines lib/ha-summary.py chose, shown above the transcript with a Copy
+    // details button, until the operator dismisses it or the next action
+    // on that card succeeds.
+    const _failures = new Map();
+    // Whether Sentinel is installed on this server (/api/v1/apps). Until it
+    // is, its cards offer no Enable: the section's Set up Sentinel does it.
+    let _sentinelInstalled = true;
 
     // Per-slug lifecycle-action state. _inflight keeps the 15s poll's
     // re-render from resurrecting a clickable Enable while the script is
@@ -1079,7 +1149,10 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       }
       section.hidden = false;
 
-      summary.textContent = items.length + ' module(s) known, ' + countRunning(items) + ' running';
+      summary.textContent = _sentinelInstalled
+        ? items.length + ' module(s) known, ' + countRunning(items) + ' running'
+        : 'Not installed on this server — ' + items.length + ' modules available';
+      document.getElementById('sentinel-setup-row').hidden = _sentinelInstalled;
 
       // State the licence once for the section ONLY while every module
       // declares the same terms. The manifests' own note says third-party
@@ -1261,7 +1334,9 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
             ${!foreign && a.enabled && a.update_available
               ? '<button class="btn"             data-action="update"   data-slug="' + escapeHtml(a.slug) + '" title="Pull the newer tag from GHCR, recreate, and roll back automatically on health failure">Update</button>'
               : ''}
-            ${a.enabled
+            ${foreign && !_sentinelInstalled
+              ? '<span class="muted" style="align-self:center">Not installed — use Set up Sentinel above.</span>'
+              : a.enabled
               ? '<button class="btn btn--ghost" data-action="disable" data-slug="' + escapeHtml(a.slug) + '"' +
                   (a.disableRequires === 'compensating-control'
                     ? ' data-requires-control="1"' : '') + '>Disable</button>'
@@ -1270,9 +1345,7 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
             ${!foreign && a.enabled && a.update_history && a.update_history.length
               ? '<button class="btn btn--ghost" data-action="rollback" data-slug="' + escapeHtml(a.slug) + '">Roll back</button>'
               : ''}
-            ${foreign && !a.enabled
-              ? '<button class="btn btn--ghost" data-action="sentinel-setup" data-slug="' + escapeHtml(a.slug) + '" title="First-time Sentinel install on this server — collects the firm profile once and runs the installer unattended">Set up Sentinel…</button>'
-              : ''}
+
             ${foreign && a.enabled
               ? '<span class="muted" style="align-self:center">Updates run through the Sentinel installer\'s own harness-gated upgrade.</span>'
               : ''}`}
@@ -1294,6 +1367,7 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
                 `).join('')}
               </ul>
             </details>` : ''}
+          ${_failures.has(a.slug) ? renderFailure(a.slug) : ''}
           ${_lastOutput.has(a.slug)
             ? '<pre class="app-card__output">' + escapeHtml(_lastOutput.get(a.slug)) + '</pre>'
             : '<pre class="app-card__output" hidden></pre>'}
@@ -1301,9 +1375,74 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       `;
     }
 
+    // The failure summary: why the last host action on this card failed,
+    // one line each, with the step to take where the installer printed one.
+    function renderFailure(slug) {
+      const f = _failures.get(slug);
+      const lines = f.lines.length ? f.lines
+        : ['No FAIL lines were printed. The transcript below ends where it stopped.'];
+      return '<div class="error-banner failure-summary">' +
+        '<strong>' + escapeHtml(f.action) + ' failed.</strong> What the server reported:' +
+        '<ul>' + lines.map(l => '<li' + (/^(Do this:|What to do:)/.test(l) ? ' class="failure-summary__step"' : '') +
+          '>' + escapeHtml(l) + '</li>').join('') + '</ul>' +
+        '<div class="cta-row">' +
+        '<button class="btn btn--ghost" data-action="copy-failure" data-slug="' + escapeHtml(slug) + '">Copy details</button>' +
+        '<button class="btn btn--ghost" data-action="dismiss-failure" data-slug="' + escapeHtml(slug) + '">Dismiss</button>' +
+        '</div>' +
+        '<p class="muted small">Full transcript on the server: <span class="mono">sudo cat /opt/vibe/logs/host-actions/' +
+          escapeHtml(f.id) + '.log</span></p>' +
+        '</div>';
+    }
+
+    // Copy details: the summary, where the transcript is, and the end of the
+    // output, ready to paste into a support message.
+    async function copyFailure(btn, slug) {
+      const f = _failures.get(slug);
+      if (!f) return;
+      // A Sentinel action's output can hold the one-time break-glass
+      // credential (an install prints it before a later step can fail), so
+      // its tail is never copied: the summary lines are filtered for
+      // secrets, the transcript is not. Decided from the card, not the
+      // result's action, which reads "interrupted" after a restart.
+      const app = (_appsCache || []).find(a => a.slug === slug);
+      const sentinelCard = !!app && (app.runtime || 'appliance') !== 'appliance';
+      const tail = (sentinelCard || /^sentinel-/.test(f.action) || f.action === 'interrupted')
+        ? '(not copied: this output can hold the one-time break-glass credential; read it on the server)'
+        : (_lastOutput.get(slug) || '').slice(-6000);
+      const text = [
+        'Vibe Appliance: ' + f.action + ' on ' + slug + ' failed (action ' + f.id + ')',
+        '',
+        ...(f.lines.length ? f.lines : ['(no FAIL lines)']),
+        '',
+        'Full transcript on the server: sudo cat /opt/vibe/logs/host-actions/' + f.id + '.log',
+        '',
+        '--- end of the output ---',
+        tail,
+      ].join('\n');
+      let ok = false;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+          ok = true;
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          ok = document.execCommand('copy');
+          ta.remove();
+        }
+      } catch (_) { ok = false; }
+      const orig = btn.textContent;
+      btn.textContent = ok ? 'Copied!' : 'Could not copy — select the text and press Ctrl-C';
+      setTimeout(() => { btn.textContent = orig; }, 2000);
+    }
+
     async function toggle(btn) {
       const slug   = btn.dataset.slug;
       const action = btn.dataset.action;
+      if (action === 'copy-failure')     { await copyFailure(btn, slug); return; }
+      if (action === 'dismiss-failure')  { _failures.delete(slug); await refresh(); return; }
       if (action === 'sentinel-setup')   { openSentinelSetup(slug); return; }
       if (action === 'clear-transcript') { await clearTranscript(slug, btn.dataset.actionId); return; }
       if (_inflight.has(slug)) return; // double-fire guard (e.g. double-click)
@@ -1446,6 +1585,15 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
           clearInterval(timer);
           _inflight.delete(slug);
           const ok = s.result && s.result.exit_code === 0;
+          if (ok) {
+            _failures.delete(slug);
+          } else {
+            _failures.set(slug, {
+              id,
+              action: (s.result && s.result.action) || 'The action',
+              lines: (s.result && Array.isArray(s.result.summary)) ? s.result.summary : [],
+            });
+          }
           if (s.result && s.result.note === 'transcript-contains-credential') {
             _transcriptPending.set(slug, id);
           }
@@ -1481,10 +1629,224 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
 
     // ---------- Sentinel first-install form ----------
     let _setupSlug = 'sentinel-core';
+    let _ssCcCheck = () => true;
 
-    function openSentinelSetup(slug) {
+    // ---------- Set up Sentinel: prerequisites panel ----------
+    // Vibe Auth gates Continue (checked live); the Cloudflare and SMTP rows
+    // are the operator's to confirm; auditd is reported only, because the
+    // Sentinel installer installs it when it is missing.
+    const SS = window.SentinelSetup;
+    const _sp = { vibeAuthOk: false, vibeAuthUrl: '', prereqs: null, refreshId: null, vaSeq: 0 };
+
+    function spUpdate() {
+      const cf = document.getElementById('sp-cf-ok').checked;
+      const sm = document.getElementById('sp-sm-ok').checked;
+      document.getElementById('sp-cf-mark').textContent = cf ? '☑' : '☐';
+      document.getElementById('sp-sm-mark').textContent = sm ? '☑' : '☐';
+      const installed = !!(_sp.prereqs && _sp.prereqs.installed);
+      const ready = !installed && SS.prereqsReady({ vibeAuthOk: _sp.vibeAuthOk, cloudflareConfirmed: cf, smtpConfirmed: sm });
+      document.getElementById('sp-continue').disabled = !ready;
+      document.getElementById('sp-why').textContent = ready ? '' :
+        installed ? 'Sentinel is already installed on this server: close this and reload the page to use each module\'s Enable.'
+        : !_sp.vibeAuthOk ? 'Waiting on Vibe Auth.' : 'Tick the token and SMTP boxes.';
+    }
+
+    function spVibeAuthResult(ok, message, url) {
+      _sp.vibeAuthOk = ok;
+      _sp.vibeAuthUrl = ok ? url : '';
+      document.getElementById('sp-va-mark').textContent = ok ? '✔' : '✘';
+      document.getElementById('sp-va-status').textContent = ok ? url : 'not ready';
+      const res = document.getElementById('sp-va-result');
+      res.hidden = !message;
+      res.textContent = message || '';
+      res.className = 'small ' + (ok ? 'ok-text' : 'bad-text');
+      spUpdate();
+    }
+
+    // Each check, and each change of choice, gets a number; an answer is
+    // used only if nothing newer was asked since (a slow check of this
+    // appliance must not overwrite a later "another host").
+    async function spCheckVibeAuth(url) {
+      const seq = ++_sp.vaSeq;
+      document.getElementById('sp-va-status').textContent = 'checking ' + url + '…';
+      try {
+        const r = await fetch('/api/v1/sentinel/vibe-auth-check', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (seq !== _sp.vaSeq) return;
+        if (!r.ok) return spVibeAuthResult(false, d.error || ('HTTP ' + r.status), '');
+        spVibeAuthResult(d.ok, d.message, d.url);
+      } catch (err) {
+        if (seq !== _sp.vaSeq) return;
+        spVibeAuthResult(false, 'The check could not run: ' + err.message, '');
+      }
+    }
+
+    function spScopes(p) {
+      const ul = document.getElementById('sp-cf-scopes');
+      if (!p.scopes) {
+        ul.innerHTML = '<li class="muted">' + (p.refreshing
+          ? 'Fetching the list from the Sentinel installer on this server…'
+          : 'Could not read the list from the Sentinel installer. Close and reopen to try again.') + '</li>';
+        return;
+      }
+      const all = (_appsCache || []).filter(a => (a.runtime || 'appliance') !== 'appliance')
+        .map(a => a.slug.replace(/^sentinel-/, ''));
+      const vw = (document.getElementById('ss-vw_mode') || {}).value || 'tunnel';
+      const rows = SS.requiredScopes(p.scopes, all, vw);
+      ul.innerHTML = rows.map(s => '<li><strong>' + escapeHtml(s.group + ' > ' + s.permission + ' > ' + s.level) + '</strong>' +
+        (s.required === false ? ' <span class="muted">(recommended)</span>' : '') +
+        ' — <span class="muted">' + escapeHtml(s.why || '') + '</span></li>').join('');
+      document.getElementById('sp-cf-how').textContent =
+        'Create it at ' + (p.scopes.create_path || 'dash.cloudflare.com > My Profile > API Tokens') + '. ' +
+        (p.scopes.resources_note || '') + ' Leaving out mesh or keys in the next step drops the permissions only they need.';
+    }
+
+    async function spLoad() {
+      let p;
+      try {
+        const r = await fetch('/api/v1/sentinel/prereqs', { credentials: 'same-origin' });
+        if (!r.ok) {
+          document.getElementById('sp-why').textContent =
+            'Could not read the checks (HTTP ' + r.status + (r.status === 401 ? ': sign in again' : '') + '). Close and reopen to try again.';
+          return;
+        }
+        p = await r.json();
+      } catch (err) {
+        document.getElementById('sp-why').textContent = 'Could not read the checks: ' + err.message;
+        return;
+      }
+      _sp.prereqs = p;
+      // Vibe Auth: this appliance's, if installed.
+      const va = p.vibeAuth || {};
+      document.getElementById('sp-va-local-url').textContent = va.installed ? (va.url || '(no https address in this routing mode)') : '';
+      document.getElementById('sp-va-install').hidden = !!va.installed;
+      document.getElementById('sp-va-local').disabled = !va.installed;
+      if (!_sp.vibeAuthOk && !document.getElementById('sp-va-remote').checked) {
+        if (va.installed && va.url) {
+          document.getElementById('sp-va-local').checked = true;
+          spCheckVibeAuth(va.url);
+        } else if (va.installed) {
+          spVibeAuthResult(false, 'Vibe Auth is installed here, but this appliance has no https address for it (Sentinel needs domain mode). Run Vibe Auth on a host with a domain and choose "another host".', '');
+        } else {
+          spVibeAuthResult(false, 'Install Vibe Auth on this appliance first, or give the address of the one you run elsewhere.', '');
+        }
+      }
+      // auditd: reported, not a gate.
+      const au = p.auditd || null;
+      const st = au && (au.status || au.state);
+      document.getElementById('sp-au-mark').textContent = st === 'installed' ? '✔' : 'ℹ';
+      document.getElementById('sp-au-status').textContent =
+        st === 'installed' ? 'installed on this server'
+        : st === 'missing' ? 'not installed — the Sentinel installer installs it (apt-get install auditd audispd-plugins)'
+        : 'not checked yet — the Sentinel installer installs it if it is missing';
+      spScopes(p);
+      spUpdate();
+      return p;
+    }
+
+    async function openSentinelSetup(slug) {
       _setupSlug = slug || 'sentinel-core';
+      _sp.vibeAuthOk = false;
+      document.getElementById('sp-cf-ok').checked = false;
+      document.getElementById('sp-sm-ok').checked = false;
+      document.getElementById('sp-va-remote').checked = false;
+      document.getElementById('sp-va-remote-row').hidden = true;
+      document.getElementById('sentinel-prereqs').showModal();
+      // Refresh the installer's permission list and the host facts once per
+      // opening (a read-only host action), then read; poll until it is done.
+      let refreshId = null;
+      try {
+        const r = await fetch('/api/v1/sentinel/prereqs/refresh', { method: 'POST', credentials: 'same-origin' });
+        refreshId = (await r.json()).action_id;
+      } catch (_) { /* the list already on disk stays */ }
+      const p = await spLoad();
+      if (p && refreshId) {
+        try {
+          _sp.refreshId = refreshId;
+          const t0 = Date.now();
+          const timer = setInterval(async () => {
+            const dlg = document.getElementById('sentinel-prereqs');
+            if (!dlg.open || Date.now() - t0 > 180000) { clearInterval(timer); return; }
+            const s = await fetch('/api/v1/host-actions/' + encodeURIComponent(_sp.refreshId), { credentials: 'same-origin' })
+              .then(x => x.json()).catch(() => null);
+            if (s && s.state === 'done') { clearInterval(timer); spLoad(); }
+          }, 3000);
+        } catch (_) { /* the list already on disk stays */ }
+      }
+    }
+
+    document.getElementById('sp-va-local').addEventListener('change', () => {
+      document.getElementById('sp-va-remote-row').hidden = true;
+      const va = (_sp.prereqs && _sp.prereqs.vibeAuth) || {};
+      if (va.url) spCheckVibeAuth(va.url);
+    });
+    document.getElementById('sp-va-remote').addEventListener('change', () => {
+      _sp.vaSeq++;
+      document.getElementById('sp-va-remote-row').hidden = false;
+      spVibeAuthResult(false, '', '');
+      document.getElementById('sp-va-url').focus();
+    });
+    document.getElementById('sp-va-check').addEventListener('click', () => {
+      spCheckVibeAuth(document.getElementById('sp-va-url').value.trim());
+    });
+    // Enter in the address field means Check, not "submit the dialog".
+    document.getElementById('sp-va-url').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      spCheckVibeAuth(document.getElementById('sp-va-url').value.trim());
+    });
+    document.getElementById('sp-cancel').addEventListener('click', () => {
+      document.getElementById('sentinel-prereqs').close();
+    });
+    document.getElementById('sp-va-install-btn').addEventListener('click', () => {
+      document.getElementById('sentinel-prereqs').close();
+      const va = (_sp.prereqs && _sp.prereqs.vibeAuth) || {};
+      const card = va.slug && document.getElementById('app-' + va.slug);
+      if (card) { card.scrollIntoView({ behavior: 'smooth', block: 'center' }); card.classList.add('app-card--flash'); }
+    });
+    document.getElementById('sp-cf-ok').addEventListener('change', spUpdate);
+    document.getElementById('sp-sm-ok').addEventListener('change', spUpdate);
+    document.getElementById('sp-continue').addEventListener('click', () => {
+      document.getElementById('sentinel-prereqs').close();
+      openSentinelSetupForm();
+    });
+    document.getElementById('sentinel-setup-btn').addEventListener('click', () => openSentinelSetup('sentinel-core'));
+
+    // The office-subnet line: what is wrong, and the network to use.
+    function ssCheckSubnets() {
+      const el = document.getElementById('ss-onsite_subnets');
+      const msg = document.getElementById('ss-subnet-msg');
+      const list = el.value.split(',').map(s => s.trim()).filter(Boolean);
+      const fixes = [];
+      const errs = [];
+      for (const c of list) {
+        const r = SS.checkCidr(c);
+        if (r.ok) continue;
+        if (r.network) fixes.push([c, r.network]); else errs.push(r.error);
+      }
+      if (!fixes.length && !errs.length) { msg.hidden = true; msg.innerHTML = ''; return true; }
+      msg.hidden = false;
+      msg.className = 'small bad-text';
+      msg.innerHTML = errs.map(escapeHtml).join('<br>') + (errs.length && fixes.length ? '<br>' : '') +
+        fixes.map(([c, n]) => escapeHtml(c) + ' is not a network address. ').join('') +
+        (fixes.length ? '<button class="btn btn--ghost" type="button" id="ss-subnet-fix">Use ' +
+          escapeHtml(fixes.map(f => f[1]).join(', ')) + '</button>' : '');
+      const fix = document.getElementById('ss-subnet-fix');
+      if (fix) fix.addEventListener('click', () => {
+        el.value = list.map(c => { const f = fixes.find(x => x[0] === c); return f ? f[1] : c; }).join(', ');
+        ssCheckSubnets();
+      });
+      return false;
+    }
+    document.getElementById('ss-onsite_subnets').addEventListener('input', ssCheckSubnets);
+
+    function openSentinelSetupForm() {
       const dlg = document.getElementById('sentinel-setup');
+      if (_sp.vibeAuthUrl) document.getElementById('ss-vibe_auth_url').value = _sp.vibeAuthUrl;
+      ssCheckSubnets();
       // Module checkboxes from the live catalog — manifest-driven, with
       // the installer wizard's defaults (everything on except the heavy
       // scanner). Unchecking a Security Six module requires naming the
@@ -1498,14 +1860,32 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         const checked = id === 'scan' ? '' : 'checked';
         return '<label><input type="checkbox" data-module="' + escapeHtml(id) + '" data-six="' + (six ? '1' : '0') + '" ' + checked + '> ' +
                escapeHtml(a.displayName) + (six ? ' <span class="muted">(Security Six)</span>' : '') + '</label>' +
-               '<input type="text" data-cc-for="' + escapeHtml(id) + '" placeholder="Compensating control the firm uses instead (required when unchecked)" hidden>';
+               '<input type="text" data-cc-for="' + escapeHtml(id) + '" placeholder="' +
+                 escapeHtml('What the firm uses instead, e.g. "' + ((SS.COMP_CONTROL_EXAMPLES[id] || [])[0] || 'name the product and how it is used') + '"') + '" hidden>' +
+               '<div class="small bad-text" data-cc-msg="' + escapeHtml(id) + '" hidden></div>';
       }).join('') || '<span class="muted">module list unavailable — core will be installed</span>';
+      const ccCheck = (mod) => {
+        const cb = box.querySelector('input[type=checkbox][data-module="' + mod + '"]');
+        const cc = box.querySelector('[data-cc-for="' + mod + '"]');
+        const msg = box.querySelector('[data-cc-msg="' + mod + '"]');
+        if (!cb || !cc || !msg) return true;
+        const need = !cb.checked && cb.dataset.six === '1';
+        const problem = need ? SS.compControlProblem(mod, cc.value) : null;
+        msg.hidden = !problem || !cc.value.trim() && !cc.dataset.touched;
+        msg.textContent = problem || '';
+        return !problem;
+      };
       box.querySelectorAll('input[type=checkbox]').forEach(cb => {
         cb.addEventListener('change', () => {
           const cc = box.querySelector('[data-cc-for="' + cb.dataset.module + '"]');
           if (cc) cc.hidden = cb.checked || cb.dataset.six !== '1';
+          ccCheck(cb.dataset.module);
         });
       });
+      box.querySelectorAll('[data-cc-for]').forEach(cc => {
+        cc.addEventListener('input', () => { cc.dataset.touched = '1'; ccCheck(cc.dataset.ccFor); });
+      });
+      _ssCcCheck = ccCheck;
       document.getElementById('ss-errors').hidden = true;
       dlg.showModal();
     }
@@ -1515,6 +1895,20 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       if (ev.submitter && ev.submitter.value === 'cancel') return; // dialog closes itself
       ev.preventDefault();
       const val = (id) => document.getElementById('ss-' + id).value.trim();
+      // The same checks the server and the installer make, before sending.
+      const problems = [];
+      if (!ssCheckSubnets()) problems.push('Office subnets: fix the entries marked below the field.');
+      document.querySelectorAll('#ss-modules [data-cc-for]').forEach(cc => {
+        cc.dataset.touched = '1';
+        if (!_ssCcCheck(cc.dataset.ccFor)) problems.push('Compensating control for ' + cc.dataset.ccFor + ': ' + SS.compControlProblem(cc.dataset.ccFor, cc.value));
+      });
+      if (!SS.normalizeVibeAuthUrl(val('vibe_auth_url'))) problems.push('Vibe Auth URL must be https:// and a host name, e.g. https://apps.example-cpa.com');
+      if (problems.length) {
+        const el = document.getElementById('ss-errors');
+        el.hidden = false;
+        el.textContent = problems.join('\n');
+        return;
+      }
       const modules = [];
       const comp_controls = {};
       document.querySelectorAll('#ss-modules input[type=checkbox]').forEach(cb => {
@@ -1532,6 +1926,7 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         timezone: (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'),
         domain: val('domain'), cf_token: val('cf_token'),
         onsite_subnets: val('onsite_subnets'),
+        vibe_auth_url: val('vibe_auth_url'), authentik_api_token: val('authentik_api_token'),
         smtp_host: val('smtp_host'), smtp_port: val('smtp_port'),
         smtp_user: val('smtp_user'), smtp_pass: val('smtp_pass'), smtp_from: val('smtp_from'),
         staff_countries: val('staff_countries'), business_hours: val('business_hours'),

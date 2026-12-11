@@ -2891,3 +2891,46 @@ Append to this list as phases complete. Format:
     docker, curl and tailscale.
   - **Not verified.** Not run on a real host. The `netcheck` thresholds
     (1 MB/s; containers 4x slower than the host) are a first guess.
+- **2026-12-10 — Sentinel setup hardening (fix).** A novice's first Sentinel
+  install from the console stalled at every prerequisite. Changes:
+  - **Manifest.** `hostPorts[].when` (schema shared byte for byte with
+    vibe-sentinel-installer); Vaultwarden's :443 counts only in mesh_only.
+  - **Catalog.** Before Sentinel is installed its cards offer no Enable; the
+    section has one Set up Sentinel button.
+  - **Prerequisites panel** before the setup form: Vibe Auth checked live
+    (this appliance's, or another host's), auditd reported, the Cloudflare
+    permissions read from the installer's own list (new read-only host
+    action `sentinel-prereqs`), SMTP. Continue waits for Vibe Auth and both
+    boxes.
+  - **Form.** Vibe Auth URL and optional Authentik API token (the config's
+    `identity` section); subnets and compensating controls checked with the
+    installer's rules (`console/lib/sentinel-setup.js`), on the page and the
+    server.
+  - **Failure summary.** `lib/ha-summary.py` picks the FAIL / "Do this:"
+    lines; the runner stores them in the result and its JSONL log; the card
+    shows them with Copy details.
+  - **Vibe Auth routes.** After enabling a unit that provides "identity",
+    and in doctor: Caddy routes `/auth/` and `/vibe-auth/` and both answer
+    (`lib/identity-check.sh`).
+  - **Caddy.** `caddy fmt --overwrite` before `caddy validate`.
+  - **sudo docker** in every printed hint; INSTALL.md says never to join the
+    docker group, and walks through Sentinel on a fresh server (§7a).
+  - Decisions and open items: `docs/QUESTIONS.md` (Q-A1 to Q-A5).
+  - **Found in review.** "Installed" also comes from the host
+    (`host_services.sentinel`, from `/etc/vibe-sentinel/compose.yml`), so a
+    terminal install or one whose follow-on enable failed is not offered a
+    second install. Copy details never copies an install transcript (it can
+    hold the one-time credential). Vibe Auth is judged by the installer's
+    rule everywhere (Authentik 2xx, broker exactly 200, no redirects). The
+    installer checkout now fast-forwards to origin/main; before, a host kept
+    the installer it first cloned.
+  - **Verified.** The console suite (663 tests, new ones in
+    `tests/sentinel/` and `tests/bootstrap/identity-check.test.js`) passes in
+    `node:24-bookworm`. The identity check runs on the real Caddy render in
+    three modes, also after `caddy fmt`. No new shellcheck warnings; with
+    `-x`, host-runner.sh gains SC2031 info notes from its sourcing subshells. The new endpoints and the install refusals were
+    exercised against a running console. `caddy fmt` + validate ran on
+    caddy:2-alpine.
+  - **Not verified.** No fresh-host run; the panel has not been looked at in a
+    browser; the `sentinel-prereqs` host action and the identity check have
+    not run on a real host.

@@ -60,6 +60,12 @@ check existed to find was precisely the one it ignored. Both were fixed
 in `vibe-sentinel-installer@085a53f`; it now asks Docker which compose project
 owns the port and names this appliance when it is the owner.
 
+Since 2026-12-10 the 443 entry carries `when: {"config":
+".modules.keys.vaultwarden_mode", "equals": "mesh_only"}` (schema change shared
+by both repos). In tunnel mode Vaultwarden publishes nothing, the installer
+skips the check, and a Sentinel beside this appliance installs cleanly; only
+`mesh_only` still collides with Caddy here.
+
 **Resolution for a shared host:** run Vaultwarden in `tunnel` mode, which is
 what most firms should pick anyway, or give Sentinel its own box.
 
@@ -166,7 +172,7 @@ The nine slugs, for when the console starts reading them:
 | `sentinel-edge` | 20 | 8080 | — | — |
 | `sentinel-runtime` | 30 | — | — | — |
 | `sentinel-mesh` | 40 | 3478/udp *(opt-in)* | netbird | yes |
-| `sentinel-keys` | 50 | 443 | vaultwarden | yes |
+| `sentinel-keys` | 50 | 443 *(mesh_only only)* | vaultwarden | yes |
 | `sentinel-pulse` | 60 | 3001 | uptime-kuma | yes |
 | `sentinel-print` | 70 | 8632 | — | yes |
 | `sentinel-scan` | 80 | 9392 | — | — |

@@ -54,6 +54,8 @@ VIBE_DISK_HISTORY="${VIBE_DISK_HISTORY:-${VIBE_DIR}/data/.disk-history}"
 # shellcheck source=/dev/null
 . "${APPLIANCE_DIR}/lib/health-probe.sh"
 # shellcheck source=/dev/null
+. "${APPLIANCE_DIR}/lib/identity-check.sh"
+# shellcheck source=/dev/null
 . "${APPLIANCE_DIR}/lib/tailscale-serve.sh"
 log_init
 
@@ -411,7 +413,7 @@ check_core_container() {
   s="$(_container_state "$name")"
   if [[ -z "$s" ]]; then
     _check_fail "$name not found" \
-      "Diagnose: docker ps -a --filter name=^${name}\$
+      "Diagnose: sudo docker ps -a --filter name=^${name}\$
 Fix:      cd /opt/vibe/appliance && sudo docker compose up -d"
     return
   fi
@@ -419,7 +421,7 @@ Fix:      cd /opt/vibe/appliance && sudo docker compose up -d"
     running/healthy)        _check_pass "running, healthy" ;;
     running/starting)       _check_warn "running, healthcheck still starting up" ;;
     running/unhealthy)      _check_fail "running but UNHEALTHY" \
-                              "Diagnose: docker logs $name --tail 50" ;;
+                              "Diagnose: sudo docker logs $name --tail 50" ;;
     running)                _check_pass "running (no healthcheck declared)" ;;
     exited*|dead*|created*) _check_fail "container is $s" \
                               "Fix: cd /opt/vibe/appliance && sudo docker compose up -d $name" ;;
@@ -433,7 +435,7 @@ check_postgres_connectivity() {
     _check_pass "pg_isready returns ready"
   else
     _check_fail "pg_isready failed" \
-      "Diagnose: docker exec vibe-postgres pg_isready -U postgres; docker logs vibe-postgres --tail 40
+      "Diagnose: sudo docker exec vibe-postgres pg_isready -U postgres; sudo docker logs vibe-postgres --tail 40
 Fix:      sudo docker compose -f /opt/vibe/appliance/docker-compose.yml restart postgres"
   fi
 }
@@ -506,7 +508,7 @@ check_redis_connectivity() {
     _check_pass "redis-cli ping returns PONG"
   else
     _check_fail "redis ping failed" \
-      "Diagnose: docker logs vibe-redis --tail 40
+      "Diagnose: sudo docker logs vibe-redis --tail 40
 Fix:      sudo docker compose -f /opt/vibe/appliance/docker-compose.yml restart redis"
   fi
 }
@@ -548,12 +550,33 @@ check_console_health() {
     _check_pass "200 via Caddy ($target)"
   elif [[ "$code" == "000" ]]; then
     _check_fail "Caddy didn't answer on :80 ($target)" \
-      "Diagnose: docker ps --filter name=^vibe-caddy\$
+      "Diagnose: sudo docker ps --filter name=^vibe-caddy\$
 Fix:      sudo docker compose -f /opt/vibe/appliance/docker-compose.yml restart caddy"
   else
     _check_fail "Caddy returned HTTP $code (expected 200) for $target" \
-      "Diagnose: docker logs vibe-console --tail 40"
+      "Diagnose: sudo docker logs vibe-console --tail 40"
   fi
+}
+
+# The identity provider as other products reach it: Caddy routes /auth/
+# (Authentik) and /vibe-auth/ (the broker), and both answer
+# (lib/identity-check.sh). Vibe Sentinel's install fails without them.
+check_identity_routes() {
+  local manifest
+  while IFS= read -r manifest; do
+    [[ -n "$manifest" ]] || continue
+    local slug; slug="$(basename "$manifest" .json)"
+    grep -qx "$slug" <<<"$(_enabled_slugs)" || continue
+    _check_begin "Identity routes · $slug"
+    local problems
+    problems="$(identity_routes_problems "$manifest" "${VIBE_CADDYFILE:-/opt/vibe/data/caddy/Caddyfile}")"
+    if [[ -z "$problems" ]]; then
+      _check_pass "/auth/ and /vibe-auth/ are routed and answer"
+    else
+      _check_fail "$(paste -sd ';' <<<"$problems")" "Diagnose: sudo grep -n 'auth' /opt/vibe/data/caddy/Caddyfile; sudo docker logs --tail 40 ${slug}
+Fix:      sudo bash /opt/vibe/appliance/bootstrap.sh (re-renders Caddy); if the broker is down, Disable then Enable ${slug} in the Apps tab"
+    fi
+  done < <(identity_provider_manifests "${APPLIANCE_DIR}/console/manifests")
 }
 
 check_app_health() {
@@ -608,7 +631,7 @@ Fix:      that installer owns this module; its output names the failing service"
     _check_pass "$upstream$health responds 200"
   elif [[ -z "$code" ]]; then
     _check_warn "probe unavailable — vibe-console is not running, so $upstream$health cannot be checked from here" \
-      "Diagnose: docker ps --filter name=^vibe-console\$"
+      "Diagnose: sudo docker ps --filter name=^vibe-console\$"
   else
     # `docker compose ... logs` walks every container declared in the
     # overlay, so it works for every app topology (single-container,
@@ -617,8 +640,8 @@ Fix:      that installer owns this module; its output names the failing service"
     # vibe-tax-research-api, vibe-glm-ocr (single), and vibe-tx-converter
     # (single).
     _check_fail "$upstream$health returned HTTP ${code:-000} (expected 200)" \
-      "Diagnose: docker compose -f /opt/vibe/appliance/docker-compose.yml -f /opt/vibe/appliance/apps/${slug}.yml logs --tail 40
-          (if vibe-console itself is down, this probe cannot run: docker ps --filter name=^vibe-console\$)
+      "Diagnose: sudo docker compose -f /opt/vibe/appliance/docker-compose.yml -f /opt/vibe/appliance/apps/${slug}.yml logs --tail 40
+          (if vibe-console itself is down, this probe cannot run: sudo docker ps --filter name=^vibe-console\$)
 Fix:      restart the app via the admin Apps tab (Disable, then Enable)"
   fi
 
@@ -645,10 +668,10 @@ Fix:      restart the app via the admin Apps tab (Disable, then Enable)"
       # Empty means the probe itself couldn't run (vibe-console down) —
       # a very different situation from the app answering 000.
       _check_warn "probe unavailable — vibe-console is not running, so $x_upstream$x_path cannot be checked from here" \
-        "Diagnose: docker ps --filter name=^vibe-console\$"
+        "Diagnose: sudo docker ps --filter name=^vibe-console\$"
     else
       _check_fail "$x_upstream$x_path returned HTTP ${x_code} (expected 200)" \
-        "Diagnose: docker logs --tail 40 ${x_upstream%:*}
+        "Diagnose: sudo docker logs --tail 40 ${x_upstream%:*}
 Fix:      restart the app via the admin Apps tab (Disable, then Enable)"
     fi
   done <<< "$extra"
@@ -682,7 +705,7 @@ check_cert_expiry() {
   if [[ -z "$end_date" ]]; then
     _check_fail "could not retrieve TLS cert for $host" \
       "Diagnose: openssl s_client -connect ${host}:443 -servername ${host} </dev/null
-Fix:      check Caddy logs (docker logs vibe-caddy) for ACME failures"
+Fix:      check Caddy logs (sudo docker logs vibe-caddy) for ACME failures"
     return
   fi
   local end_epoch now_epoch
@@ -695,10 +718,10 @@ Fix:      check Caddy logs (docker logs vibe-caddy) for ACME failures"
   days_left=$(( (end_epoch - now_epoch) / 86400 ))
   if (( days_left <= 3 )); then
     _check_fail "cert expires in $days_left day(s)" \
-      "Fix: docker exec vibe-caddy caddy reload --config /etc/caddy/Caddyfile  # forces reissue"
+      "Fix: sudo docker exec vibe-caddy caddy reload --config /etc/caddy/Caddyfile  # forces reissue"
   elif (( days_left <= 14 )); then
     _check_warn "cert expires in $days_left days — Caddy auto-renews at 30 days" \
-      "If renewal isn't happening, check 'docker logs vibe-caddy' for ACME errors."
+      "If renewal isn't happening, check 'sudo docker logs vibe-caddy' for ACME errors."
   else
     _check_pass "cert valid for $days_left more days"
   fi
@@ -1151,7 +1174,7 @@ Fix:      the line above, or turn 'Require Vibe Auth for the client portal' off 
     "")       _check_warn "the gate is registered, but ${base:-the portal}/ could not be probed through Caddy" \
                 "Diagnose: curl -skI ${base:-https://<host>}/   (expect a 302 to /auth/…)" ;;
     *)        _check_warn "the gate is registered, but an anonymous ${base}/ answered HTTP ${code} instead of a redirect to sign-in" \
-                "Diagnose: curl -skI ${base}/ ; docker logs vibe-auth-authentik-server --tail 50" ;;
+                "Diagnose: curl -skI ${base}/ ; sudo docker logs vibe-auth-authentik-server --tail 50" ;;
   esac
 }
 
@@ -1194,7 +1217,7 @@ check_emergency_proxy() {
     running/none|running/starting) _check_pass "vibe-emergency-proxy running" ;;
     running/unhealthy)
       _check_fail "vibe-emergency-proxy is UNHEALTHY" \
-        "Diagnose: docker logs vibe-emergency-proxy --tail 50; docker exec vibe-emergency-proxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg" ;;
+        "Diagnose: sudo docker logs vibe-emergency-proxy --tail 50; sudo docker exec vibe-emergency-proxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg" ;;
     missing|exited*|created*|dead*)
       _check_warn "vibe-emergency-proxy is $s" \
         "Fix: cd /opt/vibe/appliance && sudo docker compose up -d emergency-proxy" ;;
@@ -1322,6 +1345,7 @@ while IFS= read -r slug; do
   [[ -z "$slug" ]] && continue
   check_app_health "$slug"
 done < <(_enabled_slugs)
+check_identity_routes
 
 # --- domain-mode public hostname checks -------------------------------
 #

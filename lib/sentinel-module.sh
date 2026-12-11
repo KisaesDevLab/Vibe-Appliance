@@ -353,13 +353,32 @@ _sm_check_host_prereqs() { # <slug> -> 0 ok, 1 unmet
 # --- installer checkout ----------------------------------------------------
 # Nothing is downloaded onto a firm's host until an operator asks for a
 # Sentinel action. Pinned to a ref so the buttons keep their behaviour.
+#   _sm_ensure_installer         clone if missing; otherwise leave the
+#                                checkout where it is (module enable and
+#                                disable: an installed Sentinel is upgraded
+#                                only through the installer's own gated
+#                                upgrade, never as a side effect)
+#   _sm_ensure_installer update  also fast-forward to origin/<ref> (first
+#                                install, and the Set up panel before it)
+# shellcheck disable=SC2120  # "update" is passed by lib/host-runner.sh
 _sm_ensure_installer() {
+  local update="${1:-}"
   if [[ -d "$SENTINEL_INSTALLER_DIR/.git" ]]; then
     log_step "updating the Sentinel installer checkout" ref="$SENTINEL_INSTALLER_REF"
     git -C "$SENTINEL_INSTALLER_DIR" fetch --quiet --tags origin 2>/dev/null || \
       log_warn "could not fetch; using the checkout already on disk" dir="$SENTINEL_INSTALLER_DIR"
     git -C "$SENTINEL_INSTALLER_DIR" checkout --quiet "$SENTINEL_INSTALLER_REF" 2>/dev/null || \
       log_warn "could not check out $SENTINEL_INSTALLER_REF; using the current worktree"
+    # A branch ref (main) checks out the LOCAL branch, which stays where the
+    # first clone left it: fetch moves only origin/<ref>. Fast-forward to it,
+    # so each Sentinel run uses the installer's current main. Fast-forward
+    # only: a checkout someone edited by hand is left alone, with a warning.
+    if [[ "$update" == update ]] && \
+       git -C "$SENTINEL_INSTALLER_DIR" rev-parse --verify --quiet "refs/remotes/origin/$SENTINEL_INSTALLER_REF" >/dev/null; then
+      git -C "$SENTINEL_INSTALLER_DIR" merge --ff-only --quiet "origin/$SENTINEL_INSTALLER_REF" 2>/dev/null || \
+        log_warn "the installer checkout has local changes and cannot fast-forward to origin/$SENTINEL_INSTALLER_REF; using it as it is" \
+          dir="$SENTINEL_INSTALLER_DIR" fix="sudo git -C $SENTINEL_INSTALLER_DIR status"
+    fi
   else
     command -v git >/dev/null 2>&1 || die \
       "git is not installed, so the Sentinel installer cannot be fetched." \

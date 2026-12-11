@@ -1654,7 +1654,7 @@ reload_caddyfile() {
       log_info "caddy reloaded"
       return 0
     else
-      die "caddy reload failed. Check 'docker logs vibe-caddy'."
+      die "caddy reload failed. Check 'sudo docker logs vibe-caddy'."
     fi
   fi
 
@@ -1696,10 +1696,18 @@ _caddy_can_validate() {
   docker image inspect "$VIBE_CADDY_IMAGE" >/dev/null 2>&1
 }
 
+# Format, then validate, the rendered (not yet installed) file. The
+# renderer's indentation is not Caddy's own, so `caddy validate` used to
+# log "Caddyfile input is not formatted" on every render - a warning that
+# reads like a fault to anyone looking at the log after a real failure.
+# `caddy fmt --overwrite` rewrites the temp file in place (same inode, so
+# the bind mount sees it), and that formatted file is the one installed.
+# A file fmt cannot parse is left as it was; validate then reports why.
 _caddy_validate() {
   local file="$1"
   docker run --rm \
-    -v "${file}:/etc/caddy/Caddyfile:ro" \
+    -v "${file}:/etc/caddy/Caddyfile" \
     "$VIBE_CADDY_IMAGE" \
-    caddy validate --config /etc/caddy/Caddyfile >>"$VIBE_LOG_FILE" 2>&1
+    sh -c 'caddy fmt --overwrite /etc/caddy/Caddyfile || true; caddy validate --config /etc/caddy/Caddyfile' \
+    >>"$VIBE_LOG_FILE" 2>&1
 }

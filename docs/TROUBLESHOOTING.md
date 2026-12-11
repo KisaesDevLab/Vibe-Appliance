@@ -30,6 +30,38 @@ saves the most time on a back-and-forth.
 
 ---
 
+## Set up Sentinel failed
+
+### Symptom: the Sentinel card says "<action> failed" with a list
+
+The list is the installer's own summary: one problem per item, each with a
+"Do this:" step, then the command to run next.
+
+**Diagnose:** the full transcript:
+`sudo cat /opt/vibe/logs/host-actions/<id>.log` (the id is in the card's
+message). The same lines are in `sudo vibe logs host-actions`.
+**Fix:** do each "Do this:" step, then check the saved answers without
+changing anything:
+`sudo bash /opt/vibe-sentinel-installer/install.sh --preflight-only`. When it
+passes, press **Set up Sentinel** again. If the cards now offer Enable
+instead, the install got far enough to count as installed and Set up is
+refused; finish it with its saved answers on the server:
+`sudo bash /opt/vibe-sentinel-installer/install.sh`. To change one answer:
+`sudo bash /opt/vibe-sentinel-installer/install.sh --reconfigure cloudflare`
+(or `vibe-auth`, `subnets`, `modules`, `smtp`).
+
+### Symptom: Set up Sentinel's first screen says Vibe Auth "Authentik answers, but the broker does not"
+
+**Diagnose:** `sudo vibe doctor` → "Identity routes · vibe-auth";
+`sudo grep -n auth /opt/vibe/data/caddy/Caddyfile`.
+**Fix:** `sudo bash /opt/vibe/appliance/bootstrap.sh` re-renders Caddy's
+routes; if the broker itself is down, Disable then Enable Vibe Auth in the
+Apps tab.
+**Why:** Sentinel reaches the broker at `/vibe-auth/` on the same host as
+`/auth/`; a render without that route, or a stopped broker, fails its install.
+
+---
+
 ## Panic switch — back out of domain mode fast
 
 If the appliance is in domain mode and something has gone sideways
