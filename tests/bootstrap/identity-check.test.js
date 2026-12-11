@@ -84,6 +84,49 @@ test('a missing Caddyfile is named', () => {
   assert.ok(problems('').some((l) => /missing or empty/.test(l)));
 });
 
+// The REAL renderer (lib/render-caddyfile.sh's embedded Python, as
+// tests/routing/subdomain-per-app.test.js runs it) with the real Vibe Auth
+// manifest, in each mode: the check must pass on what it actually writes.
+const PY = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+function extractPyeof(scriptPath, marker) {
+  const src = fs.readFileSync(scriptPath, 'utf8');
+  const re = /<<'PYEOF'[^\n]*\n([\s\S]*?)\nPYEOF/g;
+  let m;
+  while ((m = re.exec(src)) !== null) if (m[1].includes(marker)) return m[1];
+  throw new Error('no renderer block');
+}
+function renderReal(mode, routingMode) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'idr-'));
+  const man = path.join(dir, 'manifests'), sn = path.join(dir, 'snippets');
+  fs.mkdirSync(man); fs.mkdirSync(sn);
+  fs.copyFileSync(MANIFEST, path.join(man, 'vibe-auth.json'));
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ schemaVersion: 1,
+    config: { mode, domain: 'firm.com', email: 'a@firm.com', tunnel_subdomain: 'vibe' },
+    apps: { 'vibe-auth': { enabled: true, status: 'running' } } }));
+  const tmpl = path.join(dir, 'Caddyfile.tmpl');
+  fs.writeFileSync(tmpl, '{\n@VIBE_GLOBAL_SNIPPET@\n}\n@VIBE_LISTEN@ {\n@VIBE_TLS_DIRECTIVE@\n' +
+    '\thandle /caddy-health { respond "ok" 200 }\n@VIBE_PATH_HANDLERS@\n' +
+    '\thandle { reverse_proxy console:3000 }\n}\n@VIBE_VHOSTS@\n');
+  for (const f of ['domain.conf', 'lan.conf', 'tailscale.conf']) fs.writeFileSync(path.join(sn, f), '');
+  let py = extractPyeof(path.join(REPO, 'lib', 'render-caddyfile.sh'), 'render_domain_app_vhost');
+  py = py.replace(/"\/opt\/vibe\/env\/appliance\.env"/, 'os.environ["TEST_APPLIANCE_ENV"]');
+  fs.writeFileSync(path.join(dir, 'r.py'), py);
+  const env = path.join(dir, 'a.env');
+  fs.writeFileSync(env, `CLOUDFLARE_TUNNEL_ENABLED=true\nDOMAIN_ROUTING_MODE=${routingMode}\n`);
+  const out = path.join(dir, 'Caddyfile');
+  execFileSync(PY, [path.join(dir, 'r.py'), tmpl, sn, man, path.join(dir, 'state.json'), out],
+    { env: { ...process.env, TEST_APPLIANCE_ENV: env, PYTHONPATH: path.join(REPO, 'lib') } });
+  const text = fs.readFileSync(out, 'utf8');
+  fs.rmSync(dir, { recursive: true, force: true });
+  return text;
+}
+
+for (const [mode, routingMode] of [['domain', 'single-host'], ['domain', 'subdomain-per-app'], ['lan', 'single-host']]) {
+  test(`the real ${mode}/${routingMode} render passes the check`, () => {
+    assert.deepEqual(problems(renderReal(mode, routingMode)), []);
+  });
+}
+
 test('the provider is found by provides: identity, not by name', () => {
   const out = execFileSync('bash', ['-c',
     `. "${path.join(REPO, 'lib', 'identity-check.sh').replace(/\\/g, '/')}"; identity_provider_manifests "$1"`,
