@@ -13,12 +13,12 @@ const { execFileSync } = require('child_process');
 const SCRIPT = path.resolve(__dirname, '..', '..', 'lib', 'ha-summary.py');
 const PY = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 
-function summarize(text) {
+function summarize(text, ...flags) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ha-sum-'));
   const f = path.join(dir, 'x.log');
   fs.writeFileSync(f, text);
   try {
-    return JSON.parse(execFileSync(PY, [SCRIPT, f], { encoding: 'utf8' }));
+    return JSON.parse(execFileSync(PY, [SCRIPT, ...flags, f], { encoding: 'utf8' }));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -89,4 +89,24 @@ test('a line that looks like a secret never passes', () => {
 test('a missing transcript gives an empty list', () => {
   const out = JSON.parse(execFileSync(PY, [SCRIPT, path.join(os.tmpdir(), 'no-such-ha.log')], { encoding: 'utf8' }));
   assert.deepEqual(out, []);
+});
+
+test("lib/log.sh's [fail] lines are failure lines", () => {
+  const out = summarize(['12:00:00Z [step] enabling sentinel-core', 'noise',
+    '12:00:01Z [fail] sentinel-core did not become healthy', '12:00:02Z [info] done'].join('\n'));
+  assert.deepEqual(out, ['12:00:01Z [fail] sentinel-core did not become healthy']);
+});
+
+test('credential-looking lines are dropped in any form', () => {
+  const out = summarize([
+    'IMPORTANT: Break-glass recovery credential (shown once): ABCD-1234',
+    '"password": "x"', 'admin pass: s3cr3t', "'token': abc", 'recovery key = Q',
+    'Your one-time code: 999', 'a plain line',
+  ].join('\n'));
+  assert.deepEqual(out, ['a plain line']);
+});
+
+test('--no-tail (Sentinel actions): no failure lines means nothing, not the tail', () => {
+  assert.deepEqual(summarize('a\nb\nadmin: XYZ-UNRECOGNISED\n', '--no-tail'), []);
+  assert.deepEqual(summarize('FAIL: x\n', '--no-tail'), ['FAIL: x']);
 });
