@@ -44,6 +44,8 @@ A proposal works once and expires after 10 minutes. The browser claims it on the
 | `run_doctor` | `doctor.sh --json`, one run at a time |
 | `read_log` | Names in `LOG_NAMES`, filtered as in §5 |
 | `get_network_status` | Tunnel, Tailscale, hostnames, infra and host services |
+| `get_backup_status` | Vibe Backup's own status page and Duplicati's job list. Vibe Backup is found by the shape of its status, not its name |
+| `get_standby_status` | The Standby service's status page |
 | `get_recent_changes` | Settings audit rows: names and results, never values |
 
 No tool accepts a path, URL, container name or command. The console can read all of `/opt/vibe`, so a general file or shell tool would expose every secret on the box.
@@ -55,6 +57,7 @@ No tool accepts a path, URL, container name or command. The console can read all
 | `propose_enable` | `POST /api/v1/enable/:slug` |
 | `propose_disable` | `POST /api/v1/disable/:slug` |
 | `propose_update_check` | `POST /api/v1/update/check` |
+| `propose_prune_images` | `POST /api/v1/admin/prune-images` |
 
 Calling the existing endpoints keeps admin auth, the cross-site guard, rate limits, app locks and the standby refusal. The disable card says that staff lose access and that data is kept.
 
@@ -73,6 +76,7 @@ Env edits, secret rotation, password changes, volume recreation and restores are
 - **Redacted by pattern:** API keys, bearer tokens, passwords inside URLs, and query strings.
 - **Raw output withheld:** the scripts append command output to the same log files as their own entries. That includes the last 50 lines of container logs when an app fails, and migration and seed output, so it may hold client data. The rule is the same for every log: `read_log` returns only lines in the exact format `lib/log.sh` writes (`ts`, `phase`, `level`, `msg`, all strings) and says how many others it held back. Being valid JSON is not enough, because some apps log in JSON too.
 - **What that still covers:** tunnel problems and the cause of a failed image pull are logged in that format. `self-update.log` is almost all raw, so the chat reads the self-update status instead, which carries the reason for a failure. Output from a failed `compose up` is held back and needs sharing.
+- **Backup and sync errors:** these can quote a database row or a file name, so the text is held back like raw log lines. Claude gets the result, the times and each service's own health sentence.
 - **Sharing raw output:** sometimes it holds the actual error. Claude can ask for it, and the admin sees the redacted text on a card before choosing to send it.
 
 If the filter fails, the tool returns an error and nothing is sent.

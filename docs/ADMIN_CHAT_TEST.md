@@ -56,6 +56,22 @@ If a step shows something else, stop, copy the text on the screen and note the s
 
    - [ ] The chat comes back and the card ends as Done. Turn the app back on with a card.
 
+7. Ask: `How full is the disk? Free some space.` Press **Delete unused images**.
+
+   - [ ] The card says how much space was freed. Apps that were running still run.
+
+8. Ask: `Are my backups working?`
+
+   - [ ] It says Vibe Backup is not turned on, and that Duplicati has no jobs or could not be read. It does not claim that backups are working.
+
+9. Turn on **Vibe Backup** under Apps and ask again.
+
+   - [ ] The answer matches the headline on the Vibe Backup page.
+
+10. Ask: `Do I have a standby?`
+
+    - [ ] The answer matches the **Standby** page.
+
 ## Part 3: Finding faults
 
 1. Stop the database:

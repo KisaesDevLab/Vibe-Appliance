@@ -16,7 +16,7 @@ const { appRows } = require('./admin-chat-tools');
 // an app left in one of these states is not off yet, and can be tried again.
 const HALF_OFF = ['stopping', 'failed'];
 
-// deps: manifests, readState(), isBusy(kind, slug)
+// deps: manifests, readState(), isBusy(kind, slug), readLog(name)
 function createChatActions(deps) {
   const row = (slug) => appRows(deps.manifests, deps.readState()).find((r) => r.slug === slug) || {};
   const eligible = Object.values(deps.manifests).filter((m) => (m.runtime || 'appliance') === 'appliance');
@@ -27,6 +27,20 @@ function createChatActions(deps) {
     additionalProperties: false,
   };
   const common = ' This only shows the admin a card with a Run button. Nothing happens unless they press it, and you are told the result.';
+
+  // What prune-images.sh logged as freed since `since` (ms), or null.
+  function reclaimed(since) {
+    let lines = [];
+    try { lines = deps.readLog('prune-images.log').split('\n'); } catch { /* never ran */ }
+    for (const line of lines.reverse()) {
+      try {
+        const o = JSON.parse(line);
+        // Log times are whole seconds.
+        if (o.msg === 'image prune complete' && Date.parse(o.ts) >= Math.floor(since / 1000) * 1000) return String(o.reclaimed || 'unknown');
+      } catch { /* not a log entry */ }
+    }
+    return null;
+  }
 
   const kinds = {
     enable: {
@@ -68,6 +82,21 @@ function createChatActions(deps) {
         return { ok: true, summary: names.length ? `Updates are available for: ${names.join(', ')}.` : 'No updates were found.' };
       },
     },
+    'prune-images': {
+      tool: 'propose_prune_images',
+      description: 'Propose deleting unused Docker images to free disk space. It does not touch data, backups, logs or settings. Check the free space with get_status first.' + common,
+      input_schema: { type: 'object', properties: {}, additionalProperties: false },
+      card: () => ({ title: 'Delete unused app images?', button: 'Delete unused images',
+        text: (deps.readState().config || {}).standby_mode
+          ? 'Removes leftover pieces of old downloads. The app images this standby keeps ready are not touched.'
+          : 'Deletes downloaded images that no container uses, including any that are not part of Vibe. Your data, running apps and the copies kept for undoing an update are not touched. An app that is off may need to download again.' }),
+      result(_m, _r, exit, p) {
+        const freed = reclaimed(p.started_at);
+        return !exit && freed !== null
+          ? { ok: true, summary: `Unused images deleted. Space freed: ${freed}.` }
+          : { ok: false, summary: 'The cleanup did not finish. Details are in prune-images.log.' };
+      },
+    },
   };
   const byTool = Object.fromEntries(Object.entries(kinds).map(([kind, k]) => [k.tool, kind]));
 
@@ -75,7 +104,7 @@ function createChatActions(deps) {
   // proposes and again when the admin clicks, since the box may have changed.
   function check(kind, slug) {
     const k = kinds[kind];
-    if (kind === 'update-check') return { kind, slug: null, ...k.card() };
+    if (k.input_schema !== appInput) return { kind, slug: null, ...k.card() };
     const m = eligible.find((e) => e.slug === slug);
     if (!m) return { error: 'That app cannot be changed from the chat. Point the admin to its own card under Apps.' };
     if ((deps.readState().config || {}).standby_mode) {
@@ -93,7 +122,7 @@ function createChatActions(deps) {
     isBusy: (p) => !!deps.isBusy(p.kind, p.slug),
     // What is true now. `exit` is the script's exit code, or null when the
     // browser lost the answer (a reload, a proxy timeout).
-    result: (p, exit) => kinds[p.kind].result(deps.manifests[p.slug], p.slug ? row(p.slug) : null, exit),
+    result: (p, exit) => kinds[p.kind].result(deps.manifests[p.slug], p.slug ? row(p.slug) : null, exit, p),
   };
 }
 

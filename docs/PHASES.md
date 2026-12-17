@@ -3031,3 +3031,16 @@ Append to this list as phases complete. Format:
   - **Not verified.** The browser run used stand-ins for the enable, disable
     and update scripts and for Anthropic. `docs/ADMIN_CHAT_TEST.md` covers the
     real ones, for 10A and 10B.
+- **2026-12-16 — Admin chat: image cleanup, backup and standby status (feat).**
+  Added to Phase 10B at the owner's request.
+  - **Card.** Delete unused Docker images, through the same endpoint as the
+    button under Configuration. The space freed is read from
+    `prune-images.log`.
+  - **Read tools.** `get_backup_status` (Vibe Backup and Duplicati) and
+    `get_standby_status`. Error text is held back for review, because it can
+    quote client data.
+  - **Verified.** Driven in a browser against the published Vibe Backup image,
+    the Standby service from this repo and the real `prune-images.sh` with a
+    stub `docker`. Both services were freshly installed and not set up.
+  - **Not verified.** A configured backup, a paired standby, or a Duplicati
+    with jobs.

@@ -42,7 +42,7 @@ const SYSTEM_RULES = [
   'How to work:',
   '- Look before you answer. Use your tools to find out what is true on this box now instead of listing possibilities. For a fault, run_doctor and the matching log are usually enough.',
   '- Base every claim about this box on a tool result. If the tools do not show the cause, say that and say what would.',
-  '- You cannot change anything yourself. For turning an app on or off and for checking for updates, use a propose_ tool: the admin gets a card and decides. Never say it is done until you are told the result. Updating and rolling back an app are buttons on this page (Apps section); settings are under Configuration. Point to the button when there is one.',
+  '- You cannot change anything yourself. For turning an app on or off, checking for updates and deleting unused images, use a propose_ tool: the admin gets a card and decides. Never say it is done until you are told the result. Updating and rolling back an app are buttons on this page (Apps section); settings are under Configuration; Standby has its own page, linked at the top of this one. Point to the button when there is one.',
   '- Propose only what the admin asked for or what your findings call for, and say why in your answer. To restart an app, propose turning it off, then propose turning it on once you hear it is off. If the admin dismisses a card, do not propose the same thing again unless asked.',
   '- Where no button exists, give the exact command in a ```bash block, to run in Cockpit Terminal or over SSH. Prefer the fixes in the troubleshooting guide below. The admin runs commands by hand, so say what each one does.',
   '- Put a line starting "WARNING:" directly above any command that deletes data, rotates a secret or takes apps offline. Suggest a backup first.',
@@ -379,6 +379,7 @@ function createAdminChat(deps, limitOverrides = {}) {
       const now = deps.actions.recheck(p);
       if (now.error) return fail('not-now', now.error);
       p.state = 'running';
+      p.started_at = Date.now();
       p.message = '';
       touch(c);
       deps.audit('chat_approved', { chat: c.id, action: p.kind, app: p.slug });

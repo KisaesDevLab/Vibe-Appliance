@@ -902,7 +902,7 @@ the box.
 
 ## Support chat
 
-The **Support chat** button on the admin page looks at this appliance's status and logs and explains what is wrong. It can also offer to turn an app on or off, or to check for updates, but nothing happens until you press the button on its card. It needs an Anthropic API key and internet access, so when it is unavailable, use **Run doctor** or this guide.
+The **Support chat** button on the admin page looks at this appliance's status and logs and explains what is wrong. It can also offer to turn an app on or off, check for updates or delete unused app images, but nothing happens until you press the button on its card. It needs an Anthropic API key and internet access, so when it is unavailable, use **Run doctor** or this guide.
 
 ### It says "The chat needs an Anthropic API key"
 

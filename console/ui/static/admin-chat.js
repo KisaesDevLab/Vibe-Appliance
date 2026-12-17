@@ -108,6 +108,7 @@
     enable: (slug) => '/api/v1/enable/' + encodeURIComponent(slug),
     disable: (slug) => '/api/v1/disable/' + encodeURIComponent(slug),
     'update-check': () => '/api/v1/update/check',
+    'prune-images': () => '/api/v1/admin/prune-images',
   };
   const STATES = {
     running: 'Running… this can take a few minutes. You can keep using the page.',

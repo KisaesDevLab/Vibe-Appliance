@@ -42,7 +42,7 @@ function harness(script, { limits, config = {}, secrets, sources = {}, box = { c
         return next;
       } }) } }),
     getConfig: () => ({ apiKey: 'sk-ant-x', model: 'model-a', ...config }),
-    actions: createChatActions({ manifests, readState: () => box, isBusy: busy }),
+    actions: createChatActions({ manifests, readState: () => box, isBusy: busy, readLog: () => box.pruneLog || '' }),
     getSecretValues: secrets || (() => [SECRET]), redactText, systemPrompt: () => 'SYS', tools,
     audit: (event, d) => audits.push({ event, ...d }), log: () => {},
   }, limits);
@@ -398,4 +398,72 @@ test('an update check reports what it found', async () => {
   h.chat.settle(chat, cards(h, chat)[0].id, { exit_code: 0 });
   await h.chat._job(chat);
   assert.match(cards(h, chat)[0].message, /available for: Trial Balance/);
+});
+
+// ---- prune, backup and standby
+
+const pruned = (ts, freed) => JSON.stringify({ ts, phase: 'prune-images', level: 'info', msg: 'image prune complete', reclaimed: freed });
+
+test('a prune reports what this run freed, not an older one', async () => {
+  const old = pruned('2020-01-01T00:00:00Z', '9GB');
+  const h = harness([use(['propose_prune_images']), say('x'), say('y'), use(['propose_prune_images']), say('x'), say('y')],
+    { manifests: APPS, box: { ...on(), pruneLog: old } });
+  const { chat } = await h.ask('free some space');
+  const first = cards(h, chat)[0];
+  assert.match(first.text, /not part of Vibe.*Your data.*not touched/);
+  h.chat.claim(chat, first.id); h.chat.settle(chat, first.id, { exit_code: 0 }); await h.chat._job(chat);
+  assert.equal(cards(h, chat)[0].state, 'failed', 'no entry from this run means it did not finish');
+  await h.ask('again', chat);
+  const second = cards(h, chat)[1];
+  h.chat.claim(chat, second.id);
+  h.box.pruneLog = `${old}\n${pruned(new Date().toISOString().replace(/\.\d+Z/, 'Z'), '1.2GB')}\n`;
+  h.chat.settle(chat, second.id, {}); await h.chat._job(chat);
+  assert.equal(cards(h, chat)[1].message, 'Unused images deleted. Space freed: 1.2GB.');
+});
+
+const STANDBY = {
+  role: 'primary', nodeId: 'node-1', health: 'failed', summary: 'The last nightly copy could not be taken on this box.', alertEmail: 'owner@firm.test',
+  lastSync: null, lastCapture: { at: 'T', ok: false, error: `pg: row for Jane Roe ${SECRET}` }, standbyReport: { at: 'T', health: 'healthy', lastError: null, nodeId: 'n2' },
+  pairing: { mode: 'bucket', pairedAt: 'T', bucket: { keyId: 'KEYID', endpoint: 'https://b2' } },
+  drill: { history: [{ ok: false, startedAt: 'T', apps: [{ slug: 'vibe-tb', ok: false, detail: 'client Jane Roe' }] }] }, phrases: { promote: 'PROMOTE NOW' },
+};
+
+test('standby status: chosen fields only, error text held back for review', async () => {
+  const h = harness([use(['get_standby_status']), say('x')], { sources: { standbyStatus: async () => STANDBY } });
+  const { chat } = await h.ask('q');
+  const sent = JSON.stringify(h.sent);
+  assert.match(sent, /could not be taken on this box/);
+  assert.doesNotMatch(sent, /Jane Roe|planted-secret|owner@firm|KEYID|PROMOTE NOW|node-1/);
+  const w = h.chat.get(chat).items.find((i) => i.type === 'withheld');
+  assert.equal(w.log, 'Vibe Standby');
+  assert.equal(w.count, 2);
+  assert.match(w.text, /Jane Roe \[REDACTED\]/);
+});
+
+test('standby: a fresh box and a service that is down', async () => {
+  const fresh = harness([use(['get_standby_status']), say('x')], { sources: { standbyStatus: async () => ({ role: 'primary', health: 'not paired', summary: 'This box is live and has no standby.', pairing: null, lastSync: null, lastCapture: null, standbyReport: null, conflict: null, drill: { history: [] } }) } });
+  const { chat } = await fresh.ask('q');
+  assert.match(toolResults(fresh)[0].content, /has no standby/);
+  assert.ok(!types(fresh, chat).includes('withheld'));
+  const down = harness([use(['get_standby_status']), say('x')], { sources: { standbyStatus: async () => { throw new Error('ECONNREFUSED'); } } });
+  await down.ask('q');
+  assert.match(toolResults(down)[0].content, /docker logs vibe-standby/);
+});
+
+test('backup status: each system named, unknowns stated, errors held back', async () => {
+  const status = { firmName: 'Roe CPA', custodians: [{ name: 'Pat Doe' }], b2: { keyId: 'KEYID' },
+    health: { level: 'alert', headline: 'Backups have not completed since Monday.', warnings: ['No off-site copy.'] },
+    backups: [{ at: 'T1', ok: true, destinations: ['local'] }, { at: 'T2', ok: false, error: 'dump failed near Jane Roe' }], drills: null };
+  const h = harness([use(['get_backup_status']), say('x')], { sources: {
+    backupApps: async () => [{ name: 'Vibe Backup', enabled: true, status }, { name: 'Off', enabled: false, status: null }, { name: 'Down', enabled: true, status: null }],
+    duplicati: async () => ({ container: 'running', jobs: 'could not be read' }) } });
+  const { chat } = await h.ask('q');
+  const sent = JSON.stringify(h.sent);
+  assert.doesNotMatch(sent, /Jane Roe|Roe CPA|Pat Doe|KEYID/);
+  const r = JSON.parse(toolResults(h)[0].content);
+  assert.equal(r.backup_apps[0].recent_backups[0].at, 'T2', 'newest first');
+  assert.equal(r.backup_apps[1].status, 'not turned on');
+  assert.match(r.backup_apps[2].status, /not answering/);
+  assert.equal(r.duplicati.jobs, 'could not be read');
+  assert.equal(h.chat.get(chat).items.find((i) => i.type === 'withheld').count, 1);
 });
