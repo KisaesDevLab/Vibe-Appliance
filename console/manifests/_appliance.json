@@ -431,7 +431,7 @@
         "tier":         1,
         "category":     "AI",
         "label":        "Anthropic API key",
-        "helpText":     "Powers the 'Ask Claude' button on the Logs page (admin → Logs). Logs sent to Anthropic may include hostnames, IPs, container names, and configuration details — set this only if you'd be willing to share those with a vendor support team. Get a key at https://console.anthropic.com/settings/keys.",
+        "helpText":     "Powers the 'Ask Claude' button on the Logs page (admin → Logs). Logs sent to Anthropic may include hostnames, IPs, container names, and configuration details. Passwords and keys are removed first, and output from your apps is sent only if you review it and choose to. Set this only if you'd be willing to share those details with a vendor support team. Get a key at https://console.anthropic.com/settings/keys.",
         "input":        "password",
         "appliance":    "shared",
         "validate":     "anthropic-api-key",
