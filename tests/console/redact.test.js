@@ -75,6 +75,10 @@ test('a secret containing another secret is removed whole', () => {
   assert.equal(R.redactText('k=abcdef123456', ['abcdef', 'abcdef123456']), 'k=[REDACTED]');
 });
 
+// Token-shaped strings are joined at run time. Written out whole, a made-up
+// key sets off GitHub secret scanning (it did, on the Tailscale one).
+const fake = (...parts) => parts.join('');
+
 test('patterns catch secrets the env files do not hold', () => {
   const cases = {
     'postgresql://vibetb:hunter22@postgres:5432/db': /hunter22/,
@@ -83,15 +87,15 @@ test('patterns catch secrets the env files do not hold', () => {
     'Authorization: Bearer abc.def-123456789': /abc\.def/,
     '{"Authorization":["Basic dXNlcjpwYXNz"]}': /dXNlcjpwYXNz/,
     'Set-Cookie: sid=s3cr3tvalue; Path=/': /s3cr3tvalue/,
-    'sk-ant-api03-abcdefghijklmnop_qrst': /abcdefgh/,
-    'ghp_abcdefghijklmnopqrstuvwxyz0123': /abcdefgh/,
-    'tskey-auth-kABCDEF12345-xyz': /ABCDEF/,
-    'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_nature': /eyJ|sig_nature/,
+    [fake('sk-', 'ant-api03-abcdefghijklmnop_qrst')]: /abcdefgh/,
+    [fake('gh', 'p_abcdefghijklmnopqrstuvwxyz0123')]: /abcdefgh/,
+    [fake('ts', 'key-auth-kABCDEF12345-xyz')]: /ABCDEF/,
+    [fake('jwt ey', 'JhbGciOiJIUzI1NiJ9.ey', 'JzdWIiOiIxIn0.sig_nature')]: /eyJ|sig_nature/,
     'POSTGRES_PASSWORD=abcd': /abcd/,
     '{\\"password\\":\\"tulips\\"}': /tulips/,
     'token: a8f7c6d5e4': /a8f7c6d5e4/,
     'SSN 123-45-6789, EIN 12-3456789': /\d{3}-\d{2}|\d{7}/,
-    '-----BEGIN PRIVATE KEY-----\\nMIIEabc\\n-----END PRIVATE KEY-----': /MIIE/,
+    [fake('-----BEGIN PRIVATE', ' KEY-----\\nMIIEabc\\n-----END PRIVATE', ' KEY-----')]: /MIIE/,
   };
   for (const [input, leak] of Object.entries(cases)) {
     const out = R.redactText(input);
