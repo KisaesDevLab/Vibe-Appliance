@@ -2975,3 +2975,5 @@ Append to this list as phases complete. Format:
     page list, but the entries went to `bootstrap.log`. Under bootstrap they
     still go to `bootstrap.log`.
   - The filter is shared with the planned admin chat.
+  - **Verified.** Console suite in node:24-bookworm: 720 pass, 0 fail, 1
+    skipped. Not run on a real host or against the live Anthropic API.
