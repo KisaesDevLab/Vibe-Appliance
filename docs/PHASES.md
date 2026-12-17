@@ -3015,3 +3015,19 @@ Append to this list as phases complete. Format:
     reload, rejected key, phone width, model setting saved from the API.
   - **Not verified.** A real Anthropic key and a fresh Ubuntu host. Addendum
     §10 needs both before 10A is closed.
+- **2026-12-16 — Phase 10B: proposed actions in the admin chat (feat).**
+  Built before 10A was tested on a real host, at the owner's choice.
+  - **What it does.** Claude can put a card in the chat to turn an app on or
+    off, or to check for updates. Nothing runs until the admin presses its
+    button. The browser then calls the same endpoint as the normal button, so
+    the locks, rate limit and standby refusal apply.
+  - **Code.** `console/lib/admin-chat-actions.js`. The server words the card
+    and reads the outcome from `state.json`, then sends it to Claude.
+  - **Limits.** Cards work once and expire after 10 minutes. Sentinel modules
+    cannot be proposed.
+  - **Verified.** Console suite in node:24-bookworm: 754 pass, 0 fail, 1
+    skipped. Cards driven in a browser: on, off with a reload midway, a
+    failure, a busy lock, dismiss. No endpoint was called before a click.
+  - **Not verified.** The browser run used stand-ins for the enable, disable
+    and update scripts and for Anthropic. `docs/ADMIN_CHAT_TEST.md` covers the
+    real ones, for 10A and 10B.
