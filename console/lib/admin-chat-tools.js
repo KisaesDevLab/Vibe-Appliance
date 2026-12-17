@@ -11,6 +11,7 @@
 
 'use strict';
 
+const crypto = require('node:crypto');
 const { splitLog } = require('./redact');
 
 const MAX_RESULT = 16384;
@@ -20,6 +21,55 @@ const APP_FIELDS = ['slug', 'name', 'runtime', 'enabled', 'status', 'error', 'vi
 const NO_INPUT = { type: 'object', properties: {}, additionalProperties: false };
 
 const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o && o[k] != null && o[k] !== '').map((k) => [k, o[k]]));
+
+// Error text from a backup or sync can quote what a command printed (a
+// database row, a client's file name). Like raw log lines, it is held back
+// until the admin has read it. Returns how many were.
+function holdBack(ctx, source, errors) {
+  const found = errors.filter((e) => e && e.text);
+  if (!found.length) return 0;
+  const text = ctx.clean(found.map((e) => `${e.what}: ${String(e.text).slice(0, 2000)}`).join('\n')).slice(0, MAX_RESULT - 512);
+  ctx.onWithheld({ log: source, count: found.length, text, digest: crypto.createHash('sha256').update(text).digest('hex').slice(0, 32) });
+  return found.length;
+}
+
+// Chosen fields only. The services' own health sentences are written for
+// the admin and carry no command output.
+function standbyView(s, ctx) {
+  const drill = ((s.drill || {}).history || [])[0];
+  const held = holdBack(ctx, 'Vibe Standby', [
+    { what: 'Last sync', text: (s.lastSync || {}).error },
+    { what: 'Last nightly copy', text: (s.lastCapture || {}).error },
+    { what: 'Reported by the standby', text: (s.standbyReport || {}).lastError },
+    ...(drill ? [{ what: 'Last practice drill', text: drill.error },
+      ...(drill.apps || []).filter((a) => !a.ok).map((a) => ({ what: `Drill, ${a.slug}`, text: a.detail }))] : []),
+  ]);
+  return {
+    ...pick(s, ['role', 'health', 'summary', 'dataAgeHours', 'dataAt', 'verifiedAt', 'versionIssues', 'operation']),
+    paired: s.pairing ? pick(s.pairing, ['mode', 'pairedAt']) : 'not paired',
+    last_sync: s.lastSync && pick(s.lastSync, ['at', 'ok', 'step']),
+    last_nightly_copy: s.lastCapture && pick(s.lastCapture, ['at', 'ok', 'files', 'bytes', 'unreadable']),
+    reported_by_standby: s.standbyReport && pick(s.standbyReport, ['at', 'health', 'dataAt']),
+    both_boxes_claim_to_be_live: !!s.conflict,
+    last_practice_drill: drill ? { ...pick(drill, ['startedAt', 'finishedAt', 'ok', 'dataAt']), apps: (drill.apps || []).map((a) => pick(a, ['slug', 'ok'])) } : 'never run',
+    error_messages_held_back: held,
+  };
+}
+
+function backupAppView(name, s, ctx) {
+  const list = (a) => (Array.isArray(a) ? a : []);
+  // The service lists oldest first.
+  const recent = (a) => list(a).slice(-5).reverse();
+  const held = holdBack(ctx, name, [...recent(s.backups).map((b) => ({ what: `Backup ${b.at}`, text: b.error })),
+    ...recent(s.drills).map((d) => ({ what: `Restore test ${d.at}`, text: d.error }))]);
+  return {
+    name,
+    health: pick(s.health, ['level', 'headline', 'lastBackup', 'lastVerifiedRestore', 'offsiteCopy', 'localCopy', 'recoveryKit', 'b2Account', 'warnings']),
+    recent_backups: recent(s.backups).map((b) => pick(b, ['at', 'ok', 'destinations'])),
+    recent_restore_tests: recent(s.drills).map((d) => pick(d, ['at', 'ok'])),
+    error_messages_held_back: held,
+  };
+}
 
 // One row per manifest, built from the manifests and state.json so a new app
 // appears with no change here.
@@ -45,6 +95,9 @@ function appRows(manifests, state) {
 //   logNames       allowed basenames
 //   readLog(name)  raw tail; throws when the file is missing
 //   recentChanges(limit)
+//   standbyStatus()  the Standby service's /api/status; throws when it is down
+//   backupApps()     [{ name, enabled, status }], status null when not answering
+//   duplicati()      { container, destination, jobs, last_run, problem }
 function createChatTools(deps) {
   const logNames = [...deps.logNames];
   const tools = {
@@ -122,6 +175,31 @@ function createChatTools(deps) {
           cloudflare_tunnel: { ...deps.tunnel(), container: tunnel ? tunnel.status : 'not present' },
           tailscale: s.tailscale_live, host_services: services,
         };
+      },
+    },
+    get_backup_status: {
+      description: 'Backups: whether they are set up, when the last one and the last restore test worked, off-site copies, and any warnings. Vibe Backup and Duplicati are two separate systems; say which one you mean. Duplicati often cannot be read from here: then say so instead of guessing, and point the admin to Duplicati itself. Its last_run is when a job ran, not proof that it worked. Error messages are held back like raw log lines.',
+      input_schema: NO_INPUT,
+      async run(_input, ctx) {
+        const [apps, duplicati] = await Promise.all([deps.backupApps(), deps.duplicati()]);
+        return {
+          backup_apps: apps.map((a) => {
+            if (!a.enabled) return { name: a.name, status: 'not turned on' };
+            return a.status ? backupAppView(a.name, a.status, ctx) : { name: a.name, status: 'turned on but not answering' };
+          }),
+          duplicati,
+        };
+      },
+    },
+    get_standby_status: {
+      description: 'Vibe Standby, the second box that can take over: whether this box is the primary or the standby, whether they are paired, how old the copy is, the last sync and the last practice drill. A standby is not a backup. Error messages are held back like raw log lines.',
+      input_schema: NO_INPUT,
+      async run(_input, ctx) {
+        let s;
+        try { s = await deps.standbyStatus(); } catch {
+          throw new UserError('The Standby service is not answering. Tell the admin to check it with: sudo docker logs vibe-standby --tail 50');
+        }
+        return standbyView(s, ctx);
       },
     },
     get_recent_changes: {

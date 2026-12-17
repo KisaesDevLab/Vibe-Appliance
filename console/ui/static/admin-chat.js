@@ -25,7 +25,8 @@
   let busy = false;
   let timer = null;
   let shown = 0;      // items already on screen
-  let sharedSeen = '';
+  let cardsSeen = '';
+  const outputs = new Map(); // card id -> script output, this tab only
   try { chatId = sessionStorage.getItem(STORE); } catch { /* private mode */ }
 
   const $items  = el('div', { className: 'chat__items', role: 'log', 'aria-live': 'polite' });
@@ -36,7 +37,7 @@
   const $form   = el('form', { className: 'chat__form' }, [
     $input,
     el('div', { className: 'cta-row' }, [$send, $stop]),
-    el('p', { className: 'chat__note', textContent: 'The chat can look at this appliance but cannot change it. Its answers can be wrong: read a command before you run it. Don’t paste passwords.' }),
+    el('p', { className: 'chat__note', textContent: 'The chat can look at this appliance but changes nothing unless you press a button on a card. Its answers can be wrong: read a command before you run it. Don’t paste passwords.' }),
   ]);
   const $drawer = el('aside', { className: 'chat', hidden: true, 'aria-label': 'Support chat' }, [
     el('div', { className: 'chat__head' }, [
@@ -102,6 +103,80 @@
     ]);
   }
 
+  // ---- proposals: the browser calls the same endpoint as the normal button
+  const ENDPOINTS = {
+    enable: (slug) => '/api/v1/enable/' + encodeURIComponent(slug),
+    disable: (slug) => '/api/v1/disable/' + encodeURIComponent(slug),
+    'update-check': () => '/api/v1/update/check',
+    'prune-images': () => '/api/v1/admin/prune-images',
+  };
+  const STATES = {
+    running: 'Running… this can take a few minutes. You can keep using the page.',
+    done: 'Done.', failed: 'This did not work.', dismissed: 'Dismissed. Nothing was changed.',
+    expired: 'Expired. Nothing was changed. Ask again for a new card.', replaced: 'Replaced by a newer card below.',
+  };
+  const settling = new Set();
+
+  function proposalCard(p) {
+    const card = el('div', { className: 'chat__card chat__card--proposal' }, [
+      el('p', {}, [el('strong', { textContent: p.title })]), el('p', { textContent: p.text }),
+    ]);
+    if (p.state === 'pending') {
+      if (p.message) card.append(el('p', { className: 'chat__refused', textContent: `Not started: ${p.message}` }));
+      card.append(el('div', { className: 'cta-row' }, [
+        el('button', { className: 'btn', type: 'button', textContent: p.button, onclick: (e) => { e.target.disabled = true; run(p); } }),
+        el('button', { className: 'btn btn--ghost', type: 'button', textContent: 'Dismiss', onclick: () => act(p, 'dismiss') }),
+      ]));
+      return card;
+    }
+    card.append(el('p', { className: 'muted', textContent: `${STATES[p.state] || ''} ${p.message || ''}`.trim() }));
+    if (p.state === 'failed' && outputs.has(p.id)) {
+      card.append(el('details', {}, [el('summary', { textContent: 'Show output (not sent to Claude)' }), el('pre', { textContent: outputs.get(p.id) })]));
+    }
+    // Also after a reload: the script carries on, so find out how it ended.
+    if (p.state === 'running' && !settling.has(p.id)) settle(p, {});
+    return card;
+  }
+
+  async function act(p, step, body) {
+    const d = await call('POST', `/${chatId}/proposals/${p.id}/${step}`, body || {});
+    if (!d.ok) $items.append(errorCard(d));
+    await refresh();
+    return d;
+  }
+
+  async function run(p) {
+    settling.add(p.id);
+    const d = await act(p, 'claim');
+    if (!d.ok) { settling.delete(p.id); return; }
+    let result = {};
+    try {
+      const r = await fetch(ENDPOINTS[d.kind](d.slug), { method: 'POST', credentials: 'same-origin' });
+      const data = await r.json();
+      if (Number.isInteger(data.exit_code)) {
+        result = { exit_code: data.exit_code };
+        outputs.set(p.id, `${data.stderr || ''}\n${data.stdout || ''}`.trim());
+      } else if (!r.ok) {
+        result = { refused: data.detail || data.error || `HTTP ${r.status}` };
+      }
+    } catch { /* lost the answer, not the action: settle asks the server */ }
+    await settle(p, result);
+  }
+
+  async function settle(p, result) {
+    settling.add(p.id);
+    const id = chatId;
+    for (;;) {
+      const d = await call('POST', `/${id}/proposals/${p.id}/settle`, result);
+      if (id !== chatId) break;
+      if (d.ok ? d.done : !['console-down', 'session'].includes(d.code)) break;
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+    settling.delete(p.id);
+    if (id === chatId) await refresh();
+    document.dispatchEvent(new CustomEvent('vibe:apps-changed', { detail: { slug: p.slug, action: p.kind, source: 'chat' } }));
+  }
+
   function itemNode(i) {
     if (i.type === 'question') return el('div', { className: 'chat__question', textContent: i.text });
     if (i.type === 'answer') {
@@ -110,6 +185,7 @@
       return n;
     }
     if (i.type === 'withheld') return withheldCard(i);
+    if (i.type === 'proposal') return proposalCard(i);
     if (i.type === 'usage') return el('p', { className: 'chat__usage', textContent: `${i.model} · ${i.input} tokens in (${i.cached} cached) · ${i.output} out` });
     return errorCard(i);
   }
@@ -118,13 +194,14 @@
     $items.replaceChildren(el('p', { className: 'muted', textContent:
       'Ask what is wrong or how to do something. The chat checks this appliance’s status and logs before it answers. Chats are not saved: they are lost when the console restarts.' }));
     shown = 0;
-    sharedSeen = '';
+    cardsSeen = '[]';
   }
 
   function render(items) {
-    // Only a withheld card ever changes after it is drawn.
-    const sharedNow = items.filter((i) => i.shared).map((i) => i.digest).join();
-    if (sharedNow !== sharedSeen || shown > items.length) { shown = 0; sharedSeen = sharedNow; }
+    // Only cards change after they are drawn.
+    const key = (list) => JSON.stringify(list.map((i) => [i.shared, i.state, i.message]));
+    if (shown > items.length || key(items.slice(0, shown)) !== cardsSeen) shown = 0;
+    cardsSeen = key(items);
     if (shown === items.length) return;
     if (shown === 0) $items.replaceChildren();
     for (const i of items.slice(shown)) $items.append(itemNode(i));

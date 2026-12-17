@@ -396,9 +396,9 @@ Cover the full verification matrix from the original design plan: settings save 
 - **10A, read-only chat:** read tools, redaction filter, `ADMIN_CHAT_MODEL` setting, chat drawer, limits and audit rows.
 - **10B, proposed actions:** proposal cards for enable, disable and update check, run through the existing endpoints.
 
-**Success criteria.** Addendum §10. 10B does not start until 10A passes. Both ship in the first release.
+**Success criteria.** Addendum §10. The owner chose on 2026-12-16 to build 10B before 10A had been tested on a real host; `docs/ADMIN_CHAT_TEST.md` covers both. Both ship in the first release.
 
-**Test target.** Fresh Ubuntu 24.04 host with a real Anthropic API key.
+**Test target.** Fresh Ubuntu 24.04 host with a real Anthropic API key. Steps: `docs/ADMIN_CHAT_TEST.md`.
 
 ---
 
@@ -3015,3 +3015,32 @@ Append to this list as phases complete. Format:
     reload, rejected key, phone width, model setting saved from the API.
   - **Not verified.** A real Anthropic key and a fresh Ubuntu host. Addendum
     §10 needs both before 10A is closed.
+- **2026-12-16 — Phase 10B: proposed actions in the admin chat (feat).**
+  Built before 10A was tested on a real host, at the owner's choice.
+  - **What it does.** Claude can put a card in the chat to turn an app on or
+    off, or to check for updates. Nothing runs until the admin presses its
+    button. The browser then calls the same endpoint as the normal button, so
+    the locks, rate limit and standby refusal apply.
+  - **Code.** `console/lib/admin-chat-actions.js`. The server words the card
+    and reads the outcome from `state.json`, then sends it to Claude.
+  - **Limits.** Cards work once and expire after 10 minutes. Sentinel modules
+    cannot be proposed.
+  - **Verified.** Console suite in node:24-bookworm: 754 pass, 0 fail, 1
+    skipped. Cards driven in a browser: on, off with a reload midway, a
+    failure, a busy lock, dismiss. No endpoint was called before a click.
+  - **Not verified.** The browser run used stand-ins for the enable, disable
+    and update scripts and for Anthropic. `docs/ADMIN_CHAT_TEST.md` covers the
+    real ones, for 10A and 10B.
+- **2026-12-16 — Admin chat: image cleanup, backup and standby status (feat).**
+  Added to Phase 10B at the owner's request.
+  - **Card.** Delete unused Docker images, through the same endpoint as the
+    button under Configuration. The space freed is read from
+    `prune-images.log`.
+  - **Read tools.** `get_backup_status` (Vibe Backup and Duplicati) and
+    `get_standby_status`. Error text is held back for review, because it can
+    quote client data.
+  - **Verified.** Driven in a browser against the published Vibe Backup image,
+    the Standby service from this repo and the real `prune-images.sh` with a
+    stub `docker`. Both services were freshly installed and not set up.
+  - **Not verified.** A configured backup, a paired standby, or a Duplicati
+    with jobs.
