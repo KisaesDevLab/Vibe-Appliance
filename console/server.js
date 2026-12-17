@@ -33,6 +33,8 @@ const { createStandbyControl } = require('./lib/standby-control');
 const { createSentinelIdentity } = require('./lib/sentinel-identity');
 const tsServe = require('./lib/tailscale-serve');
 const redact = require('./lib/redact');
+const { createAdminChat, buildSystemPrompt } = require('./lib/admin-chat');
+const { createChatTools } = require('./lib/admin-chat-tools');
 
 // ----- config -----------------------------------------------------------
 
@@ -6532,6 +6534,98 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
   });
 });
 
+// --- Admin support chat -------------------------------------------------
+// Read-only: see console/lib/admin-chat.js and docs/addenda/admin-chat.md.
+
+const CHAT_DEFAULT_MODEL = 'claude-opus-5-5';
+const CHAT_NOTICE_KEY    = 'admin_chat_notice_accepted';
+const chatNoticeAccepted = () => !!db.prepare('SELECT 1 FROM meta WHERE key = ?').get(CHAT_NOTICE_KEY);
+
+function chatConfig() {
+  const env = parseEnvFile(path.join(ENV_DIR, 'appliance.env'));
+  return {
+    apiKey: (env.ANTHROPIC_API_KEY || '').trim(),
+    model:  (env.ADMIN_CHAT_MODEL || '').trim() || CHAT_DEFAULT_MODEL,
+  };
+}
+
+const adminChat = createAdminChat({
+  createClient: (apiKey) => {
+    const { default: Anthropic } = require('@anthropic-ai/sdk');
+    // Destination and credential are stated, not left to the SDK's own
+    // environment lookup: ANTHROPIC_BASE_URL or ANTHROPIC_AUTH_TOKEN set for
+    // an app must not redirect the chat. The _DEBUG override is for tests.
+    return new Anthropic({
+      apiKey, authToken: null,
+      baseURL: process.env.ANTHROPIC_BASE_URL_DEBUG || 'https://api.anthropic.com',
+    });
+  },
+  getConfig: chatConfig,
+  getSecretValues: knownSecretValues,
+  redactText: redact.redactText,
+  systemPrompt: () => {
+    let guide = '';
+    try { guide = fs.readFileSync(path.join(APPLIANCE_DIR, 'docs', 'TROUBLESHOOTING.md'), 'utf8'); } catch (err) {
+      log('warn', 'admin-chat: no troubleshooting guide', { err: err.code || err.message });
+    }
+    return buildSystemPrompt({ manifests: MANIFESTS, guide });
+  },
+  tools: createChatTools({
+    manifests: MANIFESTS,
+    readState,
+    collectStatus,
+    selfUpdate: () => { try { return JSON.parse(fs.readFileSync(SELF_UPDATE_STATUS, 'utf8')); } catch { return null; } },
+    tunnel: () => {
+      const env = parseEnvFile(path.join(ENV_DIR, 'appliance.env'));
+      return { enabled: env.CLOUDFLARE_TUNNEL_ENABLED === 'true', published_apps: env.CLOUDFLARE_TUNNEL_PUBLISH || '' };
+    },
+    runDoctor: () => runDoctor(),
+    logNames: LOG_NAMES,
+    readLog: (name) => tailFile(path.join(LOGS_DIR, name), 1024 * 1024),
+    recentChanges: (limit) => db.prepare(
+      "SELECT ts, category, setting, old_value, new_value, result FROM settings_audit WHERE category != 'ai-support' ORDER BY ts DESC LIMIT ?",
+    ).all(limit),
+  }),
+  audit: (event, details) => {
+    try {
+      ANALYZE_LOG_AUDIT_STMT.run(new Date().toISOString(), ADMIN_USER, 'ai-support', event, null, null,
+        details.outcome && details.outcome !== 'answered' ? 'failed' : 'saved', JSON.stringify(details));
+    } catch (err) { log('warn', 'admin-chat audit failed', { err: err.message }); }
+  },
+  log,
+});
+
+const CHAT_ID_RE = /^[a-f0-9]{32}$/;
+function chatId(req, res, next) {
+  if (!CHAT_ID_RE.test(req.params.id)) return res.status(400).json({ ok: false, code: 'bad-id', message: 'Invalid chat id.' });
+  next();
+}
+// A firm may have set the key for another feature, so the first use says
+// what is sent and waits for a yes. Checked here, not only in the page.
+function chatNotice(_req, res, next) {
+  if (chatNoticeAccepted()) return next();
+  res.json({ ok: false, code: 'notice', message: 'Read and accept the notice first.' });
+}
+
+app.get('/api/v1/admin/chat', requireAdmin, (_req, res) => {
+  const { apiKey, model } = chatConfig();
+  res.json({ ok: true, configured: !!apiKey, model, notice_accepted: chatNoticeAccepted() });
+});
+app.post('/api/v1/admin/chat/accept-notice', requireAdmin, testRateLimit, (_req, res) => {
+  db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run(CHAT_NOTICE_KEY, new Date().toISOString());
+  res.json({ ok: true });
+});
+app.post('/api/v1/admin/chat', requireAdmin, testRateLimit, chatNotice, (req, res) => {
+  const { message, chat } = req.body || {};
+  if (chat != null && !CHAT_ID_RE.test(String(chat))) return res.status(400).json({ ok: false, code: 'bad-id', message: 'Invalid chat id.' });
+  res.json(adminChat.ask(message, chat || null));
+});
+app.get('/api/v1/admin/chat/:id', requireAdmin, chatId, (req, res) => res.json(adminChat.get(req.params.id)));
+app.post('/api/v1/admin/chat/:id/share', requireAdmin, testRateLimit, chatId, chatNotice,
+  (req, res) => res.json(adminChat.share(req.params.id, (req.body || {}).digest)));
+app.post('/api/v1/admin/chat/:id/stop', requireAdmin, chatId, (req, res) => res.json(adminChat.stop(req.params.id)));
+app.delete('/api/v1/admin/chat/:id', requireAdmin, chatId, (req, res) => res.json(adminChat.remove(req.params.id)));
+
 // Real send via Resend or Postmark. Body: { EMAIL_PROVIDER, EMAIL_FROM,
 // RESEND_API_KEY?, POSTMARK_SERVER_TOKEN?, SMTP_*? }.
 app.post('/api/v1/admin/test/email', requireAdmin, testRateLimit, async (req, res) => {
@@ -8121,7 +8215,15 @@ function appClientLandingEntries(manifest, config, live) {
 
 // --- Doctor endpoint --------------------------------------------------
 
-app.get('/api/v1/doctor', requireAdmin, async (_req, res) => {
+// One run at a time: a second caller (the admin chat, a second tab) gets the
+// result of the run already in progress.
+let _doctorRun = null;
+function runDoctor() {
+  if (!_doctorRun) _doctorRun = _spawnDoctor().finally(() => { _doctorRun = null; });
+  return _doctorRun;
+}
+
+const _spawnDoctor = () => new Promise((resolve, reject) => {
   log('info', 'doctor invoked');
   const child = spawn('/bin/bash', [DOCTOR_SCRIPT, '--json'], {
     env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
@@ -8135,9 +8237,7 @@ app.get('/api/v1/doctor', requireAdmin, async (_req, res) => {
 
   child.on('error', (err) => {
     log('error', 'doctor spawn failed', { err: err.message });
-    if (!res.headersSent) {
-      res.status(500).json({ error: 'spawn failed', detail: err.message });
-    }
+    reject(err);
   });
 
   child.on('exit', (code) => {
@@ -8188,7 +8288,7 @@ app.get('/api/v1/doctor', requireAdmin, async (_req, res) => {
       log('warn', 'could not append doctor.log', { err: err.message });
     }
 
-    res.json({
+    resolve({
       exit_code: code,
       summary,
       checks,
@@ -8196,6 +8296,14 @@ app.get('/api/v1/doctor', requireAdmin, async (_req, res) => {
       now,
     });
   });
+});
+
+app.get('/api/v1/doctor', requireAdmin, async (_req, res) => {
+  try {
+    res.json(await runDoctor());
+  } catch (err) {
+    res.status(500).json({ error: 'spawn failed', detail: err.message });
+  }
 });
 
 // --- Logs endpoints ---------------------------------------------------
