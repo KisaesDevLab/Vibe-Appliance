@@ -542,7 +542,10 @@ table.containers td.col-name { font-family: var(--mono); }
   border-left: 1px solid var(--border);
   box-shadow: -4px 0 18px rgba(42, 34, 27, 0.18);
 }
-.chat[hidden] { display: none; }
+/* .btn sets display, which would otherwise beat the hidden attribute. */
+.chat[hidden], .chat [hidden], .chat-open[hidden] { display: none; }
+/* Room for the Copy button, so it never covers a command. */
+.chat pre.code-block { padding-top: 2.4rem; }
 .chat__head {
   display: flex;
   align-items: center;

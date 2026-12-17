@@ -466,7 +466,7 @@
         "tier":      1,
         "category":  "AI",
         "label":     "Support chat model",
-        "helpText":  "The Claude model behind the Support chat button on the admin page. Opus finds the cause of tangled problems most reliably; Sonnet costs half as much; Haiku 4.5 a quarter. Takes effect on the next new chat.",
+        "helpText":  "The Claude model behind the Support chat button on the admin page. Opus finds the cause of tangled problems most reliably; Sonnet costs half as much; Haiku is the cheapest and suits simple questions. Takes effect on the next new chat.",
         "input":     "dropdown",
         "appliance": "shared",
         "validate":  "enum",
@@ -474,7 +474,7 @@
         "options": [
           { "value": "claude-opus-5-5",           "label": "Opus 5.5   — best at diagnosis (default)" },
           { "value": "claude-sonnet-5-5",         "label": "Sonnet 5.5 — half the price"              },
-          { "value": "claude-haiku-4-5-20251001", "label": "Haiku 4.5  — a quarter of the price"      }
+          { "value": "claude-haiku-5-5",          "label": "Haiku 5.5  — cheapest, for simple questions" }
         ]
       }
     },
