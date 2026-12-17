@@ -2994,3 +2994,9 @@ Append to this list as phases complete. Format:
   - **Doctor.** Runs from the page and the chat now share one run in progress.
   - **Next.** 10B, proposed actions, starts only after the criteria in
     addendum §10 pass on a fresh host with a real key.
+  - **Verified.** Console suite in node:24-bookworm: 740 pass, 0 fail, 1
+    skipped. The built console image was driven in a browser against a fake
+    Anthropic server and live Docker data: notice, answer, review and share,
+    reload, rejected key, phone width, model setting saved from the API.
+  - **Not verified.** A real Anthropic key and a fresh Ubuntu host. Addendum
+    §10 needs both before 10A is closed.
