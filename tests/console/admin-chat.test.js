@@ -179,6 +179,27 @@ test('stop, timeout, busy and delete', async () => {
   assert.equal((await h.ask('q')).ok, true);
 });
 
+test('stop and the time limit work while a check hangs', async () => {
+  const hang = { runDoctor: () => new Promise(() => {}) };
+  const t = harness([use(['run_doctor'])], { sources: hang, limits: { questionMs: 40 } });
+  const a = await t.ask('q');
+  assert.ok(types(t, a.chat).includes('timeout'));
+  const s = harness([use(['run_doctor']), say('ok')], { sources: hang });
+  const b = s.chat.ask('q');
+  await new Promise((r) => setTimeout(r, 20));
+  s.chat.stop(b.chat); await s.chat._job(b.chat);
+  assert.ok(types(s, b.chat).includes('stopped'));
+  assert.equal((await s.ask('next', b.chat)).ok, true);
+});
+
+test('recent changes carry no values, whatever the audit row holds', async () => {
+  const h = harness([use(['get_recent_changes']), say('x')], { sources: {
+    recentChanges: () => [{ ts: 't', category: 'Email', setting: 'SMTP_PASS', old_value: 'rotated-out', new_value: 'owner@firm.test', details: 'd', result: 'saved' }] } });
+  await h.ask('q');
+  const { changes } = JSON.parse(h.sent[1].messages[2].content[0].content);
+  assert.deepEqual(changes, [{ ts: 't', category: 'Email', setting: 'SMTP_PASS', result: 'saved' }]);
+});
+
 test('no key, long questions, full chats and old chats', async () => {
   assert.equal((await harness([], { config: { apiKey: '' } }).ask('q')).code, 'no-api-key');
   const h = harness([say('a'), say('b'), say('c'), say('d', { usage: { input_tokens: 130000 } })], { limits: { conversations: 2 } });

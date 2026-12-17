@@ -125,7 +125,7 @@ function createChatTools(deps) {
       },
     },
     get_recent_changes: {
-      description: 'The newest entries in the settings audit log: which settings were changed, when, and whether the change worked. Secret values are never included.',
+      description: 'The newest entries in the settings audit log: which settings were changed, when, and whether the change worked. Old and new values are not included; ask the admin if one matters.',
       input_schema: {
         type: 'object',
         properties: { limit: { type: 'integer', description: '1 to 50. Default 20.' } },
@@ -133,7 +133,7 @@ function createChatTools(deps) {
       },
       async run(input) {
         const limit = Math.min(50, Math.max(1, Number.isInteger(input.limit) ? input.limit : 20));
-        return { changes: deps.recentChanges(limit) };
+        return { changes: deps.recentChanges(limit).map((r) => pick(r, ['ts', 'category', 'setting', 'result'])) };
       },
     },
   };

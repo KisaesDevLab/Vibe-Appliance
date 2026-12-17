@@ -35,6 +35,7 @@ const tsServe = require('./lib/tailscale-serve');
 const redact = require('./lib/redact');
 const { createAdminChat, buildSystemPrompt } = require('./lib/admin-chat');
 const { createChatTools } = require('./lib/admin-chat-tools');
+const { createDoctorRunner } = require('./lib/doctor-run');
 
 // ----- config -----------------------------------------------------------
 
@@ -6583,7 +6584,7 @@ const adminChat = createAdminChat({
     logNames: LOG_NAMES,
     readLog: (name) => tailFile(path.join(LOGS_DIR, name), 1024 * 1024),
     recentChanges: (limit) => db.prepare(
-      "SELECT ts, category, setting, old_value, new_value, result FROM settings_audit WHERE category != 'ai-support' ORDER BY ts DESC LIMIT ?",
+      "SELECT ts, category, setting, result FROM settings_audit WHERE category != 'ai-support' ORDER BY ts DESC LIMIT ?",
     ).all(limit),
   }),
   audit: (event, details) => {
@@ -8215,94 +8216,78 @@ function appClientLandingEntries(manifest, config, live) {
 
 // --- Doctor endpoint --------------------------------------------------
 
-// One run at a time: a second caller (the admin chat, a second tab) gets the
-// result of the run already in progress.
-let _doctorRun = null;
-function runDoctor() {
-  if (!_doctorRun) _doctorRun = _spawnDoctor().finally(() => { _doctorRun = null; });
-  return _doctorRun;
-}
-
-const _spawnDoctor = () => new Promise((resolve, reject) => {
-  log('info', 'doctor invoked');
-  const child = spawn('/bin/bash', [DOCTOR_SCRIPT, '--json'], {
-    env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', (d) => { stdout += d.toString(); });
-  child.stderr.on('data', (d) => { stderr += d.toString(); });
-
-  child.on('error', (err) => {
-    log('error', 'doctor spawn failed', { err: err.message });
-    reject(err);
-  });
-
-  child.on('exit', (code) => {
-    const checks = [];
-    let summary = { pass: 0, warn: 0, fail: 0 };
-    for (const line of stdout.split('\n')) {
-      const s = line.trim();
-      if (!s) continue;
-      try {
-        const obj = JSON.parse(s);
-        if (obj.summary) summary = obj.summary;
-        else if (obj.name) checks.push(obj);
-      } catch (err) {
-        log('warn', 'doctor produced unparsable line', { line: s });
-      }
-    }
-    const now = new Date().toISOString();
-
-    // Phase 8.5 — persist this run to /opt/vibe/logs/doctor.log so the
-    // operator sees it in the admin "Logs" tab AND has a historical
-    // record. Append-mode JSONL: a header line, one line per check, and
-    // a summary line. Failure here is logged but does not affect the
-    // response (the run itself succeeded).
-    try {
-      const logPath = path.join(LOGS_DIR, 'doctor.log');
-      fs.mkdirSync(LOGS_DIR, { recursive: true });
-      const lines = [];
-      lines.push(JSON.stringify({
-        ts: now, phase: 'doctor', level: 'info',
-        msg: 'doctor run begin', source: 'console',
-      }));
-      for (const c of checks) {
-        lines.push(JSON.stringify({
-          ts: now, phase: 'doctor',
-          level: c.status === 'pass' ? 'info' : c.status,
-          msg: c.name, status: c.status,
-          message: c.message || '',
-          ...(c.hint ? { hint: c.hint } : {}),
-        }));
-      }
-      lines.push(JSON.stringify({
-        ts: now, phase: 'doctor', level: 'info',
-        msg: 'doctor run end', exit_code: code,
-        summary, source: 'console',
-      }));
-      fs.appendFileSync(logPath, lines.join('\n') + '\n');
-    } catch (err) {
-      log('warn', 'could not append doctor.log', { err: err.message });
-    }
-
-    resolve({
-      exit_code: code,
-      summary,
-      checks,
-      stderr: trim(stderr),
-      now,
-    });
-  });
+// Shared by the page and the chat: see lib/doctor-run.js.
+const runDoctor = createDoctorRunner({
+  command: '/bin/bash', args: [DOCTOR_SCRIPT, '--json'],
+  env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
+  report: doctorReport,
 });
 
+function doctorReport({ code, stdout, stderr }) {
+  const checks = [];
+  let summary = { pass: 0, warn: 0, fail: 0 };
+  for (const line of stdout.split('\n')) {
+    const s = line.trim();
+    if (!s) continue;
+    try {
+      const obj = JSON.parse(s);
+      if (obj.summary) summary = obj.summary;
+      else if (obj.name) checks.push(obj);
+    } catch (err) {
+      log('warn', 'doctor produced unparsable line', { line: s });
+    }
+  }
+  const now = new Date().toISOString();
+
+  // Phase 8.5 — persist this run to /opt/vibe/logs/doctor.log so the
+  // operator sees it in the admin "Logs" tab AND has a historical
+  // record. Append-mode JSONL: a header line, one line per check, and
+  // a summary line. Failure here is logged but does not affect the
+  // response (the run itself succeeded).
+  try {
+    const logPath = path.join(LOGS_DIR, 'doctor.log');
+    fs.mkdirSync(LOGS_DIR, { recursive: true });
+    const lines = [];
+    lines.push(JSON.stringify({
+      ts: now, phase: 'doctor', level: 'info',
+      msg: 'doctor run begin', source: 'console',
+    }));
+    for (const c of checks) {
+      lines.push(JSON.stringify({
+        ts: now, phase: 'doctor',
+        level: c.status === 'pass' ? 'info' : c.status,
+        msg: c.name, status: c.status,
+        message: c.message || '',
+        ...(c.hint ? { hint: c.hint } : {}),
+      }));
+    }
+    lines.push(JSON.stringify({
+      ts: now, phase: 'doctor', level: 'info',
+      msg: 'doctor run end', exit_code: code,
+      summary, source: 'console',
+    }));
+    fs.appendFileSync(logPath, lines.join('\n') + '\n');
+  } catch (err) {
+    log('warn', 'could not append doctor.log', { err: err.message });
+  }
+
+  return {
+    exit_code: code,
+    summary,
+    checks,
+    stderr: trim(stderr),
+    now,
+  };
+}
+
 app.get('/api/v1/doctor', requireAdmin, async (_req, res) => {
+  log('info', 'doctor invoked');
   try {
     res.json(await runDoctor());
   } catch (err) {
-    res.status(500).json({ error: 'spawn failed', detail: err.message });
+    log('error', 'doctor run failed', { err: err.message });
+    const timedOut = err.code === 'DOCTOR_TIMEOUT';
+    res.status(timedOut ? 504 : 500).json({ error: timedOut ? 'timed out' : 'spawn failed', detail: err.message });
   }
 });
 

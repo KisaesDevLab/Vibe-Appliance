@@ -94,6 +94,17 @@ function describeError(err) {
 //   systemPrompt()       built when a conversation starts
 //   redactText(text, secretValues), getSecretValues() (throws = send nothing)
 //   audit(event, details), log(level, msg, extra)
+// Stop and the time limit must work while a check hangs. The check itself
+// carries on (doctor has its own limit) and its result is dropped.
+function orAborted(signal, work) {
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(new Error('aborted'));
+    if (signal.aborted) return stop();
+    signal.addEventListener('abort', stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
 function createAdminChat(deps, limitOverrides = {}) {
   const limits = { ...LIMITS, ...limitOverrides };
   const chats = new Map();
@@ -207,7 +218,7 @@ function createAdminChat(deps, limitOverrides = {}) {
         }
 
         const secretValues = readSecrets();
-        const results = await Promise.all(calls.map(async (b) => {
+        const results = await orAborted(c.abort.signal, Promise.all(calls.map(async (b) => {
           used.push(b.name);
           c.step = `Checking: ${String(b.name).replace(/^(get|run|read|list)_/, '').replace(/_/g, ' ')}…`;
           if (!secretValues) {
@@ -221,9 +232,7 @@ function createAdminChat(deps, limitOverrides = {}) {
             log: deps.log,
           });
           return { type: 'tool_result', tool_use_id: b.id, content: r.content, ...(r.isError ? { is_error: true } : {}) };
-        }));
-        // Doctor cannot be interrupted, so a Stop may land while it runs.
-        if (c.abort.signal.aborted) throw new Error('aborted');
+        })));
         c.messages.push({ role: 'user', content: results });
         c.step = 'Thinking…';
       }
