@@ -387,6 +387,21 @@ Cover the full verification matrix from the original design plan: settings save 
 
 ---
 
+## Phase 10 — Admin chat
+
+**Goal.** A support chat on the admin page that diagnoses problems from live status and logs, and proposes enable, disable and update check for the admin to approve. Full design: `docs/addenda/admin-chat.md`.
+
+**Deliverables.**
+
+- **10A, read-only chat:** read tools, redaction filter, `ADMIN_CHAT_MODEL` setting, chat drawer, limits and audit rows.
+- **10B, proposed actions:** proposal cards for enable, disable and update check, run through the existing endpoints.
+
+**Success criteria.** Addendum §10. 10B does not start until 10A passes. Both ship in the first release.
+
+**Test target.** Fresh Ubuntu 24.04 host with a real Anthropic API key.
+
+---
+
 ## Phase completion log
 
 Append to this list as phases complete. Format:
