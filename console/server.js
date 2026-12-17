@@ -35,6 +35,7 @@ const tsServe = require('./lib/tailscale-serve');
 const redact = require('./lib/redact');
 const { createAdminChat, buildSystemPrompt } = require('./lib/admin-chat');
 const { createChatTools } = require('./lib/admin-chat-tools');
+const { createChatActions } = require('./lib/admin-chat-actions');
 const { createDoctorRunner } = require('./lib/doctor-run');
 
 // ----- config -----------------------------------------------------------
@@ -6536,7 +6537,8 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
 });
 
 // --- Admin support chat -------------------------------------------------
-// Read-only: see console/lib/admin-chat.js and docs/addenda/admin-chat.md.
+// Claude reads and proposes; only the admin's click changes anything. See
+// console/lib/admin-chat.js and docs/addenda/admin-chat.md.
 
 const CHAT_DEFAULT_MODEL = 'claude-opus-5-5';
 const CHAT_NOTICE_KEY    = 'admin_chat_notice_accepted';
@@ -6587,10 +6589,15 @@ const adminChat = createAdminChat({
       "SELECT ts, category, setting, result FROM settings_audit WHERE category != 'ai-support' ORDER BY ts DESC LIMIT ?",
     ).all(limit),
   }),
+  actions: createChatActions({
+    manifests: MANIFESTS,
+    readState,
+    isBusy: (kind, slug) => (kind === 'update-check' ? globalLockHeld() : SLUG_LOCKS.has(slug)),
+  }),
   audit: (event, details) => {
     try {
       ANALYZE_LOG_AUDIT_STMT.run(new Date().toISOString(), ADMIN_USER, 'ai-support', event, null, null,
-        details.outcome && details.outcome !== 'answered' ? 'failed' : 'saved', JSON.stringify(details));
+        details.outcome && !['answered', 'done'].includes(details.outcome) ? 'failed' : 'saved', JSON.stringify(details));
     } catch (err) { log('warn', 'admin-chat audit failed', { err: err.message }); }
   },
   log,
@@ -6625,6 +6632,10 @@ app.get('/api/v1/admin/chat/:id', requireAdmin, chatId, (req, res) => res.json(a
 app.post('/api/v1/admin/chat/:id/share', requireAdmin, testRateLimit, chatId, chatNotice,
   (req, res) => res.json(adminChat.share(req.params.id, (req.body || {}).digest)));
 app.post('/api/v1/admin/chat/:id/stop', requireAdmin, chatId, (req, res) => res.json(adminChat.stop(req.params.id)));
+app.post('/api/v1/admin/chat/:id/proposals/:pid/:step(claim|settle|dismiss)', requireAdmin, chatId, (req, res) => {
+  if (!CHAT_ID_RE.test(req.params.pid)) return res.status(400).json({ ok: false, code: 'bad-id', message: 'Invalid card id.' });
+  res.json(adminChat[req.params.step](req.params.id, req.params.pid, req.body || {}));
+});
 app.delete('/api/v1/admin/chat/:id', requireAdmin, chatId, (req, res) => res.json(adminChat.remove(req.params.id)));
 
 // Real send via Resend or Postmark. Body: { EMAIL_PROVIDER, EMAIL_FROM,

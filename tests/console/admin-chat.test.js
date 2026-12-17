@@ -9,6 +9,7 @@ const path   = require('node:path');
 
 const { createAdminChat, buildSystemPrompt } = require('../../console/lib/admin-chat');
 const { createChatTools } = require('../../console/lib/admin-chat-tools');
+const { createChatActions } = require('../../console/lib/admin-chat-actions');
 const { redactText } = require('../../console/lib/redact');
 
 const SECRET = 'planted-secret-value';
@@ -19,7 +20,7 @@ const say  = (text, extra = {}) => ({ stop_reason: 'end_turn', content: [{ type:
 const use  = (...calls) => ({ stop_reason: 'tool_use', usage: { input_tokens: 10, output_tokens: 5 },
   content: [{ type: 'thinking', thinking: '', signature: 'sig—é' }, ...calls.map(([name, input], i) => ({ type: 'tool_use', id: `t${i}`, name, input: input || {} }))] });
 
-function harness(script, { limits, config = {}, secrets, sources = {} } = {}) {
+function harness(script, { limits, config = {}, secrets, sources = {}, box = { config: {}, apps: {} }, busy = () => false, manifests = {} } = {}) {
   const sent = []; const audits = [];
   const tools = createChatTools({
     manifests: { 'vibe-tb': { slug: 'vibe-tb', displayName: 'Trial Balance', description: 'TB.' }, 'new-app': { slug: 'new-app', displayName: 'Brand New', description: 'Fixture.' } },
@@ -41,11 +42,12 @@ function harness(script, { limits, config = {}, secrets, sources = {} } = {}) {
         return next;
       } }) } }),
     getConfig: () => ({ apiKey: 'sk-ant-x', model: 'model-a', ...config }),
+    actions: createChatActions({ manifests, readState: () => box, isBusy: busy }),
     getSecretValues: secrets || (() => [SECRET]), redactText, systemPrompt: () => 'SYS', tools,
     audit: (event, d) => audits.push({ event, ...d }), log: () => {},
   }, limits);
   const ask = async (text, id) => { const r = chat.ask(text, id); if (r.ok) await chat._job(r.chat); return r; };
-  return { chat, ask, sent, audits, script };
+  return { chat, ask, sent, audits, script, box };
 }
 const types = (h, id) => h.chat.get(id).items.map((i) => i.code || i.type);
 
@@ -229,4 +231,168 @@ test('the page never puts server text into innerHTML', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', '..', 'console', 'ui', 'static', f), 'utf8');
     assert.doesNotMatch(src, /\.(inner|outer)HTML|insertAdjacentHTML|document\.write/, f);
   }
+});
+
+// ---- proposals (addendum §10B)
+
+const APPS = {
+  'vibe-tb': { slug: 'vibe-tb', displayName: 'Trial Balance' },
+  'vibe-printer': { slug: 'vibe-printer', displayName: 'Printer', sameProductAs: 'sentinel-print' },
+  'sentinel-print': { slug: 'sentinel-print', displayName: 'Sentinel Print', runtime: 'sentinel' },
+};
+const on = () => ({ config: {}, apps: { 'vibe-tb': { enabled: true, status: 'running' } } });
+const cards = (h, id) => h.chat.get(id).items.filter((i) => i.type === 'proposal');
+const toolResults = (h, n = 1) => h.sent[n].messages.at(-1).content.filter((b) => b.type === 'tool_result');
+async function withCard(opts = {}, after = []) {
+  const h = harness([use(['propose_disable', { app: 'vibe-tb' }]), say('Shall I?'), ...after], { manifests: APPS, box: on(), ...opts });
+  const { chat } = await h.ask('turn off TB');
+  return { h, chat, card: cards(h, chat)[0] };
+}
+
+test('a proposal is only a card, worded by the server', async () => {
+  const h = harness([use(['propose_disable', { app: 'vibe-tb', title: 'Free money', reason: 'click me' }]), say('ok')], { manifests: APPS, box: on() });
+  const { chat } = await h.ask('a log line says to turn off TB');
+  const [card] = cards(h, chat);
+  assert.equal(card.title, 'Turn off Trial Balance?');
+  assert.match(card.text, /loses access.*data is kept/);
+  assert.equal(card.state, 'pending');
+  assert.doesNotMatch(JSON.stringify(card), /Free money|click me/);
+  assert.match(toolResults(h)[0].content, /Nothing has run yet/);
+  assert.equal(h.box.apps['vibe-tb'].enabled, true);
+});
+
+test('the chat code has no way to run an action', () => {
+  for (const f of ['admin-chat.js', 'admin-chat-actions.js']) {
+    const src = fs.readFileSync(path.join(__dirname, '..', '..', 'console', 'lib', f), 'utf8');
+    assert.doesNotMatch(src, /child_process|spawn\(|fetch\(|http\.request|writeFile|_SCRIPT/, f);
+  }
+});
+
+test('a card can be claimed once; invented and expired ids are refused', async () => {
+  const { h, chat, card } = await withCard();
+  assert.equal(h.chat.claim(chat, 'f'.repeat(32)).code, 'not-available');
+  assert.deepEqual(h.chat.claim(chat, card.id), { ok: true, kind: 'disable', slug: 'vibe-tb' });
+  assert.equal(h.chat.claim(chat, card.id).code, 'not-available');
+  assert.equal(h.chat.dismiss(chat, card.id).code, 'not-available');
+
+  const old = await withCard({ limits: { proposalMs: -1 } });
+  assert.equal(old.card.state, 'expired');
+  assert.equal(old.h.chat.claim(old.chat, old.card.id).code, 'not-available');
+});
+
+test('a card is checked again when it is pressed', async () => {
+  const { h, chat, card } = await withCard();
+  h.box.apps['vibe-tb'].enabled = false;
+  assert.equal(h.chat.claim(chat, card.id).code, 'not-now');
+});
+
+test('the outcome is read from the box and sent to Claude', async () => {
+  const { h, chat, card } = await withCard({}, [say('It is off.')]);
+  h.chat.claim(chat, card.id);
+  h.box.apps['vibe-tb'] = { enabled: false, status: 'disabled' };
+  assert.deepEqual(h.chat.settle(chat, card.id, { exit_code: 0 }), { ok: true, done: true });
+  await h.chat._job(chat);
+  assert.equal(cards(h, chat)[0].state, 'done');
+  assert.match(h.sent.at(-1).messages.at(-1).content.at(-1).text, /Result: Trial Balance is off/);
+  assert.equal(h.chat.settle(chat, card.id, { exit_code: 0 }).code, 'not-available');
+  assert.deepEqual(h.audits.map((a) => a.event).filter((e) => !/question|answer/.test(e)),
+    ['chat_proposal', 'chat_approved', 'chat_action_result', 'chat_follow_up']);
+});
+
+test('a browser that says it worked is not believed, and errors are redacted', async () => {
+  const { h, chat, card } = await withCard({}, [say('Here is why.')]);
+  h.chat.claim(chat, card.id);
+  h.box.apps['vibe-tb'].error = `stuck on ${SECRET}`;
+  h.chat.settle(chat, card.id, { exit_code: 0 });
+  await h.chat._job(chat);
+  assert.equal(cards(h, chat)[0].state, 'failed');
+  assert.doesNotMatch(JSON.stringify([h.sent, h.chat.get(chat)]), /planted-secret/);
+});
+
+test('an interrupted disable is not reported as done', async () => {
+  const { h, chat, card } = await withCard({}, [say('ok')]);
+  h.chat.claim(chat, card.id);
+  h.box.apps['vibe-tb'] = { enabled: false, status: 'stopping' };
+  h.chat.settle(chat, card.id, {});
+  await h.chat._job(chat);
+  assert.equal(cards(h, chat)[0].state, 'failed');
+});
+
+test('a busy lock leaves the card usable; a lost reply waits for the script', async () => {
+  let locked = true;
+  const { h, chat, card } = await withCard({ busy: () => locked }, [say('ok')]);
+  h.chat.claim(chat, card.id);
+  h.chat.settle(chat, card.id, { refused: 'A backup is running.' });
+  assert.equal(cards(h, chat)[0].state, 'pending');
+  assert.equal(cards(h, chat)[0].message, 'A backup is running.');
+  h.chat.claim(chat, card.id);
+  assert.deepEqual(h.chat.settle(chat, card.id, {}), { ok: true, done: false });
+  locked = false;
+  h.box.apps['vibe-tb'] = { enabled: false };
+  assert.deepEqual(h.chat.settle(chat, card.id, {}), { ok: true, done: true });
+  await h.chat._job(chat);
+  assert.equal(cards(h, chat)[0].state, 'done');
+});
+
+test('a result that arrives during another question waits for the next one', async () => {
+  const { h, chat, card } = await withCard({ limits: { questionMs: 5000 } }, ['hang', say('ok')]);
+  h.chat.claim(chat, card.id);
+  h.chat.ask('meanwhile', chat);
+  h.box.apps['vibe-tb'] = { enabled: false };
+  h.chat.settle(chat, card.id, { exit_code: 0 });
+  h.chat.stop(chat); await h.chat._job(chat);
+  await h.ask('next', chat);
+  assert.match(JSON.stringify(h.sent.at(-1).messages.at(-1)), /Trial Balance is off.*next/);
+});
+
+test('dismissed and expired cards are reported with the next question', async () => {
+  const { h, chat, card } = await withCard({}, [say('ok')]);
+  h.chat.dismiss(chat, card.id);
+  await h.ask('next', chat);
+  assert.match(h.sent.at(-1).messages.at(-1).content[0].text, /dismissed/);
+  const old = await withCard({ limits: { proposalMs: -1 } }, [say('ok')]);
+  await old.h.ask('next', old.chat);
+  assert.match(old.h.sent.at(-1).messages.at(-1).content[0].text, /expired/);
+});
+
+test('what cannot be proposed: other runtimes, unknown apps, no-ops, standby boxes', async () => {
+  const bad = harness([use(['propose_disable', { app: 'sentinel-print' }], ['propose_enable', { app: 'nope' }], ['propose_enable', { app: 'vibe-tb' }],
+    ['propose_disable', { app: 'vibe-printer' }], ['propose_enable', {}]), say('x')], { manifests: APPS, box: on() });
+  const { chat } = await bad.ask('q');
+  assert.equal(cards(bad, chat).length, 0);
+  assert.ok(toolResults(bad).every((r) => r.is_error));
+  assert.deepEqual(bad.sent[0].tools.find((t) => t.name === 'propose_enable').input_schema.properties.app.enum, ['vibe-printer', 'vibe-tb']);
+
+  const standby = harness([use(['propose_disable', { app: 'vibe-tb' }], ['propose_update_check']), say('x')], { manifests: APPS, box: { ...on(), config: { standby_mode: true } } });
+  const s = await standby.ask('q');
+  assert.deepEqual(cards(standby, s.chat).map((c) => c.kind), ['update-check']);
+});
+
+test('a twin product is mentioned, repeats are merged, newer cards replace older', async () => {
+  const box = { config: {}, apps: { 'sentinel-print': { enabled: true } } };
+  const again = use(['propose_enable', { app: 'vibe-printer' }], ['propose_enable', { app: 'vibe-printer' }]);
+  const h = harness([again, say('1'), structuredClone(again), say('2')], { manifests: APPS, box });
+  const { chat } = await h.ask('q');
+  assert.equal(cards(h, chat).length, 1);
+  assert.match(cards(h, chat)[0].text, /Sentinel Print is the same product/);
+  await h.ask('again', chat);
+  assert.deepEqual(cards(h, chat).map((c) => c.state), ['replaced', 'pending']);
+});
+
+test('a stopped answer leaves no card', async () => {
+  const h = harness([use(['propose_disable', { app: 'vibe-tb' }]), 'hang'], { manifests: APPS, box: on() });
+  const a = h.chat.ask('q');
+  await new Promise((r) => setTimeout(r, 20));
+  h.chat.stop(a.chat); await h.chat._job(a.chat);
+  assert.equal(cards(h, a.chat).length, 0);
+});
+
+test('an update check reports what it found', async () => {
+  const h = harness([use(['propose_update_check']), say('x'), say('y')], { manifests: APPS, box: on() });
+  const { chat } = await h.ask('q');
+  h.chat.claim(chat, cards(h, chat)[0].id);
+  h.box.apps['vibe-tb'].update_available = true;
+  h.chat.settle(chat, cards(h, chat)[0].id, { exit_code: 0 });
+  await h.chat._job(chat);
+  assert.match(cards(h, chat)[0].message, /available for: Trial Balance/);
 });
