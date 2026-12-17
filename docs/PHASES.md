@@ -396,9 +396,9 @@ Cover the full verification matrix from the original design plan: settings save 
 - **10A, read-only chat:** read tools, redaction filter, `ADMIN_CHAT_MODEL` setting, chat drawer, limits and audit rows.
 - **10B, proposed actions:** proposal cards for enable, disable and update check, run through the existing endpoints.
 
-**Success criteria.** Addendum §10. 10B does not start until 10A passes. Both ship in the first release.
+**Success criteria.** Addendum §10. The owner chose on 2026-12-16 to build 10B before 10A had been tested on a real host; `docs/ADMIN_CHAT_TEST.md` covers both. Both ship in the first release.
 
-**Test target.** Fresh Ubuntu 24.04 host with a real Anthropic API key.
+**Test target.** Fresh Ubuntu 24.04 host with a real Anthropic API key. Steps: `docs/ADMIN_CHAT_TEST.md`.
 
 ---
 
