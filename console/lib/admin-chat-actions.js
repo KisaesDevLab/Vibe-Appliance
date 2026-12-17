@@ -12,6 +12,10 @@
 
 const { appRows } = require('./admin-chat-tools');
 
+// disable-app.sh clears `enabled` first and stops the containers after, so
+// an app left in one of these states is not off yet, and can be tried again.
+const HALF_OFF = ['stopping', 'failed'];
+
 // deps: manifests, readState(), isBusy(kind, slug)
 function createChatActions(deps) {
   const row = (slug) => appRows(deps.manifests, deps.readState()).find((r) => r.slug === slug) || {};
@@ -46,11 +50,10 @@ function createChatActions(deps) {
       tool: 'propose_disable',
       description: 'Propose turning an app off. Staff lose access until it is turned on again; its data is kept.' + common,
       input_schema: appInput,
-      refuse: (m, r) => (r.enabled ? null : `${m.displayName} is already off.`),
+      refuse: (m, r) => (r.enabled || HALF_OFF.includes(r.status) ? null : `${m.displayName} is already off.`),
       card: (m) => ({ title: `Turn off ${m.displayName}?`, button: 'Turn off',
         text: 'Everyone using it loses access until it is turned on again. Its data is kept.' }),
-      // The script clears `enabled` first and stops the containers after.
-      result: (m, r, exit) => (!exit && !r.enabled && !['stopping', 'failed'].includes(r.status)
+      result: (m, r, exit) => (!exit && !r.enabled && !HALF_OFF.includes(r.status)
         ? { ok: true, summary: `${m.displayName} is off. Its data is kept.` }
         : { ok: false, summary: `${m.displayName} was not turned off cleanly. Status: ${r.status || 'unknown'}.${r.error ? ` Error: ${r.error}` : ''}` }),
     },

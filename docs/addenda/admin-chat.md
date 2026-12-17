@@ -77,7 +77,7 @@ Env edits, secret rotation, password changes, volume recreation and restores are
 
 If the filter fails, the tool returns an error and nothing is sent.
 
-Ask Claude on the Logs page sends those raw lines today with no filter. Moving it onto the same filter is a separate fix.
+Ask Claude on the Logs page uses the same filter and review step.
 
 **Consent.** The API key's help text mentions only the Logs page. Widen it, and show a one-time notice the first time the chat opens, because a firm may have set the key for another feature.
 

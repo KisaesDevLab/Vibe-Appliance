@@ -309,13 +309,16 @@ test('a browser that says it worked is not believed, and errors are redacted', a
   assert.doesNotMatch(JSON.stringify([h.sent, h.chat.get(chat)]), /planted-secret/);
 });
 
-test('an interrupted disable is not reported as done', async () => {
-  const { h, chat, card } = await withCard({}, [say('ok')]);
+test('an interrupted disable is not reported as done, and can be tried again', async () => {
+  const { h, chat, card } = await withCard({}, [say('ok'), use(['propose_disable', { app: 'vibe-tb' }]), say('Again?')]);
   h.chat.claim(chat, card.id);
   h.box.apps['vibe-tb'] = { enabled: false, status: 'stopping' };
   h.chat.settle(chat, card.id, {});
   await h.chat._job(chat);
   assert.equal(cards(h, chat)[0].state, 'failed');
+  await h.ask('try again', chat);
+  const again = cards(h, chat)[1];
+  assert.equal(h.chat.claim(chat, again.id).ok, true);
 });
 
 test('a busy lock leaves the card usable; a lost reply waits for the script', async () => {
