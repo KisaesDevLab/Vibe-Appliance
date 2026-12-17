@@ -1,0 +1,232 @@
+// tests/console/admin-chat.test.js — the support chat's loop, limits and
+// what it lets out of the box. Claude is a script of canned replies; every
+// request body is recorded.
+
+const test   = require('node:test');
+const assert = require('node:assert/strict');
+const fs     = require('node:fs');
+const path   = require('node:path');
+
+const { createAdminChat, buildSystemPrompt } = require('../../console/lib/admin-chat');
+const { createChatTools } = require('../../console/lib/admin-chat-tools');
+const { redactText } = require('../../console/lib/redact');
+
+const SECRET = 'planted-secret-value';
+const own = (msg) => `{"ts":"2026-12-16T10:00:00Z","phase":"enable-app","level":"error","msg":${JSON.stringify(msg)}}`;
+const LOG = [own(`using ${SECRET}`), 'vibe-tb | client Jane Roe', '{"level":30,"msg":"client Jane Roe"}', own('health check timeout')].join('\n');
+
+const say  = (text, extra = {}) => ({ stop_reason: 'end_turn', content: [{ type: 'text', text }], usage: { input_tokens: 10, output_tokens: 5 }, ...extra });
+const use  = (...calls) => ({ stop_reason: 'tool_use', usage: { input_tokens: 10, output_tokens: 5 },
+  content: [{ type: 'thinking', thinking: '', signature: 'sig—é' }, ...calls.map(([name, input], i) => ({ type: 'tool_use', id: `t${i}`, name, input: input || {} }))] });
+
+function harness(script, { limits, config = {}, secrets, sources = {} } = {}) {
+  const sent = []; const audits = [];
+  const tools = createChatTools({
+    manifests: { 'vibe-tb': { slug: 'vibe-tb', displayName: 'Trial Balance', description: 'TB.' }, 'new-app': { slug: 'new-app', displayName: 'Brand New', description: 'Fixture.' } },
+    readState: () => ({ apps: { 'vibe-tb': { enabled: true, status: 'failed', error: `bad ${SECRET}` } } }),
+    collectStatus: async () => ({ containers: [], state: { config: { mode: 'lan', email: 'owner@firm.test' } } }),
+    selfUpdate: () => null, tunnel: () => ({ enabled: false }),
+    runDoctor: async () => ({ summary: { pass: 1, warn: 0, fail: 1 }, checks: [
+      { name: 'ok check', status: 'pass', message: 'fine' }, { name: 'bad check', status: 'fail', message: `db ${SECRET}`, hint: 'do x' }] }),
+    logNames: new Set(['enable-app.log']), readLog: () => LOG, recentChanges: () => [],
+    ...sources,
+  });
+  const chat = createAdminChat({
+    createClient: () => ({ messages: { stream: (body, { signal }) => ({
+      finalMessage: async () => {
+        sent.push(structuredClone(body));
+        const next = script.shift();
+        if (next === 'hang') return new Promise((_r, rej) => signal.addEventListener('abort', () => rej(new Error('aborted'))));
+        if (next instanceof Error) throw next;
+        return next;
+      } }) } }),
+    getConfig: () => ({ apiKey: 'sk-ant-x', model: 'model-a', ...config }),
+    getSecretValues: secrets || (() => [SECRET]), redactText, systemPrompt: () => 'SYS', tools,
+    audit: (event, d) => audits.push({ event, ...d }), log: () => {},
+  }, limits);
+  const ask = async (text, id) => { const r = chat.ask(text, id); if (r.ok) await chat._job(r.chat); return r; };
+  return { chat, ask, sent, audits, script };
+}
+const types = (h, id) => h.chat.get(id).items.map((i) => i.code || i.type);
+
+test('runs tools, then answers, and removes secrets and app output', async () => {
+  const h = harness([use(['run_doctor'], ['read_log', { name: 'enable-app.log' }], ['list_apps']), say('It timed out.')]);
+  const { chat } = await h.ask(`my password is ${SECRET}`);
+  const all = JSON.stringify(h.sent);
+  assert.doesNotMatch(all, /planted-secret|Jane Roe/);
+  assert.match(all, /health check timeout/);
+  assert.match(all, /Brand New/, 'an app from a fixture manifest appears with no code change');
+  assert.deepEqual(types(h, chat), ['question', 'answer', 'withheld', 'usage']);
+  const results = h.sent[1].messages[2].content;
+  assert.equal(results.length, 3, 'all results go back in one message');
+  assert.equal(JSON.parse(results[0].content).problems[0].name, 'bad check');
+  assert.doesNotMatch(JSON.stringify(h.audits), /planted-secret/);
+  assert.deepEqual(h.audits.map((a) => a.event), ['chat_question', 'chat_answer']);
+});
+
+test('history is append-only and replies go back unchanged', async () => {
+  const h = harness([use(['list_apps']), say('One.'), say('Two.')]);
+  const { chat } = await h.ask('q1');
+  await h.ask('q2', chat);
+  for (let i = 1; i < h.sent.length; i++) {
+    const { messages: before, ...fixed } = h.sent[i - 1];
+    const { messages: after, ...fixedAfter } = h.sent[i];
+    assert.deepEqual(after.slice(0, before.length), before);
+    assert.deepEqual(fixedAfter, fixed, 'model, system and tools never change');
+  }
+  assert.equal(h.sent[1].messages[1].content[0].signature, 'sig—é');
+});
+
+test('the request stays valid for every model on the list', async () => {
+  const h = harness([say('x')]);
+  await h.ask('q');
+  for (const k of ['thinking', 'temperature', 'top_p', 'top_k', 'output_config', 'tool_choice', 'betas']) assert.ok(!(k in h.sent[0]), k);
+});
+
+test('held-back lines are sent only through share, once', async () => {
+  const h = harness([use(['read_log', { name: 'enable-app.log' }]), say('Share?'), say('Found it.')]);
+  const { chat } = await h.ask('q');
+  const w = h.chat.get(chat).items.find((i) => i.type === 'withheld');
+  assert.equal(w.count, 2);
+  assert.match(w.text, /Jane Roe/);
+  assert.equal(h.chat.share(chat, 'f'.repeat(32)).code, 'not-shareable');
+  assert.equal(h.chat.share(chat, w.digest).ok, true);
+  await h.chat._job(chat);
+  assert.match(JSON.stringify(h.sent[2]), /Jane Roe/);
+  assert.equal(h.chat.share(chat, w.digest).code, 'not-shareable');
+  assert.equal(h.audits.find((a) => a.event === 'chat_shared_output').lines, 2);
+});
+
+test('a share that fails can be tried again', async () => {
+  const h = harness([use(['read_log', { name: 'enable-app.log' }]), say('Share?'), new Error('socket'), say('ok')]);
+  const { chat } = await h.ask('q');
+  const { digest } = h.chat.get(chat).items.find((i) => i.type === 'withheld');
+  h.chat.share(chat, digest); await h.chat._job(chat);
+  assert.equal(h.chat.share(chat, digest).ok, true);
+});
+
+test('nothing is sent when the secrets cannot be read, before or during a question', async () => {
+  const none = harness([say('x')], { secrets: () => { throw new Error('EACCES'); } });
+  assert.equal((await none.ask('q')).code, 'redaction-failed');
+  assert.equal(none.sent.length, 0);
+
+  let n = 0;
+  const mid = harness([use(['list_apps']), say('x')], { secrets: () => { if (n++) throw new Error('EACCES'); return []; } });
+  await mid.ask('q');
+  assert.doesNotMatch(JSON.stringify(mid.sent[1].messages[2]), /Trial Balance/);
+});
+
+test('a tool that throws returns no detail, and bad input is refused', async () => {
+  const h = harness([use(['get_status'], ['read_log', { name: '../env/shared.env' }], ['rm_rf'], ['constructor']), say('x')],
+    { sources: { collectStatus: async () => { throw new Error('secret detail'); } } });
+  await h.ask('q');
+  const results = h.sent[1].messages[2].content;
+  assert.ok(results.every((r) => r.is_error));
+  assert.doesNotMatch(JSON.stringify(results), /secret detail/);
+});
+
+test('tool results leave out settings that are not needed', async () => {
+  const h = harness([use(['get_status'], ['get_network_status']), say('x')]);
+  await h.ask('q');
+  assert.doesNotMatch(JSON.stringify(h.sent[1].messages), /owner@firm/);
+});
+
+test('the step limit stops the loop and the next question is still valid', async () => {
+  const h = harness([use(['list_apps']), use(['list_apps']), say('done')], { limits: { callsPerQuestion: 2 } });
+  const { chat } = await h.ask('q');
+  assert.ok(types(h, chat).includes('limit'));
+  await h.ask('continue', chat);
+  const last = h.sent[2].messages.at(-1).content;
+  assert.deepEqual(last.map((b) => b.type), ['tool_result', 'text']);
+  assert.equal(last[0].tool_use_id, 't0');
+});
+
+test('a cut-off tool call is not run', async () => {
+  let ran = 0;
+  const h = harness([{ ...use(['run_doctor']), stop_reason: 'max_tokens' }], { sources: { runDoctor: async () => { ran++; return { checks: [] }; } } });
+  const { chat } = await h.ask('q');
+  assert.equal(ran, 0);
+  assert.ok(types(h, chat).includes('cut-off'));
+});
+
+test('failures and refusals are explained and leave a clean history', async () => {
+  const err = (status, message) => Object.assign(new Error(message), { status, error: { error: { message } } });
+  const cases = [[err(401, 'x'), 'key-rejected'], [err(404, 'x'), 'model-not-found'], [err(429, 'x'), 'rate-limited'],
+    [err(400, 'credit balance is too low'), 'anthropic-rejected'], [err(529, 'x'), 'anthropic-down'], [new Error('ENOTFOUND'), 'network-down'],
+    [{ stop_reason: 'refusal', content: [], usage: {} }, 'refused']];
+  for (const [reply, code] of cases) {
+    const h = harness([use(['list_apps']), reply, say('fine')]);
+    const { chat } = await h.ask('q1');
+    const item = h.chat.get(chat).items.find((i) => i.type === 'error' || i.code);
+    assert.equal(item.code, code);
+    assert.ok(item.hint, `${code} needs a recovery hint`);
+    await h.ask('q2', chat);
+    assert.deepEqual(h.sent.at(-1).messages, [{ role: 'user', content: [{ type: 'text', text: 'q2' }] }]);
+  }
+});
+
+test('stop, timeout, busy and delete', async () => {
+  const h = harness(['hang', 'hang', 'hang', say('x')], { limits: { questionMs: 40 } });
+  const a = h.chat.ask('q');
+  assert.equal(h.chat.ask('other').code, 'busy');
+  h.chat.stop(a.chat); await h.chat._job(a.chat);
+  assert.ok(types(h, a.chat).includes('stopped'));
+  await h.ask('q', a.chat);
+  assert.ok(types(h, a.chat).includes('timeout'));
+  const job = (h.chat.ask('q', a.chat), h.chat._job(a.chat));
+  h.chat.remove(a.chat); await job;
+  assert.equal(h.chat.get(a.chat).code, 'chat-lost', 'a deleted chat does not come back');
+  assert.equal((await h.ask('q')).ok, true);
+});
+
+test('stop and the time limit work while a check hangs', async () => {
+  const hang = { runDoctor: () => new Promise(() => {}) };
+  const t = harness([use(['run_doctor'])], { sources: hang, limits: { questionMs: 40 } });
+  const a = await t.ask('q');
+  assert.ok(types(t, a.chat).includes('timeout'));
+  const s = harness([use(['run_doctor']), say('ok')], { sources: hang });
+  const b = s.chat.ask('q');
+  await new Promise((r) => setTimeout(r, 20));
+  s.chat.stop(b.chat); await s.chat._job(b.chat);
+  assert.ok(types(s, b.chat).includes('stopped'));
+  assert.equal((await s.ask('next', b.chat)).ok, true);
+});
+
+test('recent changes carry no values, whatever the audit row holds', async () => {
+  const h = harness([use(['get_recent_changes']), say('x')], { sources: {
+    recentChanges: () => [{ ts: 't', category: 'Email', setting: 'SMTP_PASS', old_value: 'rotated-out', new_value: 'owner@firm.test', details: 'd', result: 'saved' }] } });
+  await h.ask('q');
+  const { changes } = JSON.parse(h.sent[1].messages[2].content[0].content);
+  assert.deepEqual(changes, [{ ts: 't', category: 'Email', setting: 'SMTP_PASS', result: 'saved' }]);
+});
+
+test('no key, long questions, full chats and old chats', async () => {
+  assert.equal((await harness([], { config: { apiKey: '' } }).ask('q')).code, 'no-api-key');
+  const h = harness([say('a'), say('b'), say('c'), say('d', { usage: { input_tokens: 130000 } })], { limits: { conversations: 2 } });
+  assert.equal((await h.ask('x'.repeat(8001))).code, 'too-long');
+  const ids = [];
+  for (let i = 0; i < 3; i++) ids.push((await h.ask('q')).chat);
+  assert.equal(h.chat.get(ids[0]).code, 'chat-lost');
+  assert.equal(h.chat.get(ids[2]).ok, true);
+  await h.ask('q', ids[2]);
+  assert.equal((await h.ask('q', ids[2])).code, 'chat-full');
+});
+
+test('the chat has no tool that changes anything', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'console', 'lib', 'admin-chat-tools.js'), 'utf8');
+  assert.doesNotMatch(src, /child_process|spawn|exec\(|writeFile|appendFile|enqueueHostAction/);
+  const defs = createChatTools({ logNames: [] }).definitions;
+  assert.ok(defs.every((d) => /^(get|list|read)_|^run_doctor$/.test(d.name)));
+});
+
+test('the system prompt names every app and carries the guide', () => {
+  const p = buildSystemPrompt({ manifests: { b: { slug: 'b', displayName: 'Bee' }, a: { slug: 'a', displayName: 'Ay' } }, guide: 'GUIDE' });
+  assert.match(p, /- a: Ay[\s\S]*- b: Bee[\s\S]*GUIDE/);
+});
+
+test('the page never puts server text into innerHTML', () => {
+  for (const f of ['admin-chat.js', 'safe-markdown.js']) {
+    const src = fs.readFileSync(path.join(__dirname, '..', '..', 'console', 'ui', 'static', f), 'utf8');
+    assert.doesNotMatch(src, /\.(inner|outer)HTML|insertAdjacentHTML|document\.write/, f);
+  }
+});
