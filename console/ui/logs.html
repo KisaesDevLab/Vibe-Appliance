@@ -156,6 +156,14 @@
     .claude-result pre.code-block .copy-btn:hover {
       background: #4a4034;
     }
+    .claude-withheld {
+      margin-top: 1rem;
+      padding: 0.75rem;
+      border: 1px solid #d8c9b4;
+      border-radius: 3px;
+    }
+    .claude-withheld p { margin: 0 0 0.5rem; }
+    .claude-withheld .logs-tail { max-height: 20rem; margin: 0.75rem 0; }
     .claude-meta {
       margin-top: 0.5rem;
       font-size: 0.8em;
@@ -211,7 +219,9 @@
     <section class="claude-panel" id="claude-panel">
       <h2>Ask Claude for a fix suggestion</h2>
       <p class="muted" style="margin: 0 0 0.5rem;">
-        Sends the tail above plus the optional context below to Anthropic.
+        Sends the appliance's own entries from this log, plus the optional
+        context below, to Anthropic. Passwords and keys are removed. Output from
+        commands and apps is held back until you review it and choose to send it.
         Requires an Anthropic API key in <a href="/admin/settings">Settings → AI</a>.
       </p>
 

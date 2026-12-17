@@ -2970,3 +2970,25 @@ Append to this list as phases complete. Format:
     fresh-host test for a first-time contractor.
   - **Not verified.** No real Sentinel image or real broker: stand-ins only.
     Sentinel's break-glass command has never run in a built image.
+- **2026-12-16 — Ask Claude sends filtered logs; enable and disable get their
+  own log files (fix).**
+  - **The problem.** "Ask Claude" on the Logs page sent the raw log tail.
+    When an app fails, the scripts copy its last 50 container log lines into
+    the same file, so client data and any secret an app printed could reach
+    Anthropic.
+  - **Filter.** New `console/lib/redact.js`. Only lines the appliance wrote
+    itself are sent. Secrets are removed by value (every env file plus the
+    console's environment) and by pattern. If the env files cannot be read,
+    nothing is sent.
+  - **Review.** The Logs page says how many lines were held back, shows them
+    with secrets removed, and sends them only when the admin presses **Send
+    these lines too**. The button carries a digest, so lines that arrived
+    after the review are never included. The audit row records the count and
+    whether they were shared.
+  - **Log files.** `enable-app.sh` and `disable-app.sh`, run as scripts, now
+    write `enable-app.log` and `disable-app.log`. Both names were on the Logs
+    page list, but the entries went to `bootstrap.log`. Under bootstrap they
+    still go to `bootstrap.log`.
+  - The filter is shared with the planned admin chat.
+  - **Verified.** Console suite in node:24-bookworm: 720 pass, 0 fail, 1
+    skipped. Not run on a real host or against the live Anthropic API.

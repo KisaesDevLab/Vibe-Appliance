@@ -306,7 +306,9 @@
   }
 
   // -------- Ask Claude -------------------------------------------------
-  async function askClaude() {
+  // shareDigest: set only by the "Send these lines too" button. It names the
+  // exact held-back text the admin just read (see console/lib/redact.js).
+  async function askClaude(shareDigest) {
     if (!currentTail) return;
     showError('');
     $askBtn.disabled = true;
@@ -327,6 +329,7 @@
     if (what)         ctx.what_i_was_doing = what;
     if ($slug.value)  ctx.slug = $slug.value;
     if (Object.keys(ctx).length > 0) body.context = ctx;
+    if (shareDigest) body.share_withheld = shareDigest;
 
     let data = null;
     try {
@@ -368,6 +371,49 @@
       wrap.appendChild(hint);
     }
     $result.replaceChildren(wrap);
+    appendWithheld(data.withheld);
+  }
+
+  // Lines that were not sent because the appliance did not write them
+  // itself. Shown with secrets already removed; nothing goes out until the
+  // admin has opened the text and pressed the button under it.
+  function appendWithheld(withheld) {
+    if (!withheld || !withheld.count) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'claude-withheld';
+
+    const note = document.createElement('p');
+    note.textContent = `${withheld.count} line${withheld.count === 1 ? '' : 's'} of command or app output ` +
+      'were not sent, because they may contain client data.';
+    wrap.appendChild(note);
+
+    const review = document.createElement('button');
+    review.className = 'btn btn--ghost';
+    review.textContent = 'Review held-back lines';
+    wrap.appendChild(review);
+
+    const panel = document.createElement('div');
+    panel.hidden = true;
+    const pre = document.createElement('pre');
+    pre.className = 'logs-tail';
+    pre.textContent = withheld.text;
+    panel.appendChild(pre);
+    const warn = document.createElement('p');
+    warn.textContent = 'This is exactly what would be sent. Passwords and keys have been removed. ' +
+      'Check it for client names or figures first.';
+    panel.appendChild(warn);
+    const send = document.createElement('button');
+    send.className = 'btn';
+    send.textContent = 'Send these lines too';
+    send.addEventListener('click', () => askClaude(withheld.digest));
+    panel.appendChild(send);
+    wrap.appendChild(panel);
+
+    review.addEventListener('click', () => {
+      panel.hidden = !panel.hidden;
+      review.textContent = panel.hidden ? 'Review held-back lines' : 'Hide held-back lines';
+    });
+    $result.appendChild(wrap);
   }
 
   function renderClaudeSuccess(data) {
@@ -390,6 +436,7 @@
     wrap.appendChild(meta);
 
     $result.replaceChildren(wrap);
+    appendWithheld(data.withheld);
     $disclaimer.hidden = false;
   }
 
@@ -408,7 +455,7 @@
     $copy.textContent = ok ? 'Copied' : 'Copy failed';
     setTimeout(() => { $copy.textContent = 'Copy'; }, 1500);
   });
-  $askBtn.addEventListener('click', askClaude);
+  $askBtn.addEventListener('click', () => askClaude());
 
   loadLogList();
   loadAppSlugs();
