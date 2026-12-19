@@ -34,6 +34,7 @@ function harness(logText, { secretsThrow = false, reply } = {}) {
     ANALYZE_LOG_AUDIT_STMT: { run: (...a) => audits.push(JSON.parse(a[7])) },
     _testFetch: async (_u, o) => {
       sent.push(o.body);
+      if (reply === 'abort') return { ok: false, status: 0, error: 'This operation was aborted' };
       return { ok: true, status: 200,
                body: JSON.stringify(reply || { content: [{ type: 'text', text: 'answer' }], stop_reason: 'end_turn' }) };
     },
@@ -114,6 +115,16 @@ test('a reply that ran out of room says so', async () => {
 test('a refusal is reported plainly', async () => {
   const h = harness(MIXED, { reply: { content: [], stop_reason: 'refusal' } });
   assert.equal((await h.ask({})).code, 'refused');
+});
+
+test('a slow reply stops in time and every failure is audited', async () => {
+  const h = harness(MIXED, { reply: 'abort' });
+  assert.equal((await h.ask({})).code, 'timeout');
+  assert.equal(h.audits[0].error_code, 'timeout');
+  const r = harness(MIXED, { reply: { content: [], stop_reason: 'refusal' } });
+  await r.ask({});
+  assert.equal(r.audits[0].error_code, 'refused');
+  assert.match(SERVER.slice(START), /\}, 90_000\);/, 'stays under the 100 seconds Cloudflare allows');
 });
 
 test('answers keep their dashes and arrows', () => {

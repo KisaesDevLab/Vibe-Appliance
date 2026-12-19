@@ -2996,7 +2996,8 @@ Append to this list as phases complete. Format:
   - **Cut off.** Replies were capped at 1,024 tokens. Opus 5.5, Sonnet 5.5 and
     Haiku 5.5 think first, and thinking counts toward that cap, so answers
     stopped part-way or never arrived ("the response had no text content").
-    The cap is now 8,000 and the time limit 3 minutes. A reply that still runs
+    The cap is now 8,000. The time limit is 90 seconds, under the 100
+    seconds Cloudflare allows, and a timeout has its own message. A reply that still runs
     out of room says so, and a refusal gets its own message.
   - **Garbled.** The fetch helper replaced every non-ASCII character with `?`,
     so dashes, arrows and quotes in answers showed as `?`. It now replaces
