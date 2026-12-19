@@ -6044,12 +6044,11 @@ async function _testFetch(url, opts, timeoutMs) {
     clearTimeout(timer);
     let body = '';
     try { body = await r.text(); } catch { /* ignore */ }
-    // Strip non-printable / non-utf8-safe bytes from the body before
-    // returning. Provider error responses are meant to be JSON / plain
-    // text but a misbehaving upstream (or a partial response on
-    // network error) can include null bytes or escape sequences that
-    // mangle the JSON we send back to the browser.
-    body = body.replace(/[^\x20-\x7E\n\r\t]/g, '?');
+    // Strip control characters before returning. A misbehaving upstream
+    // (or a partial response on network error) can include null bytes or
+    // escape sequences that mangle the JSON we send back to the browser.
+    // Other characters stay: Claude's answers use dashes, arrows and quotes.
+    body = body.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '?');
     return { ok: r.ok, status: r.status, body };
   } catch (err) {
     clearTimeout(timer);
@@ -6424,8 +6423,9 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
     (applianceEnv.ANTHROPIC_MODEL || '').trim() ||
     'claude-haiku-4-5-20251001';
 
-  // Single call to Anthropic. Server-side timeout 60s — analyses take
-  // more compute than the 1-token /test/anthropic probe.
+  // Single call to Anthropic. Newer models think before they answer, and
+  // that thinking counts toward max_tokens: at 1,024 the answer was cut
+  // off or missing. 3 minutes leaves time for that thinking.
   const result = await _testFetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -6435,7 +6435,7 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
     },
     body: JSON.stringify({
       model,
-      max_tokens: 1024,
+      max_tokens: 8000,
       // Cache the static system prompt so subsequent calls within
       // ~5 min cost ~10% of the input price for this block.
       system: [
@@ -6443,7 +6443,7 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
       ],
       messages: [{ role: 'user', content: userText }],
     }),
-  }, 60_000);
+  }, 180_000);
 
   const durationMs = Date.now() - t0;
 
@@ -6491,6 +6491,7 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
   // Success — extract the assistant text from Anthropic's response.
   let analysis = '';
   let usage = null;
+  let stopReason = null;
   try {
     const parsed = JSON.parse(result.body);
     if (Array.isArray(parsed.content)) {
@@ -6501,7 +6502,26 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
         .trim();
     }
     usage = parsed.usage || null;
+    stopReason = parsed.stop_reason || null;
   } catch { /* analysis stays empty */ }
+
+  if (stopReason === 'refusal') {
+    log('warn', 'analyze-log', { log_name: logName, lines_sent: part.linesKept, ok: false,
+                                  duration_ms: durationMs, code: 'refused' });
+    return res.status(200).json({
+      ok: false, code: 'refused',
+      message: 'Claude declined to answer. Its safety filter sometimes reacts to log lines about failed sign-ins or tunnels.',
+      hint: 'Try fewer lines, or pick another model under Settings → AI.',
+    });
+  }
+  const truncated = stopReason === 'max_tokens';
+  if (!analysis && truncated) {
+    return res.status(200).json({
+      ok: false, code: 'too-long',
+      message: 'Claude ran out of room before it wrote an answer.',
+      hint: 'Try again with fewer lines, or pick a faster model under Settings → AI.',
+    });
+  }
 
   if (!analysis) {
     return res.status(200).json({
@@ -6527,6 +6547,7 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
     lines_sent: part.linesKept,
     duration_ms: durationMs,
     usage,
+    truncated,
     withheld: sharing ? null : withheld,
     withheld_shared: sharing,
   });
