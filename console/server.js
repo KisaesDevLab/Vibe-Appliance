@@ -4055,6 +4055,23 @@ function setApplianceEnv(key, value) {
   writeEnvKey(path.join(ENV_DIR, 'appliance.env'), key, value);
 }
 
+// The `-f` arguments for a compose command that touches CORE services:
+// the tracked docker-compose.yml plus the operator's untracked override,
+// when one exists. JS twin of lib/compose-files.sh::compose_files (no
+// slug) — keep the two in step; tests/compose/local-overrides.test.js
+// pins them to the same list. `docker compose` auto-loads the override
+// only when NO -f is given, so any call that passes -f must name it
+// itself or it runs against a different definition of the service than
+// bootstrap and every lib/ script do.
+function coreComposeFileArgs(dir, exists = fs.existsSync) {
+  const args = ['-f', path.join(dir, 'docker-compose.yml')];
+  for (const name of ['docker-compose.override.yml', 'docker-compose.override.yaml']) {
+    const f = path.join(dir, name);
+    if (exists(f)) { args.push('-f', f); break; }
+  }
+  return args;
+}
+
 // Allowed values for state.config.mode. Used by /network-mode/switch
 // validation and exposed for the UI to keep its radio buttons in sync.
 const NETWORK_MODES = Object.freeze(['lan', 'domain', 'tailscale']);
@@ -4607,6 +4624,14 @@ app.post('/api/v1/admin/network-mode/switch', requireAdmin, testRateLimit, globa
     // operator sees a transient blip if they're hitting an app at the
     // same instant.
     //
+    // The file list comes from coreComposeFileArgs, NOT a bare
+    // `-f docker-compose.yml`. With the bare form this recreate dropped
+    // docker-compose.override.yml, so a host that pins Caddy's ports
+    // there (a loopback or single-interface bind — the documented way to
+    // narrow exposure, docs/LOCAL_OVERRIDES.md) had them silently
+    // republished on HOST_BIND_HTTP every time an operator pressed Save
+    // on the Network page — including a save that changed nothing.
+    //
     // Tailscale serve follows the mode (lib/tailscale-serve.js): 443 in
     // tailscale mode, 8443 otherwise. Order matters. Leaving tailscale
     // mode, tailscaled must let go of 443 BEFORE Caddy is recreated on
@@ -4625,7 +4650,7 @@ app.post('/api/v1/admin/network-mode/switch', requireAdmin, testRateLimit, globa
     if (mode !== 'tailscale') await moveServe();
     const portRecreate = await new Promise((resolve) => {
       const child = trackChild(spawn('docker', [
-        'compose', '-f', path.join(APPLIANCE_DIR, 'docker-compose.yml'),
+        'compose', ...coreComposeFileArgs(APPLIANCE_DIR),
         'up', '-d', '--no-deps', 'caddy',
       ], {
         env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
@@ -7431,9 +7456,11 @@ function tryGlobalLock(action) {
 //   - 'close' releases only when headersSent — a disconnect AFTER the
 //     work completed ('finish' never fires on a destroyed socket).
 //   - a disconnect MID-work holds the lock on purpose (the script is
-//     still rewriting shared surfaces); globalLockHeld()'s 45-minute
-//     self-expiry — gated on no tracked children — is the backstop,
-//     and the 409 text tells the operator about that self-clear.
+//     still rewriting shared surfaces) until the handler ends its
+//     response, which releases it; globalLockHeld()'s 45-minute
+//     self-expiry — gated on no tracked children — is the backstop
+//     for a handler that never gets there, and the 409 text tells the
+//     operator about that self-clear.
 // The release is ownership-checked so a late event can never clear a
 // NEWER op's lock.
 function globalOp(action) {
@@ -7448,7 +7475,24 @@ function globalOp(action) {
     // ATTEMPTED its response (headersSent) — i.e. the guarded work is
     // done; a disconnect mid-work still holds, and the 45-minute
     // self-expiry is the backstop for that case.
-    res.on('close', () => { if (res.headersSent) release(); });
+    //
+    // The third case is the client that disconnects mid-work and the
+    // handler that then runs to completion. 'close' has already fired
+    // (headers not sent, so no release) and 'finish' never will, so
+    // nothing above releases: the lock sat for the full 45 minutes with
+    // nothing running. The network-mode switch hits this by itself, not
+    // through an impatient operator — it recreates Caddy, the proxy the
+    // request arrived through, which drops the connection in the middle
+    // of the handler. So note the early close, and release when the
+    // handler ends its response: that call is the handler saying the
+    // guarded work is done, which is exactly what 'finish' stands for.
+    let closedEarly = false;
+    res.on('close', () => { if (res.headersSent) release(); else closedEarly = true; });
+    const end = res.end;
+    res.end = function patchedEnd(...args) {
+      try { return end.apply(this, args); }
+      finally { if (closedEarly) release(); }
+    };
     next();
   };
 }
