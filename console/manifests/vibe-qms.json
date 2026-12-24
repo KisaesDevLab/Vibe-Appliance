@@ -112,7 +112,7 @@
   "firstLogin": {
     "type": "setup-wizard",
     "url": "/login/local",
-    "note": "A Vibe Auth sign-in opens nothing until a System administrator links it to a person. System administrators are members of the Vibe Auth group vibe-admin. The first one signs in with Vibe Auth, opens Accounts and access, adds the Managing Partner and links their account. If no such account works yet, sign in at the URL below as vibe-breakglass: its password is on this card and in /opt/vibe/CREDENTIALS.txt. That account can only manage access. The Managing Partner then signs in and sets up the firm. Domain mode only: there is no LAN port."
+    "note": "A Vibe Auth sign-in opens nothing until a System administrator links it to a person. System administrators are members of the Vibe Auth group vibe-admin. The first one signs in with Vibe Auth, opens Accounts and access, adds the Managing Partner and links their account. If no such account works yet, sign in at the URL below as vibe-breakglass: its password is on this card and in /opt/vibe/CREDENTIALS.txt. That account can only manage access. If records will be moved from the design model, do that before adding anyone: the import needs an app with no people. The Managing Partner then signs in and sets up the firm. Domain mode only: there is no LAN port."
   },
 
   "health": "/health"
