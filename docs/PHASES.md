@@ -3033,3 +3033,15 @@ Append to this list as phases complete. Format:
     new tests fail on the previous code. The MyBooks env was rendered for
     real in domain (both routing layouts) and LAN mode. Not yet run as a
     full enable on a host: the worker has not been started from this overlay.
+- **2026-12-18 — Ask Claude answers were cut off or garbled (fix).**
+  - **Cut off.** Replies were capped at 1,024 tokens. Opus 5.5, Sonnet 5.5 and
+    Haiku 5.5 think first, and thinking counts toward that cap, so answers
+    stopped part-way or never arrived ("the response had no text content").
+    The cap is now 8,000. The time limit is 90 seconds, under the 100
+    seconds Cloudflare allows, and a timeout has its own message. A reply that still runs
+    out of room says so, and a refusal gets its own message.
+  - **Garbled.** The fetch helper replaced every non-ASCII character with `?`,
+    so dashes, arrows and quotes in answers showed as `?`. It now replaces
+    only control characters.
+  - **Verified.** `tests/console/analyze-log.test.js` with a stand-in for
+    Anthropic. Not verified against the real API.
