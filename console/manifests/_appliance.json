@@ -431,7 +431,7 @@
         "tier":         1,
         "category":     "AI",
         "label":        "Anthropic API key",
-        "helpText":     "Powers the 'Ask Claude' button on the Logs page (admin → Logs). Logs sent to Anthropic may include hostnames, IPs, container names, and configuration details. Passwords and keys are removed first, and output from your apps is sent only if you review it and choose to. Set this only if you'd be willing to share those details with a vendor support team. Get a key at https://console.anthropic.com/settings/keys.",
+        "helpText":     "Powers the support chat on the admin page and the 'Ask Claude' button on the Logs page (admin → Logs). Status and logs sent to Anthropic may include hostnames, IPs, container names, and configuration details. Passwords and keys are removed first, and output from your apps is sent only if you review it and choose to. Set this only if you'd be willing to share those details with a vendor support team. Get a key at https://console.anthropic.com/settings/keys.",
         "input":        "password",
         "appliance":    "shared",
         "validate":     "anthropic-api-key",
@@ -455,6 +455,26 @@
           { "value": "claude-haiku-4-5-20251001", "label": "Haiku 4.5  — fastest, cheapest (default)" },
           { "value": "claude-sonnet-4-6",         "label": "Sonnet 4.6 — balanced"                    },
           { "value": "claude-opus-4-7",           "label": "Opus 4.7   — deepest, slowest, costliest" }
+        ]
+      }
+    },
+    {
+      "name":  "ADMIN_CHAT_MODEL",
+      "value": "claude-opus-5-5",
+      "doc":   "Anthropic model used by the support chat on the admin page. Separate from ANTHROPIC_MODEL on purpose: vibe-tx-converter inherits that key, so changing it for the chat would change another app's model and cost. The chat takes several steps per question, so it gains more from a stronger model than Ask Claude does. Read when a chat starts.",
+      "ui": {
+        "tier":      1,
+        "category":  "AI",
+        "label":     "Support chat model",
+        "helpText":  "The Claude model behind the Support chat button on the admin page. Opus finds the cause of tangled problems most reliably; Sonnet costs half as much; Haiku is the cheapest and suits simple questions. Takes effect on the next new chat.",
+        "input":     "dropdown",
+        "appliance": "shared",
+        "validate":  "enum",
+        "dynamic":   "anthropic-models",
+        "options": [
+          { "value": "claude-opus-5-5",           "label": "Opus 5.5   — best at diagnosis (default)" },
+          { "value": "claude-sonnet-5-5",         "label": "Sonnet 5.5 — half the price"              },
+          { "value": "claude-haiku-5-5",          "label": "Haiku 5.5  — cheapest, for simple questions" }
         ]
       }
     },

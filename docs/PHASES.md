@@ -3045,3 +3045,26 @@ Append to this list as phases complete. Format:
     only control characters.
   - **Verified.** `tests/console/analyze-log.test.js` with a stand-in for
     Anthropic. Not verified against the real API.
+- **2026-12-16 — Phase 10A: read-only admin chat (feat).** Design:
+  `docs/addenda/admin-chat.md`.
+  - **What it does.** A **Support chat** drawer on the admin page. Claude reads
+    status, the app list, doctor, filtered logs, network status and recent
+    setting changes, then explains the fault. No tool changes anything.
+  - **Code.** `console/lib/admin-chat.js` (loop, limits, errors),
+    `admin-chat-tools.js` (six read-only tools), `ui/static/admin-chat.js`
+    (drawer). The reply renderer moved to `ui/static/safe-markdown.js`, shared
+    with the Logs page. New dependency: `@anthropic-ai/sdk`.
+  - **What leaves the box.** Everything goes through `console/lib/redact.js`.
+    Held-back lines are sent only from a review card. The first use shows a
+    notice, and the server refuses questions until it is accepted.
+  - **Setting.** `ADMIN_CHAT_MODEL`, default Opus 5.5. `ANTHROPIC_MODEL` is
+    unchanged because `vibe-tx-converter` inherits it.
+  - **Doctor.** Runs from the page and the chat now share one run in progress.
+  - **Next.** 10B, proposed actions, starts only after the criteria in
+    addendum §10 pass on a fresh host with a real key.
+  - **Verified.** Console suite in node:24-bookworm: 740 pass, 0 fail, 1
+    skipped. The built console image was driven in a browser against a fake
+    Anthropic server and live Docker data: notice, answer, review and share,
+    reload, rejected key, phone width, model setting saved from the API.
+  - **Not verified.** A real Anthropic key and a fresh Ubuntu host. Addendum
+    §10 needs both before 10A is closed.
