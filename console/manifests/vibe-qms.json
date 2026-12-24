@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 1,
+  "slug": "vibe-qms",
+  "displayName": "Vibe QMS",
+  "_doc": "Source of truth: appliance/ in the Vibe-QMS repo. One container and a one-time migration.",
+  "description": "Your firm's system of quality management: CPE, sign-offs, inspections, findings and the annual evaluation.",
+  "image": {
+    "server": "ghcr.io/kisaesdevlab/vibe-qms",
+    "defaultTag": "latest"
+  },
+  "subdomain": "qms",
+  "ports": { "server": 8250 },
+  "rootServedOnly": true,
+  "requires": ["identity"],
+  "requiredApps": ["vibe-auth"],
+  "sso": {
+    "capable": true,
+    "redirectPaths": ["/auth/oidc/callback"],
+    "logoutPaths": ["/auth/oidc/backchannel"],
+    "edgeGate": false,
+    "internalUrl": "http://vibe-qms:8250",
+    "breakglassService": "vibe-qms",
+    "breakglassIdentifier": "vibe-breakglass",
+    "breakglassCommand": ["node", "server/dist/auth-cli.mjs", "breakglass", "ensure", "--json"],
+    "recreate": ["vibe-qms"],
+    "minBroker": "1.0.20"
+  },
+  "routing": {
+    "default_upstream": "vibe-qms:8250",
+    "clientIpHeader": "CF-Connecting-IP",
+    "logSkip": { "paths": ["/api/concerns"] },
+    "matchers": []
+  },
+  "depends": ["postgres"],
+  "database": {
+    "name": "vibe_qms",
+    "user": "vibeqms",
+    "appUser": "vibeqms_app"
+  },
+  "migrations": { "command": ["node", "server/dist/migrate.mjs"] },
+  "env": {
+    "required": [
+      { "name": "NODE_ENV", "from": "static:production" },
+      {
+        "name": "DATABASE_URL",
+        "from": "database-url",
+        "secret": true,
+        "doc": "The database's owner. Only the one-time migration uses it; the overlay blanks it for the app."
+      },
+      {
+        "name": "APP_DATABASE_URL",
+        "secret": true,
+        "doc": "The restricted role the app runs as (database.appUser)."
+      },
+      {
+        "name": "PUBLIC_URL",
+        "from": "subdomain-url",
+        "doc": "Sign-in returns here, and emails link here."
+      },
+      {
+        "name": "ALLOWED_ORIGIN",
+        "from": "subdomain-url",
+        "doc": "Not read by the app: lib/identity.sh registers the app with Vibe Auth at this address."
+      },
+      {
+        "name": "TRUST_CF_CONNECTING_IP",
+        "from": "static:true",
+        "doc": "Safe only because Caddy sets that header itself here and the app has no emergency port."
+      },
+      {
+        "name": "FILES_DIR",
+        "from": "static:/data/files"
+      },
+      {
+        "name": "CONCERN_KEY",
+        "from": "generated:base64-32bytes",
+        "secret": true,
+        "doc": "Encrypts concerns people raise. Back it up with the database: without it, nobody can read them again."
+      }
+    ],
+    "optional": [
+      {
+        "name": "VIBE_APP_SUBDOMAIN",
+        "doc": "Operator override for this app's subdomain label. Empty = the manifest default (qms).",
+        "ui": {
+          "tier": 1,
+          "category": "Network",
+          "label": "Subdomain",
+          "helpText": "The <subdomain> in <subdomain>.<your-domain>. Leave blank for qms. Links in emails already sent use the old address.",
+          "input": "text",
+          "appliance": "per-app",
+          "validate": "regex:^([a-z0-9][a-z0-9-]*)?$",
+          "postSaveJob": "routing-reconcile"
+        }
+      },
+      {
+        "name": "ANTHROPIC_API_KEY",
+        "secret": true,
+        "doc": "This app's own Claude key, never the shared one, so its use and cost stay separate. Blank turns AI off; everything else works. A partner also sets a monthly limit in the app.",
+        "ui": {
+          "tier": 1,
+          "category": "AI",
+          "label": "Claude API key for Vibe QMS",
+          "helpText": "Optional. Use a key made only for this app. The key set under Settings, AI is not used here.",
+          "input": "password",
+          "appliance": "per-app",
+          "validate": "anthropic-api-key"
+        }
+      }
+    ]
+  },
+  "firstLogin": {
+    "type": "setup-wizard",
+    "url": "/login/local",
+    "note": "A Vibe Auth sign-in opens nothing until a System administrator links it to a person. System administrators are members of the Vibe Auth group vibe-admin. The first one signs in with Vibe Auth, opens Accounts and access, adds the Managing Partner and links their account. If no such account works yet, sign in at the URL below as vibe-breakglass: its password is on this card and in /opt/vibe/CREDENTIALS.txt. That account can only manage access. The Managing Partner then signs in and sets up the firm. Domain mode only: there is no LAN port."
+  },
+
+  "health": "/health"
+}
