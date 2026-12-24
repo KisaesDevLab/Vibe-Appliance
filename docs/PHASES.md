@@ -387,6 +387,21 @@ Cover the full verification matrix from the original design plan: settings save 
 
 ---
 
+## Phase 10 — Admin chat
+
+**Goal.** A support chat on the admin page that diagnoses problems from live status and logs, and proposes enable, disable and update check for the admin to approve. Full design: `docs/addenda/admin-chat.md`.
+
+**Deliverables.**
+
+- **10A, read-only chat:** read tools, redaction filter, `ADMIN_CHAT_MODEL` setting, chat drawer, limits and audit rows.
+- **10B, proposed actions:** proposal cards for enable, disable and update check, run through the existing endpoints.
+
+**Success criteria.** Addendum §10. The owner chose on 2026-12-16 to build 10B before 10A had been tested on a real host; `docs/ADMIN_CHAT_TEST.md` covers both. Both ship in the first release.
+
+**Test target.** Fresh Ubuntu 24.04 host with a real Anthropic API key. Steps: `docs/ADMIN_CHAT_TEST.md`.
+
+---
+
 ## Phase completion log
 
 Append to this list as phases complete. Format:
@@ -2955,6 +2970,133 @@ Append to this list as phases complete. Format:
     fresh-host test for a first-time contractor.
   - **Not verified.** No real Sentinel image or real broker: stand-ins only.
     Sentinel's break-glass command has never run in a built image.
+- **2026-12-16 — Ask Claude sends filtered logs; enable and disable get their
+  own log files (fix).**
+  - **The problem.** "Ask Claude" on the Logs page sent the raw log tail.
+    When an app fails, the scripts copy its last 50 container log lines into
+    the same file, so client data and any secret an app printed could reach
+    Anthropic.
+  - **Filter.** New `console/lib/redact.js`. Only lines the appliance wrote
+    itself are sent. Secrets are removed by value (every env file plus the
+    console's environment) and by pattern. If the env files cannot be read,
+    nothing is sent.
+  - **Review.** The Logs page says how many lines were held back, shows them
+    with secrets removed, and sends them only when the admin presses **Send
+    these lines too**. The button carries a digest, so lines that arrived
+    after the review are never included. The audit row records the count and
+    whether they were shared.
+  - **Log files.** `enable-app.sh` and `disable-app.sh`, run as scripts, now
+    write `enable-app.log` and `disable-app.log`. Both names were on the Logs
+    page list, but the entries went to `bootstrap.log`. Under bootstrap they
+    still go to `bootstrap.log`.
+  - The filter is shared with the planned admin chat.
+  - **Verified.** Console suite in node:24-bookworm: 720 pass, 0 fail, 1
+    skipped. Not run on a real host or against the live Anthropic API.
+- **2026-12-23 — Vibe MyBooks keeps an adopted encryption key, runs its
+  worker and knows its public URL; two console faults on the Network page
+  (fix).** Found moving a standalone production MyBooks into an appliance on
+  the same host.
+  - **Encryption key.** The env template set `PLAID_ENCRYPTION_KEY` from the
+    shared `ENCRYPTION_KEY` on every render. MyBooks wraps Plaid tokens,
+    two-factor secrets and OAuth refresh tokens with it. A firm that set the
+    key an existing database was written with had it replaced by the next
+    enable, bootstrap or routing change. It is now `generated:hex32`: created
+    once, then read back from the env file. An existing install keeps the
+    value its file already holds.
+  - **Worker.** The overlay ran api and web only, with `EXPECT_WORKER=false`
+    so `/health` stayed green. Statement parsing, report packs, Plaid sync
+    and reminder email were queued and never run. `vibe-mybooks-worker` is
+    added (same image as the api, started after a healthy api) and
+    `EXPECT_WORKER` is `true`. The web tier depends on it, which is what puts
+    it in the set `compose up` starts.
+  - **/data.** `/data` itself is mounted, not only `uploads` and `backups`.
+    The recovery-key file, `.sentinel` and `.host-id` live at its root and
+    were lost on every recreate.
+  - **PUBLIC_URL.** Never rendered, so it defaulted to
+    `http://localhost:5173`. Now `@STAFF_APP_URL@` (origin plus path prefix).
+    On an existing install the refresh cookie's Path changes from `/` to
+    `/mybooks`, so staff sign in once more after the update. A `PUBLIC_URL`
+    an operator added by hand is replaced by the rendered one.
+  - **Console: override ignored.** Save on the Network page recreated Caddy
+    with a bare `-f docker-compose.yml`, dropping
+    `docker-compose.override.yml`. A host that pinned Caddy's ports there had
+    80/443 republished on every interface, also by a save that changed
+    nothing. The call now uses `coreComposeFileArgs`, the twin of
+    `lib/compose-files.sh`.
+  - **Console: lock left behind.** The same save recreates the proxy its own
+    request came through, so the connection drops mid-handler. `globalOp`
+    released on `finish` or on a `close` after headers; this case is neither,
+    and every app action was refused for 45 minutes with nothing running. The
+    lock is now also released when the handler ends its response after an
+    early close.
+  - **Verified.** Console suite on Node 24: 737 pass, 0 fail, 1 skipped; the
+    new tests fail on the previous code. The MyBooks env was rendered for
+    real in domain (both routing layouts) and LAN mode. Not yet run as a
+    full enable on a host: the worker has not been started from this overlay.
+- **2026-12-18 — Ask Claude answers were cut off or garbled (fix).**
+  - **Cut off.** Replies were capped at 1,024 tokens. Opus 5.5, Sonnet 5.5 and
+    Haiku 5.5 think first, and thinking counts toward that cap, so answers
+    stopped part-way or never arrived ("the response had no text content").
+    The cap is now 8,000. The time limit is 90 seconds, under the 100
+    seconds Cloudflare allows, and a timeout has its own message. A reply that still runs
+    out of room says so, and a refusal gets its own message.
+  - **Garbled.** The fetch helper replaced every non-ASCII character with `?`,
+    so dashes, arrows and quotes in answers showed as `?`. It now replaces
+    only control characters.
+  - **Verified.** `tests/console/analyze-log.test.js` with a stand-in for
+    Anthropic. Not verified against the real API.
+- **2026-12-16 — Phase 10A: read-only admin chat (feat).** Design:
+  `docs/addenda/admin-chat.md`.
+  - **What it does.** A **Support chat** drawer on the admin page. Claude reads
+    status, the app list, doctor, filtered logs, network status and recent
+    setting changes, then explains the fault. No tool changes anything.
+  - **Code.** `console/lib/admin-chat.js` (loop, limits, errors),
+    `admin-chat-tools.js` (six read-only tools), `ui/static/admin-chat.js`
+    (drawer). The reply renderer moved to `ui/static/safe-markdown.js`, shared
+    with the Logs page. New dependency: `@anthropic-ai/sdk`.
+  - **What leaves the box.** Everything goes through `console/lib/redact.js`.
+    Held-back lines are sent only from a review card. The first use shows a
+    notice, and the server refuses questions until it is accepted.
+  - **Setting.** `ADMIN_CHAT_MODEL`, default Opus 5.5. `ANTHROPIC_MODEL` is
+    unchanged because `vibe-tx-converter` inherits it.
+  - **Doctor.** Runs from the page and the chat now share one run in progress.
+  - **Next.** 10B, proposed actions, starts only after the criteria in
+    addendum §10 pass on a fresh host with a real key.
+  - **Verified.** Console suite in node:24-bookworm: 740 pass, 0 fail, 1
+    skipped. The built console image was driven in a browser against a fake
+    Anthropic server and live Docker data: notice, answer, review and share,
+    reload, rejected key, phone width, model setting saved from the API.
+  - **Not verified.** A real Anthropic key and a fresh Ubuntu host. Addendum
+    §10 needs both before 10A is closed.
+- **2026-12-16 — Phase 10B: proposed actions in the admin chat (feat).**
+  Built before 10A was tested on a real host, at the owner's choice.
+  - **What it does.** Claude can put a card in the chat to turn an app on or
+    off, or to check for updates. Nothing runs until the admin presses its
+    button. The browser then calls the same endpoint as the normal button, so
+    the locks, rate limit and standby refusal apply.
+  - **Code.** `console/lib/admin-chat-actions.js`. The server words the card
+    and reads the outcome from `state.json`, then sends it to Claude.
+  - **Limits.** Cards work once and expire after 10 minutes. Sentinel modules
+    cannot be proposed.
+  - **Verified.** Console suite in node:24-bookworm: 754 pass, 0 fail, 1
+    skipped. Cards driven in a browser: on, off with a reload midway, a
+    failure, a busy lock, dismiss. No endpoint was called before a click.
+  - **Not verified.** The browser run used stand-ins for the enable, disable
+    and update scripts and for Anthropic. `docs/ADMIN_CHAT_TEST.md` covers the
+    real ones, for 10A and 10B.
+- **2026-12-16 — Admin chat: image cleanup, backup and standby status (feat).**
+  Added to Phase 10B at the owner's request.
+  - **Card.** Delete unused Docker images, through the same endpoint as the
+    button under Configuration. The space freed is read from
+    `prune-images.log`.
+  - **Read tools.** `get_backup_status` (Vibe Backup and Duplicati) and
+    `get_standby_status`. Error text is held back for review, because it can
+    quote client data.
+  - **Verified.** Driven in a browser against the published Vibe Backup image,
+    the Standby service from this repo and the real `prune-images.sh` with a
+    stub `docker`. Both services were freshly installed and not set up.
+  - **Not verified.** A configured backup, a paired standby, or a Duplicati
+    with jobs.
 - **2026-12-10 — Sentinel follows Vibe Auth address changes (Q-A9).**
   - In the console container, `identity.sh register-all` and `rebase` queue
     a `sentinel-identity register` host action per installed Sentinel unit

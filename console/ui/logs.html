@@ -82,80 +82,14 @@
       min-height: 3rem;
       resize: vertical;
     }
-    .claude-spinner {
-      display: inline-block;
-      width: 0.85em;
-      height: 0.85em;
-      border: 2px solid #e0d8c8;
-      border-top-color: #b8722e;
-      border-radius: 50%;
-      animation: claude-spin 0.8s linear infinite;
-      vertical-align: -0.1em;
-      margin-right: 0.4rem;
-    }
-    @keyframes claude-spin {
-      to { transform: rotate(360deg); }
-    }
-    .claude-result {
+    .claude-withheld {
       margin-top: 1rem;
-      padding: 0.75rem 1rem;
-      background: #fff;
-      border: 1px solid #e0d8c8;
-      border-radius: 6px;
-    }
-    .claude-result h3 {
-      margin: 0 0 0.5rem;
-      font-size: 0.95em;
-      color: #6b4423;
-    }
-    .claude-result p {
-      margin: 0 0 0.6rem;
-      line-height: 1.5;
-    }
-    .claude-result code {
-      background: #f4ebd9;
-      padding: 0.05em 0.3em;
+      padding: 0.75rem;
+      border: 1px solid #d8c9b4;
       border-radius: 3px;
-      font-size: 0.92em;
     }
-    .claude-result pre.code-block {
-      position: relative;
-      background: #1c1814;
-      color: #e8e0d0;
-      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-      font-size: 0.85em;
-      line-height: 1.45;
-      padding: 0.75rem 0.75rem 0.75rem 0.75rem;
-      border-radius: 6px;
-      overflow-x: auto;
-      margin: 0.5rem 0;
-    }
-    /* Reset inline-code styling for code inside fenced blocks. Without
-       this the inner <code> picks up the light beige background from the
-       inline rule above and inherits the light text color from the dark
-       pre — net effect light text on light bg, code invisible. */
-    .claude-result pre.code-block code {
-      background: transparent;
-      color: inherit;
-      padding: 0;
-      font-size: inherit;
-      border-radius: 0;
-    }
-    .claude-result pre.code-block .copy-btn {
-      position: absolute;
-      top: 0.4rem;
-      right: 0.4rem;
-      padding: 0.15rem 0.5rem;
-      font-size: 0.8em;
-      background: #3a322a;
-      color: #e8e0d0;
-      border: 1px solid #5a4f42;
-      border-radius: 3px;
-      cursor: pointer;
-    }
-    .claude-result pre.code-block .copy-btn:hover {
-      background: #4a4034;
-    }
+    .claude-withheld p { margin: 0 0 0.5rem; }
+    .claude-withheld .logs-tail { max-height: 20rem; margin: 0.75rem 0; }
     .claude-meta {
       margin-top: 0.5rem;
       font-size: 0.8em;
@@ -211,7 +145,9 @@
     <section class="claude-panel" id="claude-panel">
       <h2>Ask Claude for a fix suggestion</h2>
       <p class="muted" style="margin: 0 0 0.5rem;">
-        Sends the tail above plus the optional context below to Anthropic.
+        Sends the appliance's own entries from this log, plus the optional
+        context below, to Anthropic. Passwords and keys are removed. Output from
+        commands and apps is held back until you review it and choose to send it.
         Requires an Anthropic API key in <a href="/admin/settings">Settings → AI</a>.
       </p>
 
@@ -250,6 +186,7 @@
     </footer>
   </main>
 
+  <script src="/static/safe-markdown.js"></script>
   <script src="/static/logs.js"></script>
 </body>
 </html>

@@ -23,6 +23,11 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   _self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   APPLIANCE_DIR="${APPLIANCE_DIR:-$(cd "${_self_dir}/.." && pwd)}"
   export APPLIANCE_DIR
+  # Own log file, so an app's failure is not buried in bootstrap.log. Only a
+  # default: a caller that exports VIBE_LOG_FILE (bootstrap.sh) keeps its own.
+  # Not exported, so scripts started from here still use their own logs.
+  VIBE_LOG_FILE="${VIBE_LOG_FILE:-${VIBE_LOG_DIR:-${VIBE_DIR}/logs}/disable-app.log}"
+  VIBE_LOG_PHASE="${VIBE_LOG_PHASE:-disable-app}"
   # shellcheck source=/dev/null
   for _f in log.sh compose-files.sh state.sh render-caddyfile.sh render-haproxy.sh; do
     . "${_self_dir}/${_f}"

@@ -96,3 +96,46 @@ test('.yml wins over .yaml so a stray second file cannot double-apply', () => {
   assert.deepEqual(r,
     ['docker-compose.yml', 'docker-compose.override.yml', 'apps/vibe-tb.yml']);
 });
+
+// --- the console's twin ------------------------------------------------
+//
+// console/server.js builds its own `-f` list for the one core-service
+// compose call it makes (recreating Caddy after a Network save). It used a
+// bare `-f docker-compose.yml`, so pressing Save on the Network page
+// recreated Caddy WITHOUT the override: a host that had pinned Caddy to
+// loopback in docker-compose.override.yml got 80/443 republished on every
+// interface, with nothing in the UI or the log to say so.
+
+function consoleCoreArgs() {
+  const src = fs.readFileSync(path.join(REPO, 'console', 'server.js'), 'utf8');
+  const start = src.indexOf('function coreComposeFileArgs(');
+  assert.ok(start >= 0, 'coreComposeFileArgs is defined in console/server.js');
+  const end = src.indexOf('\n}\n', start) + 3;
+  return { src, fn: new Function('path', 'fs', `${src.slice(start, end)}; return coreComposeFileArgs;`)(path, fs) };
+}
+
+test('the console resolves the same core file list as lib/compose-files.sh', () => {
+  const { fn } = consoleCoreArgs();
+  const cases = [
+    [],
+    ['docker-compose.override.yml'],
+    ['docker-compose.override.yaml'],
+    ['docker-compose.override.yml', 'docker-compose.override.yaml'],
+  ];
+  for (const present of cases) {
+    const dir = '/opt/vibe/appliance';
+    const exists = (f) => present.includes(path.basename(f));
+    const got = fn(dir, exists).filter((x) => x !== '-f').map((f) => path.basename(f));
+    assert.deepEqual(got, resolve(present), `override files present: ${JSON.stringify(present)}`);
+  }
+});
+
+test('no console compose call names docker-compose.yml without the override', () => {
+  const { src } = consoleCoreArgs();
+  // Every `-f <core compose file>` must come from the helper. A new call
+  // site that hard-codes the path reintroduces the bug for that command.
+  const bare = [...src.matchAll(/'-f',\s*path\.join\(\s*APPLIANCE_DIR\s*,\s*'docker-compose\.yml'\s*\)/g)];
+  assert.equal(bare.length, 0, 'use coreComposeFileArgs(APPLIANCE_DIR) instead of a bare -f docker-compose.yml');
+  assert.match(src, /'compose',\s*\.\.\.coreComposeFileArgs\(APPLIANCE_DIR\),\s*'up', '-d', '--no-deps', 'caddy'/,
+    'the Caddy recreate after a Network save passes the override');
+});

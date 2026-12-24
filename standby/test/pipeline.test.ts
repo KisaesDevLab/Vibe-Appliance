@@ -192,6 +192,74 @@ test("a corrupted restore fails verification and keeps the previous copy", { ski
   assert.equal(run!.step, "verify-databases");
 });
 
+// One byte changed, size kept, the file replaced rather than written through
+// (a hard link to it in mirror.prev must keep the old bytes).
+function flipByte(file: string, at = 0.5): void {
+  const b = readFileSync(file);
+  const i = Math.floor(b.length * at);
+  b[i] = b[i]! ^ 0xff;
+  rmSync(file);
+  writeFileSync(file, b);
+}
+const mirrorDump = (w: World) => join(w.standby.paths.mirror, w.standby.paths.stage, "db", `${dbOf(w)}.dump`);
+
+async function twoNights(w: World): Promise<void> {
+  await w.capture();
+  assert.equal((await w.sync()).status, "ok");
+  await w.primary.pg.sql(dbOf(w), "INSERT INTO entries (note) VALUES ('night two')");
+  await w.capture();
+}
+
+test("seal mismatch: a file damaged on this box is downloaded again, and the sync goes on with a caution", { skip }, async () => {
+  const w = await world();
+  await twoNights(w);
+  const out = await w.sync({ onStep: (s) => { if (s === "verify-files") flipByte(mirrorDump(w)); } });
+  assert.equal(out.status, "ok", JSON.stringify(out));
+  assert.ok((out as { versionIssues: string[] }).versionIssues.some((v) => /damaged on this box after it was downloaded/.test(v)));
+  assert.equal(await w.rows(), 101);
+});
+
+test("seal mismatch: the same wrong bytes twice blame the primary's copy and keep the previous one", { skip }, async () => {
+  const w = await world();
+  await twoNights(w);
+  const backend = (w.ro as FakeRepository).backend;
+  const bytes = backend.snapshots[0]!.files.get(join(w.primary.paths.stage, "db", `${dbOf(w)}.dump`))!;
+  const i = Math.floor(bytes.length / 2);
+  bytes[i] = bytes[i]! ^ 0xff;
+  for (let i = 0; i < 2; i++) {
+    const out = await w.sync();
+    assert.equal(out.status, "failed");
+    const error = (out as { error: string }).error;
+    assert.match(error, /second download gave the same bytes/);
+    assert.match(error, /Send a copy now/);
+    assert.ok(error.includes(join("db", `${dbOf(w)}.dump`)), error);
+  }
+  assert.equal(await w.rows(), 100, "previous verified copy still live");
+  assert.equal(w.standby.store.recentSyncRuns(1)[0]!.step, "verify-files");
+});
+
+test("seal mismatch: two different wrong downloads blame this box's disk", { skip }, async () => {
+  const w = await world();
+  await twoNights(w);
+  const inner = w.ro;
+  const flaky = new Proxy(inner, {
+    get(t, k) {
+      if (k === "restore") {
+        return async (id: string, target: string, opts?: { include?: string[] }) => {
+          await t.restore(id, target, opts);
+          if (opts?.include?.length) flipByte(mirrorDump(w), 0.25);
+        };
+      }
+      const v = (t as unknown as Record<string | symbol, unknown>)[k];
+      return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+    },
+  });
+  const out = await w.sync({ repo: flaky, onStep: (s) => { if (s === "verify-files") flipByte(mirrorDump(w)); } });
+  assert.equal(out.status, "failed");
+  assert.match((out as { error: string }).error, /came back different on each of two downloads/);
+  assert.equal(await w.rows(), 100);
+});
+
 test("version mirror: an unpullable image degrades the result but the data still syncs", { skip }, async () => {
   const w = await world();
   w.standby.box.unpullable.add("vibe-tb");

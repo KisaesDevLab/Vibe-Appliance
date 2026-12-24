@@ -900,6 +900,42 @@ the box.
 
 ---
 
+## Support chat
+
+The **Support chat** button on the admin page looks at this appliance's status and logs and explains what is wrong. It can also offer to turn an app on or off, check for updates or delete unused app images, but nothing happens until you press the button on its card. It needs an Anthropic API key and internet access, so when it is unavailable, use **Run doctor** or this guide.
+
+### It says "The chat needs an Anthropic API key"
+
+Open **Configuration → AI**, paste a key, press **Save**, then **Test connection**. Keys come from https://console.anthropic.com/settings/keys, and your firm pays for the use.
+
+### It says "Could not reach api.anthropic.com"
+
+Cause: no internet access, a firewall, or DNS not resolving.
+
+```bash
+curl -v https://api.anthropic.com/v1/messages
+sudo bash /opt/vibe/appliance/doctor.sh
+```
+
+Any reply from the first command, even an error about the request, means the connection works. Ask again.
+
+### It says "Nothing was sent: the appliance could not read its own settings files"
+
+The chat removes passwords by looking them up first, and sends nothing when it cannot.
+
+```bash
+sudo ls -l /opt/vibe/env
+sudo bash /opt/vibe/appliance/bootstrap.sh
+```
+
+The folder should hold `shared.env` and `appliance.env`. Re-running bootstrap is safe and restores missing files.
+
+### It says "This chat is gone"
+
+Chats are kept in memory only. They are lost when the console restarts and after two idle hours. Start a new one.
+
+---
+
 ## "Everything is broken; what do I do?"
 
 ```
