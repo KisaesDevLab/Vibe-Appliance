@@ -3012,6 +3012,17 @@ Append to this list as phases complete. Format:
   - The filter is shared with the planned admin chat.
   - **Verified.** Console suite in node:24-bookworm: 720 pass, 0 fail, 1
     skipped. Not run on a real host or against the live Anthropic API.
+- **2026-12-24 — A database rollback keeps the database's owner (fix).**
+  `update.sh`, both for `--rollback --with-db` and the automatic rollback of
+  a failed update, recreated the database owned by the superuser and open to
+  every role. Until the next enable the app's own role could not create a
+  table, so the next update failed if its migrations did, and other apps'
+  roles could connect (they still could not read the tables). It now sets the
+  owner and the right to connect as `lib/db-bootstrap.sh` does.
+  - **Verified.** `tests/enable/restore-owner.test.js`; full console suite in
+    node:24-bookworm: 791 pass, 1 skipped; the dump and restore functions
+    against postgres:16-alpine, with and without the change.
+  - **Not verified.** A rollback on an Ubuntu host.
 - **2026-12-23 — Vibe MyBooks keeps an adopted encryption key, runs its
   worker and knows its public URL; two console faults on the Network page
   (fix).** Found moving a standalone production MyBooks into an appliance on
