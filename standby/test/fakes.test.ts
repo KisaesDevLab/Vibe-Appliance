@@ -35,6 +35,19 @@ test("fake repository: backup with excludes, list newest first, read, restore, p
   assert.deepEqual((await repo.listSnapshots()).map((s) => s.id), ["s2"]);
 });
 
+test("fake repository: an include restore writes only that file and deletes nothing", async () => {
+  const repo = new FakeRepository();
+  await repo.init();
+  const d1 = stage({ "db/a.dump": "A", "db/b.dump": "B" });
+  await repo.backup(req("s1", d1));
+  const out = mkdtempSync(join(tmpdir(), "vs-out-"));
+  writeFileSync(join(out, "keep.txt"), "mine");
+  await repo.restore("s1", out, { include: [join(d1, "db/a.dump")] });
+  assert.equal(readFileSync(join(out, d1, "db/a.dump"), "utf8"), "A");
+  assert.ok(!existsSync(join(out, d1, "db/b.dump")));
+  assert.ok(existsSync(join(out, "keep.txt")), "an include restore must not delete");
+});
+
 test("invariant 3 groundwork: a read-only view can read but every write is refused", async () => {
   const backend = new FakeRepositoryBackend();
   const primary = new FakeRepository("read-write", backend);

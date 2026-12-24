@@ -4,6 +4,9 @@
 # nginx config has `proxy_pass http://api:3001` and refuses to start
 # if `api` doesn't resolve. Per-app private network gives the api
 # tier an `api` alias without collision.
+#
+# Three services: api, worker, web. The worker has no route of its own;
+# the web tier depends on it so `compose up <routed services>` starts it.
 
 name: vibe
 
@@ -22,6 +25,16 @@ services:
       # `compose down/up`, etc.). Without these, the api's UPLOAD_DIR
       # (/data/uploads) and per-app backups live in the container's
       # ephemeral fs and disappear on every update.
+      #
+      # /data itself is mounted too, not only the two subdirectories.
+      # MyBooks keeps its installation identity at the root of /data:
+      # .env.recovery (the recovery-key file), .sentinel, .host-id and
+      # config/*. On the container layer those were destroyed by every
+      # recreate, and enable-app always --force-recreates, so each
+      # update or re-enable invalidated the recovery key the operator had
+      # printed. Docker mounts by target depth, so the two nested binds
+      # still land on top of this one.
+      - /opt/vibe/data/apps/vibe-mybooks/data:/data
       - /opt/vibe/data/apps/vibe-mybooks/uploads:/data/uploads
       - /opt/vibe/data/apps/vibe-mybooks/backups:/data/backups
     networks:
@@ -50,6 +63,54 @@ services:
       retries: 20
       start_period: 120s
 
+  vibe-mybooks-worker:
+    # Background jobs: bank-statement parsing, report packs, Plaid sync,
+    # scheduled reminder and digest email. Same image as the api (the
+    # worker entrypoint is baked into it); only the command differs.
+    #
+    # This service was missing, with EXPECT_WORKER=false in the env
+    # template to keep /health green without it. The api accepted the
+    # work and queued it; nothing ever ran it.
+    #
+    # It waits for a HEALTHY api, not just a started one: the api applies
+    # migrations on boot (MIGRATIONS_AUTO=true) and the worker must not
+    # start against a half-migrated schema.
+    image: ghcr.io/kisaesdevlab/vibe-mybooks-api:${APP_TAG:-latest}
+    container_name: vibe-mybooks-worker
+    restart: unless-stopped
+    init: true
+    command: ["npx", "tsx", "packages/worker/src/index.ts"]
+    env_file:
+      - /opt/vibe/env/shared.env
+      - /opt/vibe/env/appliance.env
+      - /opt/vibe/env/vibe-mybooks.env
+    volumes:
+      # The same three mounts as the api: the worker writes parsed
+      # statement images and generated packs under /data/uploads, and
+      # scheduled backups under /data/backups.
+      - /opt/vibe/data/apps/vibe-mybooks/data:/data
+      - /opt/vibe/data/apps/vibe-mybooks/uploads:/data/uploads
+      - /opt/vibe/data/apps/vibe-mybooks/backups:/data/backups
+    networks:
+      vibe_net: {}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      vibe-mybooks-api:
+        condition: service_healthy
+    healthcheck:
+      # Can the worker reach its queue. Liveness proper is the heartbeat
+      # key the worker writes to Redis, which the api's /health reads
+      # (EXPECT_WORKER=true); this only flips the container to unhealthy
+      # when a restart is the right answer.
+      test: ["CMD-SHELL", "nc -z redis 6379"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
   vibe-mybooks-web:
     image: ghcr.io/kisaesdevlab/vibe-mybooks-web:${APP_TAG:-latest}
     container_name: vibe-mybooks-web
@@ -64,6 +125,12 @@ services:
     depends_on:
       vibe-mybooks-api:
         condition: service_healthy
+      # Nothing proxies to the worker, so it is not in the service list
+      # enable-app derives from the manifest's routing block, and compose
+      # starts only the depends_on closure of that list. This edge is what
+      # puts the worker in it (tests/compose/overlay-closure.test.js).
+      vibe-mybooks-worker:
+        condition: service_started
 
 networks:
   vibe-mybooks-internal:

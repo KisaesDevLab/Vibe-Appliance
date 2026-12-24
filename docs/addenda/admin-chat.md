@@ -94,7 +94,7 @@ Ask Claude on the Logs page uses the same filter and review step.
 - **Any model must work:** the admin can pick any model on the list. Leave out `thinking`, sampling and effort settings, use automatic tool choice only, and validate tool input on the server.
 - **Append-only history:** fix the model, system prompt and tool list when a conversation starts, and send Claude's replies back exactly as received. Opus 5.5 ties its thinking to an unchanged history.
 - **Docs in the prompt:** include `docs/TROUBLESHOOTING.md` (about 33 KB) from `APPLIANCE_DIR`, with prompt caching. If the file is missing, continue without it.
-- **Reply size:** set `max_tokens` to 16,000 and stream from Anthropic to the server. Opus 5.5 always thinks, and thinking counts toward that limit, so the 1,024 Ask Claude uses would cut answers off.
+- **Reply size:** set `max_tokens` to 16,000 and stream from Anthropic to the server. Opus 5.5 always thinks, and thinking counts toward that limit. Ask Claude's old limit of 1,024 cut answers off; it now uses 8,000.
 - **Stop reasons:** check why a reply ended before running tools. A refusal or cut-off reply runs nothing and shows a plain message. Logs about tunnels and failed sign-ins could trip a safety filter by mistake, so consider Anthropic's automatic fallback model if 10A testing shows it. It is off at first because it is in beta and not every model on the list supports it.
 
 ## 7. Limits
