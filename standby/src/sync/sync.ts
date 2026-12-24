@@ -19,7 +19,7 @@ import type { Store } from "../overlay/store.ts";
 import type { Paths } from "../paths.ts";
 import type { Pg } from "../pg/pg.ts";
 import { run } from "../util/run.ts";
-import { verifySeal } from "../capture/capture.ts";
+import { checkSeal, sha256File, type SealMismatch } from "../capture/capture.ts";
 
 export interface SyncDeps {
   store: Store;
@@ -113,6 +113,64 @@ export async function recover(d: SyncDeps): Promise<"clean" | "rolled-back" | "r
     if (await d.pg.exists(`${db}__incoming`)) { await d.pg.dropIncoming(db); acted = true; }
   }
   return acted ? "rolled-back" : "clean";
+}
+
+/** What a second download of the files that failed their seal showed. */
+export interface SealRecheck {
+  /** Right the second time: damaged on this box after the first download. The sync may go on. */
+  repaired: string[];
+  /** The same wrong bytes again: the copy the primary sent is damaged. */
+  copyDamaged: string[];
+  /** Wrong again, and differently: this box's disk or memory is changing data. */
+  unstable: string[];
+}
+
+/**
+ * Download each file that failed its seal once more and compare. A wrong
+ * hash alone cannot say whether the primary sent bad bytes or this box
+ * damaged good ones; a second download can, and the fix differs (a fresh
+ * copy from the primary, or this box's hardware).
+ */
+export async function recheckSeal(d: SyncDeps, snapshotId: string, stagePath: string, mismatched: SealMismatch[]): Promise<SealRecheck> {
+  const out: SealRecheck = { repaired: [], copyDamaged: [], unstable: [] };
+  for (const m of mismatched) {
+    const local = join(d.paths.mirror, stagePath, m.rel);
+    // Removed first so the download writes the file afresh instead of
+    // patching the damaged one. The hard-link copy keeps its own link.
+    await rm(local, { force: true });
+    await d.repo.restore(snapshotId, d.paths.mirror, { include: [join(stagePath, m.rel)] });
+    const again = await sha256File(local).catch(() => "");
+    if (again === m.want) out.repaired.push(m.rel);
+    else if (again === m.got) out.copyDamaged.push(m.rel);
+    else out.unstable.push(m.rel);
+  }
+  return out;
+}
+
+const DISK_CHECK = `sudo dmesg | grep -iE "i/o error|ext4|xfs|mce|ecc" and sudo smartctl -H <disk>`;
+
+/** The failure message for a recheck that could not repair every file, or undefined. */
+export function recheckFailure(r: SealRecheck, snapshotId: string): string | undefined {
+  if (r.unstable.length) {
+    return `${r.unstable.join(", ")} came back different on each of two downloads of the same copy, and neither matched its seal. ` +
+      `This box's disk or memory is changing data. Check it: ${DISK_CHECK}. ` +
+      `Repair or replace the hardware before relying on this box as a standby, then click "Sync now". The previous verified copy is still in place, but it sits on the same disk.`;
+  }
+  if (r.copyDamaged.length) {
+    return `${r.copyDamaged.join(", ")} in the copy the primary sent (${snapshotId}) does not match the seal the primary wrote for it. ` +
+      `A second download gave the same bytes, so the copy itself is damaged, not this box. ` +
+      `Most likely the file changed on the primary after it was sealed, or the primary's disk or memory damaged it. ` +
+      `Fix: on the primary, open Standby and click "Send a copy now", or wait for tonight's copy; this box picks it up on its own. ` +
+      `If the next copy fails the same way, check the primary's disk: ${DISK_CHECK}. The previous verified copy stays in place until then.`;
+  }
+  return undefined;
+}
+
+/** The caution kept with a sync that went on after a second download repaired its files. */
+export function recheckCaution(r: SealRecheck): string | undefined {
+  if (!r.repaired.length) return undefined;
+  return `${r.repaired.join(", ")} was damaged on this box after it was downloaded; a second download matched the copy, so the sync went on. ` +
+    `If this happens again, check this box's disk: ${DISK_CHECK}.`;
 }
 
 async function verifyFiles(d: SyncDeps, snapshotId: string): Promise<string[]> {
@@ -220,7 +278,19 @@ export async function runSync(d: SyncDeps): Promise<SyncOutcome> {
 
     await enter("verify-files");
     const stage = join(d.paths.mirror, latest.stagePath);
-    const fileProblems = [...(await verifySeal(stage)), ...(await verifyFiles(d, latest.id))];
+    let seal = await checkSeal(stage);
+    if (seal.mismatched.length) {
+      const recheck = await recheckSeal(d, latest.id, latest.stagePath, seal.mismatched);
+      const failure = recheckFailure(recheck, latest.id);
+      if (failure) {
+        d.store.recordVerification(runId, { kind: "files", subject: "mirror", expected: "matches snapshot", actual: failure, ok: false });
+        throw new Error(failure);
+      }
+      const caution = recheckCaution(recheck);
+      if (caution) versionIssues.push(caution);
+      seal = await checkSeal(stage);
+    }
+    const fileProblems = [...seal.problems, ...(await verifyFiles(d, latest.id))];
     d.store.recordVerification(runId, { kind: "files", subject: "mirror", expected: "matches snapshot", actual: fileProblems.length ? fileProblems[0]! : "matches snapshot", ok: fileProblems.length === 0 });
     if (fileProblems.length) throw new Error(`restored files do not match the snapshot: ${fileProblems.join("; ")}`);
 

@@ -57,23 +57,33 @@ export async function sealStage(stage: string): Promise<Record<string, string>> 
   return files;
 }
 
-/** Differences between a stage directory and its seal; empty means intact. */
-export async function verifySeal(stage: string): Promise<string[]> {
+/** A stage file whose contents differ from its seal. */
+export interface SealMismatch { rel: string; want: string; got: string }
+
+/** A stage directory checked against its seal: every difference, and which ones are changed contents. */
+export async function checkSeal(stage: string): Promise<{ problems: string[]; mismatched: SealMismatch[] }> {
   const { readFile } = await import("node:fs/promises");
   let want: Record<string, string>;
   try { want = (JSON.parse(await readFile(join(stage, SEAL), "utf8")) as { files: Record<string, string> }).files; }
-  catch { return ["the snapshot's seal is missing or unreadable"]; }
-  const diffs: string[] = [];
+  catch { return { problems: ["the snapshot's seal is missing or unreadable"], mismatched: [] }; }
+  const problems: string[] = [];
+  const mismatched: SealMismatch[] = [];
   const have = new Set<string>();
   for (const p of await filesUnder(stage)) {
     const rel = relative(stage, p);
     if (rel === SEAL) continue;
     have.add(rel);
-    if (!(rel in want)) diffs.push(`${rel} is not listed in the seal`);
-    else if ((await sha256File(p)) !== want[rel]) diffs.push(`${rel} does not match its seal`);
+    if (!(rel in want)) { problems.push(`${rel} is not listed in the seal`); continue; }
+    const got = await sha256File(p);
+    if (got !== want[rel]) { problems.push(`${rel} does not match its seal`); mismatched.push({ rel, want: want[rel]!, got }); }
   }
-  for (const rel of Object.keys(want)) if (!have.has(rel)) diffs.push(`${rel} is missing`);
-  return diffs;
+  for (const rel of Object.keys(want)) if (!have.has(rel)) problems.push(`${rel} is missing`);
+  return { problems, mismatched };
+}
+
+/** Differences between a stage directory and its seal; empty means intact. */
+export async function verifySeal(stage: string): Promise<string[]> {
+  return (await checkSeal(stage)).problems;
 }
 
 export async function runCapture(d: CaptureDeps): Promise<CaptureResult> {

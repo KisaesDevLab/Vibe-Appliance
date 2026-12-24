@@ -2992,6 +2992,47 @@ Append to this list as phases complete. Format:
   - The filter is shared with the planned admin chat.
   - **Verified.** Console suite in node:24-bookworm: 720 pass, 0 fail, 1
     skipped. Not run on a real host or against the live Anthropic API.
+- **2026-12-23 — Vibe MyBooks keeps an adopted encryption key, runs its
+  worker and knows its public URL; two console faults on the Network page
+  (fix).** Found moving a standalone production MyBooks into an appliance on
+  the same host.
+  - **Encryption key.** The env template set `PLAID_ENCRYPTION_KEY` from the
+    shared `ENCRYPTION_KEY` on every render. MyBooks wraps Plaid tokens,
+    two-factor secrets and OAuth refresh tokens with it. A firm that set the
+    key an existing database was written with had it replaced by the next
+    enable, bootstrap or routing change. It is now `generated:hex32`: created
+    once, then read back from the env file. An existing install keeps the
+    value its file already holds.
+  - **Worker.** The overlay ran api and web only, with `EXPECT_WORKER=false`
+    so `/health` stayed green. Statement parsing, report packs, Plaid sync
+    and reminder email were queued and never run. `vibe-mybooks-worker` is
+    added (same image as the api, started after a healthy api) and
+    `EXPECT_WORKER` is `true`. The web tier depends on it, which is what puts
+    it in the set `compose up` starts.
+  - **/data.** `/data` itself is mounted, not only `uploads` and `backups`.
+    The recovery-key file, `.sentinel` and `.host-id` live at its root and
+    were lost on every recreate.
+  - **PUBLIC_URL.** Never rendered, so it defaulted to
+    `http://localhost:5173`. Now `@STAFF_APP_URL@` (origin plus path prefix).
+    On an existing install the refresh cookie's Path changes from `/` to
+    `/mybooks`, so staff sign in once more after the update. A `PUBLIC_URL`
+    an operator added by hand is replaced by the rendered one.
+  - **Console: override ignored.** Save on the Network page recreated Caddy
+    with a bare `-f docker-compose.yml`, dropping
+    `docker-compose.override.yml`. A host that pinned Caddy's ports there had
+    80/443 republished on every interface, also by a save that changed
+    nothing. The call now uses `coreComposeFileArgs`, the twin of
+    `lib/compose-files.sh`.
+  - **Console: lock left behind.** The same save recreates the proxy its own
+    request came through, so the connection drops mid-handler. `globalOp`
+    released on `finish` or on a `close` after headers; this case is neither,
+    and every app action was refused for 45 minutes with nothing running. The
+    lock is now also released when the handler ends its response after an
+    early close.
+  - **Verified.** Console suite on Node 24: 737 pass, 0 fail, 1 skipped; the
+    new tests fail on the previous code. The MyBooks env was rendered for
+    real in domain (both routing layouts) and LAN mode. Not yet run as a
+    full enable on a host: the worker has not been started from this overlay.
 - **2026-12-18 — Ask Claude answers were cut off or garbled (fix).**
   - **Cut off.** Replies were capped at 1,024 tokens. Opus 5.5, Sonnet 5.5 and
     Haiku 5.5 think first, and thinking counts toward that cap, so answers

@@ -105,10 +105,12 @@ export class FakeRepository implements Repository {
 
   async restore(snapshotId: string, targetDir: string, opts: RestoreOptions = {}): Promise<void> {
     const exclude = opts.exclude ?? [];
+    const include = opts.include ?? [];
     const snap = this.#find(snapshotId);
     let n = 0;
     for (const [path, data] of snap.files) {
       if (exclude.some((x) => under(path, x))) continue;
+      if (include.length && !include.some((x) => under(path, x))) continue;
       // Fail part-way through, like a dropped link would, so callers must cope with a partial restore.
       if (n++ === 1) this.#maybeFail("restore");
       const dest = join(targetDir, path);
@@ -121,6 +123,7 @@ export class FakeRepository implements Repository {
       await writeFile(dest, data);
     }
     this.#maybeFail("restore");
+    if (include.length) return;
     for (const p of await listFiles(targetDir)) {
       const snapPath = p.slice(targetDir.length);
       if (!snap.files.has(snapPath) && !exclude.some((x) => under(snapPath, x))) await rm(p, { force: true });

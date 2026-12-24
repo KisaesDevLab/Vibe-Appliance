@@ -163,8 +163,10 @@ export class ResticRepository implements Repository {
   async restore(snapshotId: string, targetDir: string, opts: RestoreOptions = {}): Promise<void> {
     const id = await this.#resticId(snapshotId);
     await mkdir(targetDir, { recursive: true });
-    const args = ["restore", ...this.#readFlags(), id, "--target", targetDir, "--delete"];
+    // --delete only for a whole restore: a single-file download must leave the rest of the target alone.
+    const args = ["restore", ...this.#readFlags(), id, "--target", targetDir, ...(opts.include?.length ? [] : ["--delete"])];
     for (const x of opts.exclude ?? []) args.push("--exclude", x);
+    for (const x of opts.include ?? []) args.push("--include", x);
     await this.#restic(args);
   }
 

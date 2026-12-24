@@ -73,6 +73,22 @@ test("restic: incremental restore rewrites only changed files and leaves a hard-
   assert.equal(statSync(m("data/redis/dump.rdb")).ino, statSync(pv("data/redis/dump.rdb")).ino, "unchanged file is not rewritten");
 });
 
+test("restic: an include restore downloads one file again and leaves the rest of the target alone", { skip }, async () => {
+  const { root, src, rw } = setup();
+  await rw.init();
+  await rw.backup({ snapshotId: "s1", sourceNodeId: "n", stagePath: src, paths: [src] });
+  const mirror = join(root, "mirror");
+  await rw.restore("s1", mirror);
+  const a = join(mirror, src, "data/apps/tb/a.txt");
+  rmSync(a);
+  writeFileSync(join(mirror, "local-only.txt"), "mine");
+  writeFileSync(join(mirror, src, "data/apps/tb/b.txt"), "changed here");
+  await rw.restore("s1", mirror, { include: [join(src, "data/apps/tb/a.txt")] });
+  assert.equal(readFileSync(a, "utf8"), "alpha");
+  assert.equal(readFileSync(join(mirror, src, "data/apps/tb/b.txt"), "utf8"), "changed here", "files outside the include are not touched");
+  assert.ok(existsSync(join(mirror, "local-only.txt")), "an include restore must not delete");
+});
+
 test("restic: a read-only instance reads without locking and refuses every write (invariant 3)", { skip }, async () => {
   const { root, src, rw, ro } = setup();
   await rw.init();
