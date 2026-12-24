@@ -1099,3 +1099,86 @@ test('a foreign-runtime unit is never offered to the customer landing page', () 
       'toggled onto the public customer landing page');
   }
 });
+
+// ---- Internal app-to-app ports -------------------------------------------
+//
+// Some apps listen on a second port that only another container may call, over
+// vibe_net, with a key. Nothing may take one to the host, the LAN, Caddy or the
+// Cloudflare Tunnel. Vibe Portal's 3103 is where Vibe 1099 sends payer copies,
+// which carry full TINs (Vibe-Portal ADDENDUM-06 section 8).
+const INTERNAL_PORTS = {
+  'vibe-files-portal': [3102 /* Vibe Notes */, 3103 /* Vibe 1099 */],
+  'vibe-notes':        [3111 /* other apps' messages to staff */],
+};
+const REPO = path.join(__dirname, '..', '..');
+const readRepo = (...p) => fs.readFileSync(path.join(REPO, ...p), 'utf8');
+
+// What a manifest says to people or hands to a container, not what it routes.
+// Another app's env may well name such a port: calling it is what it is for.
+const NOT_ROUTING = new Set(['env', '_doc', 'doc', 'description', 'note', 'helpText']);
+
+/** Every number and string in a manifest that could route, with where it is. */
+function routingValues(node, at = '') {
+  if (node === null || typeof node !== 'object') return [{ at, value: String(node) }];
+  return Object.entries(node)
+    .filter(([key]) => !NOT_ROUTING.has(key))
+    .flatMap(([key, child]) => routingValues(child, at ? `${at}.${key}` : key));
+}
+
+test('no manifest routes an internal app-to-app port', () => {
+  for (const [slug, ports] of Object.entries(INTERNAL_PORTS)) {
+    const own = manifests.find(({ data }) => data.slug === slug);
+    assert.ok(own, `${slug} has no manifest: rename it in INTERNAL_PORTS, or this checks nothing`);
+    for (const port of ports) {
+      // In its own manifest the number alone routes it (ports, emergencyPort).
+      const alone = new RegExp(`(^|\\D)${port}(\\D|$)`);
+      for (const { at, value } of routingValues(own.data)) {
+        assert.ok(!alone.test(value),
+          `${own.file}: ${at} names ${port}, an internal port of ${slug} that must never be routed`);
+      }
+      // In any other, only with this app's name.
+      const named = new RegExp(`${slug}:${port}(\\D|$)`);
+      for (const { file, data } of manifests) {
+        for (const { at, value } of routingValues(data)) {
+          assert.ok(!named.test(value),
+            `${file}: ${at} routes to ${slug}:${port}, an internal port that must never be routed`);
+        }
+      }
+    }
+  }
+});
+
+test('an app with an internal port publishes nothing to the host', () => {
+  // No `ports:` at all, rather than none naming the port: a range would hide it,
+  // and these apps are reached through Caddy on vibe_net. Host networking would
+  // open every port the app listens on.
+  for (const slug of Object.keys(INTERNAL_PORTS)) {
+    const compose = readRepo('apps', `${slug}.yml`).replace(/^\s*#.*$/gm, '');
+    assert.match(compose, new RegExp(`container_name:\\s*${slug}\\b`),
+      `apps/${slug}.yml: the container is not called ${slug}, so this checks the wrong thing`);
+    assert.doesNotMatch(compose, /^\s*["']?ports["']?\s*:/m,
+      `apps/${slug}.yml: publishes a port to the host; reach it through Caddy instead`);
+    assert.doesNotMatch(compose, /network_mode["']?\s*:\s*["']?host/,
+      `apps/${slug}.yml: host networking would open its internal ports`);
+  }
+});
+
+test('no proxy or tunnel file names an internal app-to-app port', () => {
+  const proxies = [
+    ['caddy', 'Caddyfile.tmpl'],
+    ...fs.readdirSync(path.join(REPO, 'caddy', 'snippets')).map((f) => ['caddy', 'snippets', f]),
+    ['lib', 'render-caddyfile.sh'],
+    ['lib', 'render-haproxy.sh'],
+    ['infra', 'cloudflared.yml'],
+    ['infra', 'cloudflared-up.sh'],
+    ['docker-compose.yml'],
+  ];
+  for (const [slug, ports] of Object.entries(INTERNAL_PORTS)) {
+    for (const port of ports) {
+      for (const p of proxies) {
+        assert.doesNotMatch(readRepo(...p), new RegExp(`(^|\\D)${port}(\\D|$)`, 'm'),
+          `${p.join('/')}: names ${port}, an internal port of ${slug} that must never be routed`);
+      }
+    }
+  }
+});

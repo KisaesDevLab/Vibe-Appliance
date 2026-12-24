@@ -16,7 +16,7 @@ const BODY   = SERVER.slice(START, SERVER.indexOf('\n});', START) + 4);
 const SECRET = 'planted-secret-value';
 const own = (msg) => `{"ts":"2026-12-16T10:00:00Z","phase":"enable-app","level":"error","msg":${JSON.stringify(msg)}}`;
 
-function harness(logText, { secretsThrow = false } = {}) {
+function harness(logText, { secretsThrow = false, reply } = {}) {
   assert.ok(START > 0);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'analyze-'));
   fs.writeFileSync(path.join(dir, 'enable-app.log'), logText);
@@ -34,7 +34,9 @@ function harness(logText, { secretsThrow = false } = {}) {
     ANALYZE_LOG_AUDIT_STMT: { run: (...a) => audits.push(JSON.parse(a[7])) },
     _testFetch: async (_u, o) => {
       sent.push(o.body);
-      return { ok: true, status: 200, body: JSON.stringify({ content: [{ type: 'text', text: 'answer' }] }) };
+      if (reply === 'abort') return { ok: false, status: 0, error: 'This operation was aborted' };
+      return { ok: true, status: 200,
+               body: JSON.stringify(reply || { content: [{ type: 'text', text: 'answer' }], stop_reason: 'end_turn' }) };
     },
   };
   // eslint-disable-next-line no-new-func
@@ -92,4 +94,46 @@ test('nothing is sent when the secrets cannot be read', async () => {
   const h = harness(MIXED, { secretsThrow: true });
   assert.equal((await h.ask({})).code, 'redaction-failed');
   assert.equal(h.sent.length, 0);
+});
+
+test('the reply has room for thinking and a full answer', async () => {
+  const h = harness(MIXED);
+  const r = await h.ask({});
+  assert.equal(r.truncated, false);
+  assert.ok(JSON.parse(h.sent[0]).max_tokens >= 8000);
+});
+
+test('a reply that ran out of room says so', async () => {
+  const cut = harness(MIXED, { reply: { content: [{ type: 'text', text: 'half an' }], stop_reason: 'max_tokens' } });
+  const r = await cut.ask({});
+  assert.equal(r.ok, true);
+  assert.equal(r.truncated, true);
+  const empty = harness(MIXED, { reply: { content: [{ type: 'thinking', thinking: '' }], stop_reason: 'max_tokens' } });
+  assert.equal((await empty.ask({})).code, 'too-long');
+});
+
+test('a refusal is reported plainly', async () => {
+  const h = harness(MIXED, { reply: { content: [], stop_reason: 'refusal' } });
+  assert.equal((await h.ask({})).code, 'refused');
+});
+
+test('a slow reply stops in time and every failure is audited', async () => {
+  const h = harness(MIXED, { reply: 'abort' });
+  assert.equal((await h.ask({})).code, 'timeout');
+  assert.equal(h.audits[0].error_code, 'timeout');
+  const r = harness(MIXED, { reply: { content: [], stop_reason: 'refusal' } });
+  await r.ask({});
+  assert.equal(r.audits[0].error_code, 'refused');
+  assert.match(SERVER.slice(START), /\}, 90_000\);/, 'stays under the 100 seconds Cloudflare allows');
+});
+
+test('answers keep their dashes and arrows', () => {
+  const start = SERVER.indexOf('async function _testFetch');
+  const src = SERVER.slice(start, SERVER.indexOf('\n}\n', start) + 2);
+  const re = /body = body\.replace\((\/.*\/g), '\?'\)/.exec(src);
+  assert.ok(re, 'found the clean-up line');
+  // eslint-disable-next-line no-eval
+  const clean = (t) => t.replace(eval(re[1]), '?');
+  assert.equal(clean('Restart Caddy — then check → health'), 'Restart Caddy — then check → health');
+  assert.equal(clean('bad\x00byte\x1b[31m'), 'bad?byte?[31m');
 });

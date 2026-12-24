@@ -4058,6 +4058,23 @@ function setApplianceEnv(key, value) {
   writeEnvKey(path.join(ENV_DIR, 'appliance.env'), key, value);
 }
 
+// The `-f` arguments for a compose command that touches CORE services:
+// the tracked docker-compose.yml plus the operator's untracked override,
+// when one exists. JS twin of lib/compose-files.sh::compose_files (no
+// slug) — keep the two in step; tests/compose/local-overrides.test.js
+// pins them to the same list. `docker compose` auto-loads the override
+// only when NO -f is given, so any call that passes -f must name it
+// itself or it runs against a different definition of the service than
+// bootstrap and every lib/ script do.
+function coreComposeFileArgs(dir, exists = fs.existsSync) {
+  const args = ['-f', path.join(dir, 'docker-compose.yml')];
+  for (const name of ['docker-compose.override.yml', 'docker-compose.override.yaml']) {
+    const f = path.join(dir, name);
+    if (exists(f)) { args.push('-f', f); break; }
+  }
+  return args;
+}
+
 // Allowed values for state.config.mode. Used by /network-mode/switch
 // validation and exposed for the UI to keep its radio buttons in sync.
 const NETWORK_MODES = Object.freeze(['lan', 'domain', 'tailscale']);
@@ -4610,6 +4627,14 @@ app.post('/api/v1/admin/network-mode/switch', requireAdmin, testRateLimit, globa
     // operator sees a transient blip if they're hitting an app at the
     // same instant.
     //
+    // The file list comes from coreComposeFileArgs, NOT a bare
+    // `-f docker-compose.yml`. With the bare form this recreate dropped
+    // docker-compose.override.yml, so a host that pins Caddy's ports
+    // there (a loopback or single-interface bind — the documented way to
+    // narrow exposure, docs/LOCAL_OVERRIDES.md) had them silently
+    // republished on HOST_BIND_HTTP every time an operator pressed Save
+    // on the Network page — including a save that changed nothing.
+    //
     // Tailscale serve follows the mode (lib/tailscale-serve.js): 443 in
     // tailscale mode, 8443 otherwise. Order matters. Leaving tailscale
     // mode, tailscaled must let go of 443 BEFORE Caddy is recreated on
@@ -4628,7 +4653,7 @@ app.post('/api/v1/admin/network-mode/switch', requireAdmin, testRateLimit, globa
     if (mode !== 'tailscale') await moveServe();
     const portRecreate = await new Promise((resolve) => {
       const child = trackChild(spawn('docker', [
-        'compose', '-f', path.join(APPLIANCE_DIR, 'docker-compose.yml'),
+        'compose', ...coreComposeFileArgs(APPLIANCE_DIR),
         'up', '-d', '--no-deps', 'caddy',
       ], {
         env: { ...process.env, APPLIANCE_DIR, VIBE_DIR, NO_COLOR: '1' },
@@ -6047,12 +6072,11 @@ async function _testFetch(url, opts, timeoutMs) {
     clearTimeout(timer);
     let body = '';
     try { body = await r.text(); } catch { /* ignore */ }
-    // Strip non-printable / non-utf8-safe bytes from the body before
-    // returning. Provider error responses are meant to be JSON / plain
-    // text but a misbehaving upstream (or a partial response on
-    // network error) can include null bytes or escape sequences that
-    // mangle the JSON we send back to the browser.
-    body = body.replace(/[^\x20-\x7E\n\r\t]/g, '?');
+    // Strip control characters before returning. A misbehaving upstream
+    // (or a partial response on network error) can include null bytes or
+    // escape sequences that mangle the JSON we send back to the browser.
+    // Other characters stay: Claude's answers use dashes, arrows and quotes.
+    body = body.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '?');
     return { ok: r.ok, status: r.status, body };
   } catch (err) {
     clearTimeout(timer);
@@ -6427,8 +6451,10 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
     (applianceEnv.ANTHROPIC_MODEL || '').trim() ||
     'claude-haiku-4-5-20251001';
 
-  // Single call to Anthropic. Server-side timeout 60s — analyses take
-  // more compute than the 1-token /test/anthropic probe.
+  // Single call to Anthropic. Newer models think before they answer, and
+  // that thinking counts toward max_tokens: at 1,024 the answer was cut
+  // off or missing. The wait stays under 100 seconds, where Cloudflare
+  // drops a request to the admin page.
   const result = await _testFetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -6438,7 +6464,7 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
     },
     body: JSON.stringify({
       model,
-      max_tokens: 1024,
+      max_tokens: 8000,
       // Cache the static system prompt so subsequent calls within
       // ~5 min cost ~10% of the input price for this block.
       system: [
@@ -6446,11 +6472,30 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
       ],
       messages: [{ role: 'user', content: userText }],
     }),
-  }, 60_000);
+  }, 90_000);
 
   const durationMs = Date.now() - t0;
 
+  const auditFail = (code, extra) => {
+    try {
+      ANALYZE_LOG_AUDIT_STMT.run(new Date().toISOString(), ADMIN_USER,
+        'ai-support', 'analyze_log', null, null, 'failed',
+        JSON.stringify({ ...auditBase, model, error_code: code, ...extra }));
+    } catch (err) { log('warn', 'analyze-log audit failed', { err: err.message }); }
+  };
+
   // _testFetch maps thrown errors to {ok:false, status:0, error:<msg>}.
+  // An abort is our own time limit, not a network fault.
+  if (!result.ok && result.status === 0 && /abort/i.test(result.error || '')) {
+    log('warn', 'analyze-log', { log_name: logName, lines_sent: part.linesKept, ok: false,
+                                  duration_ms: durationMs, code: 'timeout' });
+    auditFail('timeout');
+    return res.status(200).json({
+      ok: false, code: 'timeout',
+      message: 'Claude took longer than 90 seconds to answer, so the appliance stopped waiting.',
+      hint: 'Try again with fewer lines, or pick a faster model such as Haiku under Settings → AI.',
+    });
+  }
   // Distinguish "we couldn't reach Anthropic" from "Anthropic returned 4xx".
   if (!result.ok && result.status === 0) {
     log('warn', 'analyze-log', { log_name: logName, lines_sent: part.linesKept, ok: false,
@@ -6494,6 +6539,7 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
   // Success — extract the assistant text from Anthropic's response.
   let analysis = '';
   let usage = null;
+  let stopReason = null;
   try {
     const parsed = JSON.parse(result.body);
     if (Array.isArray(parsed.content)) {
@@ -6504,9 +6550,34 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
         .trim();
     }
     usage = parsed.usage || null;
+    stopReason = parsed.stop_reason || null;
   } catch { /* analysis stays empty */ }
 
+  const failed = (code) => {
+    log('warn', 'analyze-log', { log_name: logName, lines_sent: part.linesKept, ok: false,
+                                  duration_ms: durationMs, code });
+    auditFail(code, { usage });
+  };
+  if (stopReason === 'refusal') {
+    failed('refused');
+    return res.status(200).json({
+      ok: false, code: 'refused',
+      message: 'Claude declined to answer. Its safety filter sometimes reacts to log lines about failed sign-ins or tunnels.',
+      hint: 'Try fewer lines, or pick another model under Settings → AI.',
+    });
+  }
+  const truncated = stopReason === 'max_tokens';
+  if (!analysis && truncated) {
+    failed('too-long');
+    return res.status(200).json({
+      ok: false, code: 'too-long',
+      message: 'Claude ran out of room before it wrote an answer.',
+      hint: 'Try again with fewer lines, or pick a faster model under Settings → AI.',
+    });
+  }
+
   if (!analysis) {
+    failed('no-text');
     return res.status(200).json({
       ok: false, code: 'anthropic-rejected',
       message: 'Anthropic returned 200 but the response had no text content.',
@@ -6530,6 +6601,7 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
     lines_sent: part.linesKept,
     duration_ms: durationMs,
     usage,
+    truncated,
     withheld: sharing ? null : withheld,
     withheld_shared: sharing,
   });
@@ -7526,9 +7598,11 @@ function tryGlobalLock(action) {
 //   - 'close' releases only when headersSent — a disconnect AFTER the
 //     work completed ('finish' never fires on a destroyed socket).
 //   - a disconnect MID-work holds the lock on purpose (the script is
-//     still rewriting shared surfaces); globalLockHeld()'s 45-minute
-//     self-expiry — gated on no tracked children — is the backstop,
-//     and the 409 text tells the operator about that self-clear.
+//     still rewriting shared surfaces) until the handler ends its
+//     response, which releases it; globalLockHeld()'s 45-minute
+//     self-expiry — gated on no tracked children — is the backstop
+//     for a handler that never gets there, and the 409 text tells the
+//     operator about that self-clear.
 // The release is ownership-checked so a late event can never clear a
 // NEWER op's lock.
 function globalOp(action) {
@@ -7543,7 +7617,24 @@ function globalOp(action) {
     // ATTEMPTED its response (headersSent) — i.e. the guarded work is
     // done; a disconnect mid-work still holds, and the 45-minute
     // self-expiry is the backstop for that case.
-    res.on('close', () => { if (res.headersSent) release(); });
+    //
+    // The third case is the client that disconnects mid-work and the
+    // handler that then runs to completion. 'close' has already fired
+    // (headers not sent, so no release) and 'finish' never will, so
+    // nothing above releases: the lock sat for the full 45 minutes with
+    // nothing running. The network-mode switch hits this by itself, not
+    // through an impatient operator — it recreates Caddy, the proxy the
+    // request arrived through, which drops the connection in the middle
+    // of the handler. So note the early close, and release when the
+    // handler ends its response: that call is the handler saying the
+    // guarded work is done, which is exactly what 'finish' stands for.
+    let closedEarly = false;
+    res.on('close', () => { if (res.headersSent) release(); else closedEarly = true; });
+    const end = res.end;
+    res.end = function patchedEnd(...args) {
+      try { return end.apply(this, args); }
+      finally { if (closedEarly) release(); }
+    };
     next();
   };
 }

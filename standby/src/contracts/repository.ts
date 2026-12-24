@@ -65,6 +65,11 @@ export interface SnapshotEntry {
 export interface RestoreOptions {
   /** Absolute snapshot paths that must not be written. */
   exclude?: string[];
+  /**
+   * Absolute snapshot paths: when given, only these are written, and nothing
+   * already in the target is deleted. Used to download one file again.
+   */
+  include?: string[];
 }
 
 export type RepositoryAccess = "read-only" | "read-write";

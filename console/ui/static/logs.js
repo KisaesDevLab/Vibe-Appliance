@@ -191,7 +191,11 @@
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
       });
-      data = await r.json().catch(() => ({}));
+      data = await r.json().catch(() => ({
+        ok: false,
+        message: `The appliance gave no usable answer (HTTP ${r.status}).`,
+        hint: 'A proxy in front of the admin page may have stopped waiting. Try again with fewer lines.',
+      }));
     } catch (err) {
       data = { ok: false, code: 'network-down',
                message: 'Network error contacting the appliance: ' + (err.message || err),
@@ -277,6 +281,13 @@
     wrap.appendChild(heading);
 
     renderMarkdownSafe(data.analysis || '', wrap);
+
+    if (data.truncated) {
+      const cut = document.createElement('p');
+      cut.className = 'claude-meta';
+      cut.textContent = 'This answer was cut off because it ran out of room. Try again with fewer lines.';
+      wrap.appendChild(cut);
+    }
 
     const meta = document.createElement('p');
     meta.className = 'claude-meta';
