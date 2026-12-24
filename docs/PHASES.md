@@ -2847,6 +2847,13 @@ Append to this list as phases complete. Format:
     Against postgres:16-alpine the role could not update, delete, truncate,
     drop or disable a trigger, or become the owner; a second run undid a
     hand-made owner membership and replaced the password.
+    Full console suite: 798 pass, 1 skipped.
+  - **Rollback.** After `update.sh --rollback --with-db`, the role's limits
+    hold, because the dump carries the table grants.
+  - **Found, not fixed.** That restore recreates the database without an
+    owner and without the PUBLIC revoke, for every app. Until the next enable
+    the app's own role cannot create tables, so an update whose migrations do
+    fails, and other apps' roles can connect.
   - **Not verified.** A real enable on an Ubuntu host, and a restore through
     Vibe Backup or Standby.
   - **Follow-up.** Re-vendor `console/manifest.schema.json` in
