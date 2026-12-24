@@ -527,6 +527,25 @@ lines), for values that carry client data or credentials (file names,
 Payroll's kiosk tokens). `logRedact.query` is still accepted but has no effect: the
 whole query is already dropped, and Caddy takes one filter per field.
 
+### `routing.logSkip`
+
+```jsonc
+"routing": {
+  "default_upstream": "vibe-qms:8250",
+  "logSkip": { "paths": ["/api/concerns"] }
+}
+```
+
+For a request that no log may tie to a visitor (Vibe QMS lets staff report a
+concern without being identified). Each entry is a Caddy path matcher. On the
+app's **root-served** vhost those requests are left out of the access log.
+Handler errors (a 502 while the app restarts) are written regardless of that,
+so all of this vhost's error lines go to a separate logger that drops the
+visitor's address, the headers and the path, and keeps the status and the
+cause. Path-mounted modes share one log between apps, so the setting does
+nothing there: an app that depends on it should be reachable in domain mode
+only.
+
 ### `routing.mounts`
 
 ```jsonc

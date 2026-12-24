@@ -257,6 +257,15 @@
           },
           "description": "Query parameters and request headers dropped from the access log of the app's ROOT-SERVED vhost, for values that carry client data (Vibe-Portal sends file names and notes in X-Vibe-Name / X-Vibe-Note, older clients as ?name= / ?note=)."
         },
+        "logSkip": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["paths"],
+          "properties": {
+            "paths": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^/[A-Za-z0-9/_.*-]+$", "maxLength": 200 } }
+          },
+          "description": "Paths (Caddy path matchers) whose requests are left out of the access log of the app's ROOT-SERVED vhost, for a request that must not be traceable to a visitor. The app's handler errors (a 502 while it restarts) are still logged, for every path on that vhost, but without the visitor's address, headers or the path. Not applied in path-mounted modes, where the log is shared with other apps. vibe-qms is the motivating case: staff may report a concern without being identified."
+        },
         "matchers": {
           "type": "array",
           "items": {
