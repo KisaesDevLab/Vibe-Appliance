@@ -425,7 +425,11 @@
       "additionalProperties": false,
       "properties": {
         "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "minLength": 1, "maxLength": 60 },
-        "user": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "minLength": 1, "maxLength": 60 }
+        "user": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "minLength": 1, "maxLength": 60 },
+        "appUser": {
+          "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "minLength": 1, "maxLength": 60,
+          "description": "Optional second login role that owns nothing. The running app connects as it (APP_DATABASE_URL); the app's migrations, run as user, grant it what it needs. Must differ from user."
+        }
       }
     },
 

@@ -225,6 +225,18 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
     db_bootstrap_for_app "$slug" "$db_name" "$db_user" "$db_pass" \
       || { _state_app_set "$slug" status failed error "db bootstrap failed"; \
            die "DB bootstrap failed for $slug. See $VIBE_LOG_FILE."; }
+
+    # Optional second role for the running app (manifest database.appUser).
+    local app_db_user app_db_pass
+    app_db_user="$(_manifest_field "$manifest" 'data.get("database",{}).get("appUser","")')"
+    if [[ -n "$app_db_user" ]]; then
+      app_db_pass="$(_extract_app_db_password "$env_out")"
+      [[ -n "$app_db_pass" ]] || die "could not extract the restricted role's DB password from $env_out" \
+        "The env template for $slug must carry APP_DATABASE_URL=@APP_DATABASE_URL@."
+      db_bootstrap_app_role "$slug" "$db_name" "$db_user" "$app_db_user" "$app_db_pass" \
+        || { _state_app_set "$slug" status failed error "restricted DB role failed"; \
+             die "Could not create the restricted database role for $slug. See $VIBE_LOG_FILE."; }
+    fi
   else
     log_info "no database section in manifest; skipping DB bootstrap" slug="$slug"
   fi
@@ -988,6 +1000,8 @@ PYEOF
 #   Markers replaced:
 #     @ALLOWED_ORIGIN@   resolved subdomain URL
 #     @DATABASE_URL@     postgresql://... (preserves existing password)
+#     @APP_DATABASE_URL@ the same database as the restricted role
+#                        (manifest database.appUser); blank without one
 #     @REDIS_URL@        redis://...
 #
 # Idempotent: if env_out already exists, the DB password embedded in its
@@ -1606,6 +1620,17 @@ PYEOF
   fi
   [[ -z "$db_pass" ]] && db_pass="$(openssl rand -hex 32)"
 
+  # Password of the optional restricted role (manifest database.appUser).
+  # Same preservation as db_pass.
+  local app_db_user app_db_pass=""
+  app_db_user="$(_manifest_field "$manifest" 'data.get("database",{}).get("appUser","")')"
+  if [[ -n "$app_db_user" ]]; then
+    if [[ -f "$src" ]]; then
+      app_db_pass="$(_extract_app_db_password "$src")"
+    fi
+    [[ -z "$app_db_pass" ]] && app_db_pass="$(openssl rand -hex 32)"
+  fi
+
   # Vibe-Connect's Phase 28 intake encryption-at-rest key. 32 raw bytes
   # encoded as base64 (libsodium secretbox / XChaCha20-Poly1305). Same
   # preservation pattern as db_pass — rotating this key would brick every
@@ -1780,6 +1805,10 @@ print(json.dumps(dict(zip(a[0::2], a[1::2]))))
   if [[ -n "$db_name" && -n "$db_user" ]]; then
     database_url="postgresql://${db_user}:${db_pass}@postgres:5432/${db_name}"
   fi
+  local app_database_url=""
+  if [[ -n "$db_name" && -n "$app_db_user" ]]; then
+    app_database_url="postgresql://${app_db_user}:${app_db_pass}@postgres:5432/${db_name}"
+  fi
 
   # Redis logical DB index — manifest field, fallback 0.
   local redis_db
@@ -1807,6 +1836,7 @@ print(json.dumps(dict(zip(a[0::2], a[1::2]))))
   # positional argv below stays untouched.
   VIBE_RENDER_ROUTING_MODE="$mode" VIBE_RENDER_DOMAIN_ROUTING_MODE="$routing_mode" \
   VIBE_RENDER_SURFACE_URLS="$surface_urls_json" \
+  VIBE_RENDER_APP_DATABASE_URL="$app_database_url" \
   python3 - "$tmpl" "$tmp" \
       "$allowed_origin" "$database_url" "$redis_url" \
       "${ENCRYPTION_KEY:-}" "${JWT_SECRET:-}" \
@@ -1862,6 +1892,8 @@ body = body.replace("@VIBE_AI_TOKEN@",       vibe_ai_token)
 body = body.replace("@STAFF_APP_URL@",      staff_app_url)
 body = body.replace("@CLIENT_PORTAL_URL@",  client_portal_url)
 import os as _os
+# The restricted role's URL; blank for an app without database.appUser.
+body = body.replace("@APP_DATABASE_URL@",    _os.environ.get("VIBE_RENDER_APP_DATABASE_URL", ""))
 body = body.replace("@ROUTING_MODE@",        _os.environ.get("VIBE_RENDER_ROUTING_MODE", "lan"))
 body = body.replace("@DOMAIN_ROUTING_MODE@", _os.environ.get("VIBE_RENDER_DOMAIN_ROUTING_MODE", "single-host"))
 # Extra-surface URLs (@SURFACE_URL_<NAME>@, <NAME> as in VIBE_APP_SUBDOMAIN_<NAME>):
@@ -1917,6 +1949,8 @@ try:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, _, val = line.partition("=")
+            if key == "APP_DATABASE_URL":
+                continue  # the restricted role's, never the owner's
             if key == "DATABASE_URL" or key.endswith("_DATABASE_URL"):
                 m = URL_RE.match(line)
                 if m:
@@ -1932,6 +1966,14 @@ for k in ("exact_url", "db_password", "any_url", "any_password"):
         print(found[k])
         break
 PYEOF
+}
+
+# The restricted role's password (manifest database.appUser), read back out
+# of APP_DATABASE_URL so a re-render keeps it. Prints nothing when absent.
+_extract_app_db_password() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  sed -nE 's#^[[:space:]]*APP_DATABASE_URL=postgres(ql)?://[^:/@]+:([^@]+)@.*$#\2#p' "$file" | head -n 1
 }
 
 # Mint a Vibe-AI-Router app token through the router console's admin API

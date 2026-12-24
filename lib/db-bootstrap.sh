@@ -8,7 +8,13 @@
 #     docker exec vibe-postgres psql -U postgres -c 'DROP ROLE <user>;'
 #   That is deliberate — destroying app data must be explicit.
 #
-# Single entry point: db_bootstrap_for_app SLUG DBNAME DBUSER DBPASSWORD
+# Entry points:
+#   db_bootstrap_for_app      SLUG DBNAME DBUSER DBPASSWORD
+#   db_bootstrap_app_role     SLUG DBNAME DBUSER APPUSER APPPASSWORD
+#     Only for a manifest with database.appUser: a second login role that
+#     owns nothing, for an app whose running server must not be able to
+#     lift its own restrictions (append-only records). Reverse, by hand,
+#     after the database is dropped: DROP ROLE <appUser>.
 #
 # Connects to the shared Postgres container (vibe-postgres) as the
 # superuser with the password from /opt/vibe/env/shared.env. Creates the
@@ -147,6 +153,48 @@ db_bootstrap_for_app() {
     || log_warn "could not revoke CONNECT from PUBLIC on $db; sibling tenants may still open connections"
 
   log_ok "database ready for $slug" db="$db" user="$user"
+}
+
+# db_bootstrap_app_role <slug> <db_name> <owner> <app_user> <app_password>
+#
+# The role db_bootstrap_for_app creates OWNS the database, and an owner can
+# undo any REVOKE or trigger placed on its tables. This creates a second
+# role that can connect and nothing else; the app's own migrations, run as
+# the owner, grant it what it needs table by table.
+#
+# Converges on every run: the attributes and password are re-applied, and
+# membership in the owner role (which would hand back everything the split
+# takes away) is revoked.
+db_bootstrap_app_role() {
+  local slug="$1" db="$2" owner="$3" app="$4" pass="$5"
+
+  if [[ -z "$slug" || -z "$db" || -z "$owner" || -z "$app" || -z "$pass" ]]; then
+    die "db_bootstrap_app_role: missing argument (slug=$slug db=$db owner=$owner app=$app)"
+  fi
+  if [[ "$app" == "$owner" || "$app" == "${POSTGRES_USER:-postgres}" ]]; then
+    die "database.appUser for $slug must be a role of its own, not '$app'." \
+        "Fix the manifest: database.appUser must differ from database.user and from the Postgres superuser."
+  fi
+
+  local a o d attrs verb="ALTER"
+  a="$(_pg_escape "$app")"; o="$(_pg_escape "$owner")"; d="$(_pg_escape "$db")"
+  attrs="LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+  local role_exists
+  role_exists="$(_pg_query "SELECT 1 FROM pg_roles WHERE rolname = '$a';")" \
+    || die "Could not look up postgres role '$app'. See $VIBE_LOG_FILE."
+  [[ -n "$role_exists" ]] || verb="CREATE"
+  log_step "$verb restricted postgres role for $slug" role="$app"
+  _pg_exec_secret "$verb ROLE \"$a\" WITH $attrs PASSWORD '$(_pg_escape "$pass")';" >>"$VIBE_LOG_FILE" 2>&1 \
+    || die "Could not $verb postgres role '$app'. See $VIBE_LOG_FILE."
+
+  # Failures here are fatal: an app that asked for a restricted role must
+  # not start with one that is less restricted than it was told.
+  _pg_exec "REVOKE \"$o\" FROM \"$a\";" >>"$VIBE_LOG_FILE" 2>&1 \
+    || die "Could not separate postgres role '$app' from '$owner'. See $VIBE_LOG_FILE."
+  _pg_exec "GRANT CONNECT ON DATABASE \"$d\" TO \"$a\";" >>"$VIBE_LOG_FILE" 2>&1 \
+    || die "Could not let postgres role '$app' connect to '$db'. See $VIBE_LOG_FILE."
+
+  log_ok "restricted database role ready for $slug" db="$db" user="$app"
 }
 
 # Quote-escape for SQL literals. We're inside double-quoted identifiers

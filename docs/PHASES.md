@@ -2838,6 +2838,19 @@ Append to this list as phases complete. Format:
     held no secret.
   - **Not verified.** No fresh Ubuntu host. Lines logged before the update
     stay in Docker's log for `vibe-caddy` (TROUBLESHOOTING.md, "Logs").
+- **2026-12-24 — Optional restricted database role (feat).** For Vibe QMS,
+  whose signed records must be append-only for its own server.
+  - Manifest `database.appUser` makes enable create a second login role that
+    owns nothing, and `@APP_DATABASE_URL@` puts its address in the env file.
+    See `docs/MANIFEST_SCHEMA.md`. An app without the field is unchanged.
+  - **Verified.** Enable and manifest tests in node:24-bookworm: 101 pass.
+    Against postgres:16-alpine the role could not update, delete, truncate,
+    drop or disable a trigger, or become the owner; a second run undid a
+    hand-made owner membership and replaced the password.
+  - **Not verified.** A real enable on an Ubuntu host, and a restore through
+    Vibe Backup or Standby.
+  - **Follow-up.** Re-vendor `console/manifest.schema.json` in
+    `vibe-sentinel-installer`, whose CI fails on a schema that differs.
 - **2026-12-07 — Tailscale serve port follows the mode (fix).** In LAN
   and domain mode Caddy publishes `0.0.0.0:443`, and the kernel refuses
   that bind while tailscaled holds 443 on the tailnet address. Serving

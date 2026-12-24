@@ -896,6 +896,32 @@ Omit for stateless apps. The appliance creates the database and role
 idempotently on the shared Postgres instance via `lib/db-bootstrap.sh`;
 the role gets only the privileges it needs on its own database.
 
+### `database.appUser` (optional)
+
+`user` **owns** the database, so whatever runs as `user` can undo any
+REVOKE or trigger on its tables. An app that must not be able to change its
+own records (signed statements, an audit trail) declares a second role:
+
+```jsonc
+"database": { "name": "vibe_qms", "user": "vibeqms", "appUser": "vibeqms_app" }
+```
+
+The appliance creates `appUser` with permission to connect and nothing else,
+and re-applies that on every enable. The app does the rest:
+
+- Its env template carries both `DATABASE_URL=@DATABASE_URL@` (the owner) and
+  `APP_DATABASE_URL=@APP_DATABASE_URL@` (the restricted role).
+- Its migrations run as the owner and grant `appUser` what it needs, table by
+  table. A one-shot service in the overlay is the usual place (see
+  `apps/vibe-1040.yml`), and `migrations.command` runs the same program.
+- Its overlay sets `DATABASE_URL: ""` on every long-running service, because
+  both URLs are in the one env file, and does not load `shared.env` there,
+  because that holds the superuser's password.
+
+`appUser` must differ from `user` and be unique across manifests. It limits
+the app, not the host: root on the box, or any container that loads
+`shared.env`, still has the superuser.
+
 ---
 
 ## `firstLogin`
