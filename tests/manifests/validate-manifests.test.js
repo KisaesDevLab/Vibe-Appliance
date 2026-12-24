@@ -42,6 +42,23 @@ const manifests = files.map((f) => ({
 const runtimeOf = (m) => m.runtime || 'appliance';
 const applianceManifests = () => manifests.filter(({ data }) => runtimeOf(data) === 'appliance');
 
+test('database roles: appUser differs from user, no role is shared, and the template carries its URL', () => {
+  const TMPL = path.join(__dirname, '..', '..', 'env-templates', 'per-app');
+  const seen = new Map();
+  for (const { file, data } of applianceManifests()) {
+    const db = data.database;
+    if (!db) continue;
+    for (const role of [db.user, db.appUser].filter(Boolean)) {
+      assert.ok(!seen.has(role), `${file}: database role "${role}" is already used by ${seen.get(role)}`);
+      seen.set(role, file);
+    }
+    if (db.appUser) {
+      const tmpl = fs.readFileSync(path.join(TMPL, `${data.slug}.env.tmpl`), 'utf8');
+      assert.match(tmpl, /^APP_DATABASE_URL=@APP_DATABASE_URL@$/m, `${file}: appUser needs APP_DATABASE_URL in its env template`);
+    }
+  }
+});
+
 test('there is at least one app manifest to check', () => {
   assert.ok(manifests.length > 0, 'no manifests found in ' + MANIFESTS_DIR);
 });
