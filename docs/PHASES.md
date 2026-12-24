@@ -3097,3 +3097,13 @@ Append to this list as phases complete. Format:
     stub `docker`. Both services were freshly installed and not set up.
   - **Not verified.** A configured backup, a paired standby, or a Duplicati
     with jobs.
+- **2026-12-10 — Sentinel follows Vibe Auth address changes (Q-A9).**
+  - In the console container, `identity.sh register-all` and `rebase` queue
+    a `sentinel-identity register` host action per installed Sentinel unit
+    (`rebase` only for one the host reports registered). From a host shell
+    they include Sentinel directly. `sync-idp-name` skips Sentinel (its
+    compose does not pass the label).
+  - The break-glass banner names Sentinel's sign-in address
+    (`<public URL>/api/auth/break-glass`), not "/login/local".
+  - Q-A6 (keep `sentinel-core`) and Q-A7 (accept the logout gap) decided.
+  - **Not verified.** Stand-ins only, as for Q-A2.
