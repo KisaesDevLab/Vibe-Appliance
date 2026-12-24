@@ -281,11 +281,48 @@ def redact_headers(manifests):
     return out
 
 
-def access_log_lines(indent, headers=()):
+def log_skip_paths(manifest):
+    """routing.logSkip.paths: requests no log may tie to a visitor."""
+    skip = (manifest.get("routing") or {}).get("logSkip") or {}
+    return [p for p in skip.get("paths") or [] if re.match(r"^/[A-Za-z0-9/_.*-]+$", p)]
+
+
+def private_logger(slug):
+    """The access logger's name on a vhost with routing.logSkip. Caddy files
+    that vhost's handler-error lines under the same name."""
+    return "private_" + re.sub(r"[^a-z0-9]", "_", slug)
+
+
+def private_error_log_lines(manifests):
+    """Handler errors (a 502 while the app restarts) of the vhosts that
+    declare routing.logSkip. log_skip only covers the ACCESS log: the error
+    line is written anyway, with the path and the visitor's address. So those
+    lines leave the default logger (private_exclude_lines) for this one, which
+    drops everything that identifies the visitor and keeps the rest, so a
+    stopped app still shows in `docker logs`."""
+    names = [private_logger(s) for s, m in manifests if log_skip_paths(m)]
+    if not names:
+        return []
+    out = ["\tlog private_errors {", "\t\toutput stdout",
+           "\t\tinclude " + " ".join(f"http.log.error.{n}" for n in names),
+           "\t\tformat filter {", "\t\t\twrap console", "\t\t\tfields {"]
+    out.extend(f"\t\t\t\t{f} delete" for f in
+               ("request>remote_ip", "request>remote_port", "request>client_ip",
+                "request>headers", "request>uri", "request>tls"))
+    out += ["\t\t\t}", "\t\t}", "\t}"]
+    return out
+
+
+def private_exclude_lines(manifests):
+    names = [private_logger(s) for s, m in manifests if log_skip_paths(m)]
+    return ["\t\texclude " + " ".join(f"http.log.error.{n}" for n in names)] if names else []
+
+
+def access_log_lines(indent, headers=(), name="", extra=()):
     """A site block's access log: stdout, console format, with the URL
     credentials filtered out (LOG_URL_REDACT) and `headers` deleted."""
     i2, i3, i4 = indent * 2, indent * 3, indent * 4
-    out = [f"{indent}log {{", f"{i2}output stdout", f"{i2}format filter {{",
+    out = [f"{indent}log {name + ' ' if name else ''}{{", f"{i2}output stdout", *extra, f"{i2}format filter {{",
            f"{i3}wrap console", f"{i3}fields {{"]
     out.extend(f"{i4}{field} {LOG_URL_REDACT}" for field in LOG_URL_FIELDS)
     out.extend(f"{i4}request>headers>{h} delete" for h in headers)
@@ -335,7 +372,10 @@ def render_vhost(slug, manifest, host, tls_internal=False):
     if tls_internal:
         lines.append("    tls internal")
     lines.append("    encode gzip zstd")
-    lines.extend(access_log_lines("    ", redact_headers([manifest])))
+    skip = log_skip_paths(manifest)
+    lines.extend(access_log_lines("    ", redact_headers([manifest]),
+                                  name=private_logger(slug) if skip else ""))
+    lines.extend(f"    log_skip {p}" for p in skip)
     lines.append("")
     client_ip = client_ip_lines(manifest, "    ")
     if client_ip:
@@ -1534,10 +1574,15 @@ def main():
         return re.sub(pattern, lambda _m: replacement.rstrip("\n"), text)
 
     body = substitute_block(body, "@VIBE_GLOBAL_SNIPPET@", global_snippet)
+    # Only the vhosts that were rendered with a private logger: path-mounted
+    # modes share one site log and do not apply routing.logSkip.
+    root_served = [(s, m) for s, m in enabled if f"log {private_logger(s)} {{" in vhost_blocks]
     # The default logger (global options) also takes the handler-error lines,
     # which carry the request URI and headers: same filter as the sites.
     body = substitute_block(body, "@VIBE_GLOBAL_LOG@",
-                            "\n".join(access_log_lines("\t", redact_headers(m for _s, m in enabled))))
+                            "\n".join(access_log_lines("\t", redact_headers(m for _s, m in enabled),
+                                                       extra=private_exclude_lines(root_served))
+                                      + private_error_log_lines(root_served)))
     body = substitute_block(body, "@VIBE_VHOSTS@",         vhost_blocks)
     body = substitute_block(body, "@VIBE_PATH_HANDLERS@",  path_blocks)
     # The catch-all's console default. LAN/Tailscale: this site IS the
