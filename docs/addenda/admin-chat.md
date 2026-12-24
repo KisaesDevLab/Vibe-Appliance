@@ -1,6 +1,6 @@
 # Vibe Appliance — Admin Chat Addendum
 
-> **Implementation status:** design only, nothing built. Scheduled as Phase 10 in `docs/PHASES.md`.
+> **Implementation status:** 10A and 10B are built. Neither has been tried with a real Anthropic key or on a fresh host; the steps are in `docs/ADMIN_CHAT_TEST.md`.
 
 Companion to `docs/PLAN.md`. Adds a support chat to the admin page. Claude can look at the appliance's status and logs by itself, and can propose a small set of changes. Every change needs a click from the admin and runs through the endpoint its button already uses.
 
@@ -29,9 +29,9 @@ Do not reuse `_testFetch` for the chat. It replaces every non-ASCII character in
 2. The server runs the tool loop: call Claude, run any read tools, send the results back, repeat.
 3. If Claude proposes a change, the server validates it, stores it under a random id and tells Claude it is waiting for the admin. The loop never runs a change itself.
 4. The browser shows a card. The server builds its text from the stored action and app, never from Claude's wording.
-5. On **Run**, the browser calls the existing endpoint, then marks the proposal settled. The server reads the app's current status itself and adds the outcome to the conversation as a new message.
+5. On the click, the browser claims the card, calls the existing endpoint, then asks the server to settle it. The server reads the outcome from `state.json` itself and sends it to Claude, which carries on or explains the failure. If another question is being answered, the outcome goes with the next one.
 
-A proposal works once and expires after 10 minutes. The browser claims it on the server just before calling the endpoint, and the server refuses a claim that is expired, used or unknown. This stops stale cards. It is not a security boundary, because the admin can always use the normal buttons. If the tab closes after the click, the script still runs, and the chat reports the outcome as unknown until status is checked.
+A proposal works once and expires after 10 minutes. The browser claims it on the server just before calling the endpoint, and the server refuses a claim that is expired, used or unknown. This stops stale cards. It is not a security boundary, because the admin can always use the normal buttons. If the tab reloads after the click, the script still runs. The page keeps asking until the script's lock is released, then shows how it ended. If the endpoint refused because something else was running, nothing ran, so the card stays usable.
 
 ## 4. Tools
 
@@ -44,9 +44,9 @@ A proposal works once and expires after 10 minutes. The browser claims it on the
 | `run_doctor` | `doctor.sh --json`, one run at a time |
 | `read_log` | Names in `LOG_NAMES`, filtered as in §5 |
 | `get_network_status` | Tunnel, Tailscale, hostnames, infra and host services |
-| `get_recent_changes` | Settings audit rows, already redacted when written |
-
-`LOG_NAMES` lists `enable-app.log` and `disable-app.log`, but nothing writes them: a console enable or disable logs to `bootstrap.log`, the default in `lib/log.sh`. Tell Claude to look there, or give the two scripts their own log files first.
+| `get_backup_status` | Vibe Backup's own status page and Duplicati's job list. Vibe Backup is found by the shape of its status, not its name |
+| `get_standby_status` | The Standby service's status page |
+| `get_recent_changes` | Settings audit rows: names and results, never values |
 
 No tool accepts a path, URL, container name or command. The console can read all of `/opt/vibe`, so a general file or shell tool would expose every secret on the box.
 
@@ -57,6 +57,7 @@ No tool accepts a path, URL, container name or command. The console can read all
 | `propose_enable` | `POST /api/v1/enable/:slug` |
 | `propose_disable` | `POST /api/v1/disable/:slug` |
 | `propose_update_check` | `POST /api/v1/update/check` |
+| `propose_prune_images` | `POST /api/v1/admin/prune-images` |
 
 Calling the existing endpoints keeps admin auth, the cross-site guard, rate limits, app locks and the standby refusal. The disable card says that staff lose access and that data is kept.
 
@@ -75,11 +76,12 @@ Env edits, secret rotation, password changes, volume recreation and restores are
 - **Redacted by pattern:** API keys, bearer tokens, passwords inside URLs, and query strings.
 - **Raw output withheld:** the scripts append command output to the same log files as their own entries. That includes the last 50 lines of container logs when an app fails, and migration and seed output, so it may hold client data. The rule is the same for every log: `read_log` returns only lines in the exact format `lib/log.sh` writes (`ts`, `phase`, `level`, `msg`, all strings) and says how many others it held back. Being valid JSON is not enough, because some apps log in JSON too.
 - **What that still covers:** tunnel problems and the cause of a failed image pull are logged in that format. `self-update.log` is almost all raw, so the chat reads the self-update status instead, which carries the reason for a failure. Output from a failed `compose up` is held back and needs sharing.
+- **Backup and sync errors:** these can quote a database row or a file name, so the text is held back like raw log lines. Claude gets the result, the times and each service's own health sentence.
 - **Sharing raw output:** sometimes it holds the actual error. Claude can ask for it, and the admin sees the redacted text on a card before choosing to send it.
 
 If the filter fails, the tool returns an error and nothing is sent.
 
-Ask Claude on the Logs page sends those raw lines today with no filter. Moving it onto the same filter is a separate fix.
+Ask Claude on the Logs page uses the same filter and review step.
 
 **Consent.** The API key's help text mentions only the Logs page. Widen it, and show a one-time notice the first time the chat opens, because a firm may have set the key for another feature.
 
@@ -120,13 +122,15 @@ A conversation that grows too long asks the admin to start a new one. Each answe
 | No internet, or Anthropic down | The reason, the diagnose command, and a link to doctor |
 | Key rejected, or out of credit | Anthropic's message and where to fix it |
 | Another action is running | The endpoint's own 409 text |
-| Box is a standby | Read tools work. Enable and disable are not offered |
+| Box is a standby | Read tools and the update check work. Enable and disable are not offered |
 | Console restarted | "This chat was lost when the console restarted", and a new chat |
 
 ## 9. Code layout
 
 - `console/lib/admin-chat.js`: loop, conversations and limits.
-- `console/lib/admin-chat-tools.js`: tool definitions and proposal validation.
+- `console/lib/admin-chat-tools.js`: the read tools.
+- `console/lib/admin-chat-actions.js`: the proposal tools, their cards and how an outcome is read.
+- `console/lib/doctor-run.js`: one shared doctor run, with a time limit.
 - `console/lib/redact.js`: the filter, as pure functions.
 - `console/ui/static/admin-chat.js`: the drawer. Claude's text never reaches `innerHTML`.
 - `console/server.js`: route registration only, passing dependencies in as `identity.js` does.
@@ -142,7 +146,7 @@ Reverse: clear the API key and the chat stops. It keeps no state on disk beyond 
 3. Planted container output, in plain text and in JSON, is withheld until the admin shares it.
 4. A tunnel failure and a failed image pull are diagnosed without sharing raw output.
 5. Each failure in §8 shows its message, and the rest of the admin page keeps working.
-6. The chat works on Haiku 4.5, Sonnet 5.5 and Opus 5.5.
+6. The chat works on Haiku 5.5, Sonnet 5.5 and Opus 5.5.
 7. A fixture manifest appears in the chat with no code change.
 
 **10B. Proposed actions**
@@ -153,4 +157,4 @@ Reverse: clear the API key and the chat stops. It keeps no state on disk beyond 
 4. Enable, disable and update check each work from a card, and a busy lock shows the 409 text.
 5. Killing the console mid-action and retrying converges.
 
-10A ships the redaction filter, so 10B does not start until 10A passes. Both are in the first release.
+10A ships the redaction filter, so 10B was to wait until 10A passed. The owner chose on 2026-12-16 to build 10B first and test both together. Both are in the first release.

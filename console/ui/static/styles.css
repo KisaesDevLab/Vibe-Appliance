@@ -573,6 +573,8 @@ table.containers td.col-name { font-family: var(--mono); }
 }
 .chat__card p { margin: 0 0 0.5rem; }
 .chat__card pre { max-height: 16rem; overflow: auto; margin: 0.5rem 0; font-size: 0.78rem; white-space: pre-wrap; }
+.chat__card--proposal { border-left: 3px solid var(--accent); }
+.chat__refused { color: var(--bad); }
 .chat__card--error { border-left: 3px solid var(--bad); }
 .chat__usage, .chat__status { font-size: 0.8rem; color: var(--text-muted); }
 .chat__status { min-height: 1.4em; margin: 0; padding: 0 1rem; }

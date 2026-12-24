@@ -35,6 +35,7 @@ const tsServe = require('./lib/tailscale-serve');
 const redact = require('./lib/redact');
 const { createAdminChat, buildSystemPrompt } = require('./lib/admin-chat');
 const { createChatTools } = require('./lib/admin-chat-tools');
+const { createChatActions } = require('./lib/admin-chat-actions');
 const { createDoctorRunner } = require('./lib/doctor-run');
 
 // ----- config -----------------------------------------------------------
@@ -6608,7 +6609,8 @@ app.post('/api/v1/admin/analyze-log', requireAdmin, async (req, res) => {
 });
 
 // --- Admin support chat -------------------------------------------------
-// Read-only: see console/lib/admin-chat.js and docs/addenda/admin-chat.md.
+// Claude reads and proposes; only the admin's click changes anything. See
+// console/lib/admin-chat.js and docs/addenda/admin-chat.md.
 
 const CHAT_DEFAULT_MODEL = 'claude-opus-5-5';
 const CHAT_NOTICE_KEY    = 'admin_chat_notice_accepted';
@@ -6658,15 +6660,58 @@ const adminChat = createAdminChat({
     recentChanges: (limit) => db.prepare(
       "SELECT ts, category, setting, result FROM settings_audit WHERE category != 'ai-support' ORDER BY ts DESC LIMIT ?",
     ).all(limit),
+    standbyStatus: () => internalStatus(STANDBY_UPSTREAM),
+    backupApps,
+    duplicati: async () => {
+      const d = await duplicatiStatus();
+      const env = parseEnvFile(path.join(ENV_DIR, 'appliance.env'));
+      return { container: d.containerStatus, destination: env.BACKUP_DESTINATION_TYPE || 'none chosen',
+        jobs: d.jobs === null ? 'could not be read' : d.jobs, last_run: d.lastBackup ? d.lastBackup.ts : (d.jobs === null ? 'could not be read' : 'none recorded'),
+        ...(d.probeError ? { problem: 'Duplicati did not let the console read its job list. Open Duplicati from Configuration, Backup to check.' } : {}) };
+    },
+  }),
+  actions: createChatActions({
+    manifests: MANIFESTS,
+    readState,
+    isBusy: (_kind, slug) => (slug ? SLUG_LOCKS.has(slug) : globalLockHeld()),
+    readLog: (name) => tailFile(path.join(LOGS_DIR, name), 64 * 1024),
   }),
   audit: (event, details) => {
     try {
       ANALYZE_LOG_AUDIT_STMT.run(new Date().toISOString(), ADMIN_USER, 'ai-support', event, null, null,
-        details.outcome && details.outcome !== 'answered' ? 'failed' : 'saved', JSON.stringify(details));
+        details.outcome && !['answered', 'done'].includes(details.outcome) ? 'failed' : 'saved', JSON.stringify(details));
     } catch (err) { log('warn', 'admin-chat audit failed', { err: err.message }); }
   },
   log,
 });
+
+// GET one internal service's JSON status over vibe_net.
+async function internalStatus(upstream) {
+  const r = await fetch(`http://${upstream}/api/status`, { signal: AbortSignal.timeout(8000) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+// Backup apps, found by shape and not by name: an internal app behind the
+// console proxy whose /api/status has a health headline and a list of
+// backups. Vibe Backup is today's only one. One that is off, or not
+// answering, cannot be recognised that way; "backup" in its name is enough to
+// mention it.
+async function backupApps() {
+  const apps = readState().apps || {};
+  const rows = await Promise.all(Object.values(MANIFESTS).filter(consoleProxiedApp).map(async (m) => {
+    const enabled = (apps[m.slug] || {}).enabled === true;
+    let status = null;
+    if (enabled) {
+      try { status = await internalStatus(m.routing.default_upstream); } catch (err) {
+        log('warn', 'admin-chat: app status not readable', { slug: m.slug, err: err.message });
+      }
+      if (status && !(status.health && status.health.headline && 'backups' in status)) return null;
+    }
+    return status || /backup/i.test(m.displayName) ? { name: m.displayName, enabled, status } : null;
+  }));
+  return rows.filter(Boolean);
+}
 
 const CHAT_ID_RE = /^[a-f0-9]{32}$/;
 function chatId(req, res, next) {
@@ -6697,6 +6742,10 @@ app.get('/api/v1/admin/chat/:id', requireAdmin, chatId, (req, res) => res.json(a
 app.post('/api/v1/admin/chat/:id/share', requireAdmin, testRateLimit, chatId, chatNotice,
   (req, res) => res.json(adminChat.share(req.params.id, (req.body || {}).digest)));
 app.post('/api/v1/admin/chat/:id/stop', requireAdmin, chatId, (req, res) => res.json(adminChat.stop(req.params.id)));
+app.post('/api/v1/admin/chat/:id/proposals/:pid/:step(claim|settle|dismiss)', requireAdmin, chatId, (req, res) => {
+  if (!CHAT_ID_RE.test(req.params.pid)) return res.status(400).json({ ok: false, code: 'bad-id', message: 'Invalid card id.' });
+  res.json(adminChat[req.params.step](req.params.id, req.params.pid, req.body || {}));
+});
 app.delete('/api/v1/admin/chat/:id', requireAdmin, chatId, (req, res) => res.json(adminChat.remove(req.params.id)));
 
 // Real send via Resend or Postmark. Body: { EMAIL_PROVIDER, EMAIL_FROM,
@@ -6908,9 +6957,7 @@ app.post('/api/v1/admin/test/sms', requireAdmin, testRateLimit, async (req, res)
 // call fails (Duplicati versions vary in auth shape, the daemon may be
 // mid-restart, etc.), the response still carries everything else so
 // the UI's Open Duplicati button keeps working.
-app.get('/api/v1/admin/backup/info', requireAdmin, async (_req, res) => {
-  const state = readState();
-  const config = state.config || {};
+async function duplicatiStatus() {
   const dupWebPw = process.env.DUPLICATI__WEBSERVICE_PASSWORD || '';
   const passphraseSet = !!(process.env.DUPLICATI_PASSPHRASE || '').trim();
 
@@ -6923,24 +6970,13 @@ app.get('/api/v1/admin/backup/info', requireAdmin, async (_req, res) => {
     containerStatus = 'not-found';
   }
 
-  // Duplicati URL — admin tooling, LAN/Tailscale-only by design. Use
-  // the host LAN IP + emergency-proxy port (UFW-gated to RFC1918 +
-  // Tailscale CGNAT) so the link works without depending on the
-  // `backup.<domain>` subdomain resolving (it isn't published on the
-  // public tunnel — see admin.html "Admin and infra subdomains are
-  // LAN/Tailscale-only"). Mirrors /api/v1/first-login's _infra_duplicati_web
-  // so the operator sees the same link no matter which page they're on.
-  let webUrl = null;
-  if (config.host_ip) {
-    webUrl = `http://${config.host_ip}:5198/`;
-  }
-
   // Last-backup probe — best effort. Duplicati's API auth differs by
   // version (2.0 supports HTTP Basic, 2.1+ uses cookie-based login).
   // Try Basic first because it's a single round-trip; fall back to
   // null on any failure. The button + creds still work either way.
   let lastBackup = null;
   let probeError = null;
+  let jobs = null; // null: could not be read
   if (containerStatus === 'running' && dupWebPw) {
     try {
       const auth = 'Basic ' + Buffer.from(':' + dupWebPw, 'utf8').toString('base64');
@@ -6951,6 +6987,7 @@ app.get('/api/v1/admin/backup/info', requireAdmin, async (_req, res) => {
       });
       if (r.ok) {
         const data = await r.json().catch(() => null);
+        if (Array.isArray(data)) jobs = data.length;
         if (Array.isArray(data) && data.length) {
           // Each entry has shape { Backup: {...}, Schedule: {...} }.
           // LastRun may live on Backup.Metadata.LastBackupFinished or
@@ -6977,6 +7014,24 @@ app.get('/api/v1/admin/backup/info', requireAdmin, async (_req, res) => {
     } catch (err) {
       probeError = err && err.name === 'AbortError' ? 'duplicati api timeout' : (err.message || 'probe failed');
     }
+  }
+  return { containerStatus, dupWebPw, passphraseSet, lastBackup, probeError, jobs };
+}
+
+app.get('/api/v1/admin/backup/info', requireAdmin, async (_req, res) => {
+  const config = readState().config || {};
+  const { containerStatus, dupWebPw, passphraseSet, lastBackup, probeError } = await duplicatiStatus();
+
+  // Duplicati URL — admin tooling, LAN/Tailscale-only by design. Use
+  // the host LAN IP + emergency-proxy port (UFW-gated to RFC1918 +
+  // Tailscale CGNAT) so the link works without depending on the
+  // `backup.<domain>` subdomain resolving (it isn't published on the
+  // public tunnel — see admin.html "Admin and infra subdomains are
+  // LAN/Tailscale-only"). Mirrors /api/v1/first-login's _infra_duplicati_web
+  // so the operator sees the same link no matter which page they're on.
+  let webUrl = null;
+  if (config.host_ip) {
+    webUrl = `http://${config.host_ip}:5198/`;
   }
 
   res.json({
