@@ -1367,6 +1367,18 @@ _persist_applied_labels() {
   fi
 }
 
+_app_is_enabled() {
+  python3 - "$VIBE_STATE_FILE" "$1" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        on = json.load(f).get("apps", {}).get(sys.argv[2], {}).get("enabled") is True
+except (OSError, ValueError):
+    on = False
+sys.exit(0 if on else 1)
+PYEOF
+}
+
 _render_app_env() {
   # $5 (src) is the EXISTING env file to preserve values from; defaults
   # to $out for the real enable path, where they are the same file. The
@@ -1794,6 +1806,33 @@ a = sys.argv[1:]
 print(json.dumps(dict(zip(a[0::2], a[1::2]))))
 ' "${generated_kv[@]}")"
     fi
+  fi
+
+  # Another app's key, for calling that app: `from: "app:<slug>:<KEY>"`.
+  # Copied from the other app's env file on EVERY render, never preserved:
+  # that file is the one place the key is made, so a new one there must
+  # reach here. Blank while the other app is off, and the marker is filled
+  # either way, so pre-flight never fails for an app that is not there.
+  local peer_pairs p_name p_slug p_key p_value
+  peer_pairs="$(_manifest_field "$manifest" 'chr(10).join(e["name"] + " " + " ".join(e["from"].split(":")[1:]) for section in ("required", "optional") for e in (data.get("env", {}).get(section) or []) if isinstance(e.get("from"), str) and e["from"].startswith("app:"))' 2>/dev/null || true)"
+  if [[ -n "$peer_pairs" ]]; then
+    while read -r p_name p_slug p_key; do
+      p_key="${p_key%%[![:print:]]*}"
+      [[ -n "$p_name" && -n "$p_slug" && -n "$p_key" ]] || continue
+      p_value=""
+      if _app_is_enabled "$p_slug" && [[ -f "${VIBE_ENV_DIR}/${p_slug}.env" ]]; then
+        p_value="$(_extract_env_value "${VIBE_ENV_DIR}/${p_slug}.env" "$p_key")"
+      fi
+      if [[ -z "$p_value" ]]; then
+        log_info "$slug has no key for $p_slug, which is off or has not made one" \
+                 hint="enable $p_slug, then re-run: vibe enable $slug"
+      fi
+      generated_json="$(python3 -c '
+import json, sys
+d = json.loads(sys.argv[1]); d[sys.argv[2]] = sys.argv[3]
+print(json.dumps(d))
+' "$generated_json" "$p_name" "$p_value")"
+    done <<< "$peer_pairs"
   fi
 
   # DB and redis target details from manifest.

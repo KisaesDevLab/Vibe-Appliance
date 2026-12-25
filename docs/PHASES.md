@@ -2838,6 +2838,26 @@ Append to this list as phases complete. Format:
     held no secret.
   - **Not verified.** No fresh Ubuntu host. Lines logged before the update
     stay in Docker's log for `vibe-caddy` (TROUBLESHOOTING.md, "Logs").
+- **2026-12-24 — A key between the console and Vibe Backup, and a summary for Vibe QMS (feat).**
+  - **Console key.** Vibe Backup signs nobody in, and every container on
+    `vibe_net` can reach it. `routing.consoleKey` names an env var that
+    `enable-app.sh` fills once. The console sends it as
+    `X-Vibe-Console-Key` and drops any that a visitor sent. It takes effect
+    with the Vibe Backup release that checks it (Vibe-Backup #3); older ones
+    ignore it.
+  - **Existing installs.** `update.sh` does not re-render an app's env, so
+    they need `sudo vibe enable vibe-backup` once. `vibe doctor` warns until
+    then.
+  - **Summary.** `GET http://vibe-console:3009/api/qms-summary`, for an app
+    whose manifest has `summaryReader`. A port of its own because Caddy
+    publishes 3000. A fact that cannot be read makes the answer a 503.
+  - **Copied keys.** `from: "app:<slug>:<KEY>"` fills a marker from another
+    app's env file on every render, blank while that app is off.
+  - **Verified.** Console suite in node:24-bookworm. The real console, Vibe
+    Backup (#3 and v0.6.1) and Standby (from source) on a throwaway network,
+    with settings rendered by `_render_app_env`, read by Vibe QMS's own code.
+  - **Not verified.** A real appliance, a running tunnel or tailnet, a paired
+    standby, a configured backup, or `vibe doctor` as a whole.
 - **2026-12-24 — Optional restricted database role (feat).** For Vibe QMS,
   whose signed records must be append-only for its own server.
   - Manifest `database.appUser` makes enable create a second login role that
