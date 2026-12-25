@@ -807,7 +807,7 @@ cmd_rollback() {
 
   if [[ "$with_db" == "--with-db" ]]; then
     log_step "restoring DB from $chosen_backup"
-    if ! _pg_restore_for_app "$slug" "$db_name" "$chosen_backup"; then
+    if ! _pg_restore_for_app "$slug" "$db_name" "$chosen_backup" "$manifest"; then
       _state_app_set "$slug" db_dirty true
       die "DB restore from $chosen_backup failed — see $VIBE_LOG_FILE. Containers are stopped; fix the cause, then re-run: sudo bash /opt/vibe/appliance/update.sh $slug --rollback --with-db"
     fi
@@ -1090,11 +1090,11 @@ _wait_for_extra_health() {
   # Plain join, not an f-string — escaped quotes inside an f-string reach
   # _manifest_field's eval() as an illegal escape and the whole check
   # silently disappears (see the note in lib/enable-app.sh).
-  targets="$(_manifest_field "$manifest" '"\n".join(" ".join([e["name"], e["upstream"], e["path"]]) for e in (data.get("health_extra") or []))')"
+  targets="$(_manifest_field "$manifest" '"\n".join(" ".join([e["name"], e["upstream"], e["path"], "advisory" if e.get("advisory") else "required"]) for e in (data.get("health_extra") or []))')"
   [[ -n "$targets" ]] || return 0
 
-  local name upstream path deadline rc=0
-  while read -r name upstream path; do
+  local name upstream path kind deadline rc=0
+  while read -r name upstream path kind; do
     [[ -n "$name" ]] || continue
     log_step "waiting for $slug/$name health" upstream="$upstream" path="$path"
     deadline=$(( $(date +%s) + 60 ))
@@ -1105,6 +1105,12 @@ _wait_for_extra_health() {
       fi
       sleep 3
     done
+    if [[ "$kind" == "advisory" ]]; then
+      # advisory: the app degrades without this tier — never roll back a
+      # good update because of it.
+      log_warn "$slug/$name did not answer http://${upstream}${path} within 60s; keeping the update, $slug runs without it" diagnose="sudo docker logs --tail 50 ${upstream%:*}"
+      continue
+    fi
     log_error "$slug/$name did not answer http://${upstream}${path} within 60s"
     rc=1
   done <<< "$targets"
@@ -1155,7 +1161,7 @@ _do_rollback() {
     log_step "restoring DB from $backup_path"
     local db_name
     db_name="$(_manifest_field "$manifest" 'data["database"]["name"]')"
-    if ! _pg_restore_for_app "$slug" "$db_name" "$backup_path"; then
+    if ! _pg_restore_for_app "$slug" "$db_name" "$backup_path" "$manifest"; then
       rc=1
       _state_app_set "$slug" db_dirty true
       log_error "DB restore FAILED — the database may still hold the NEW (migrated) schema while the OLD image is about to start."
@@ -1217,15 +1223,40 @@ _identity_recheck_after_restore() {
   bash "${APPLIANCE_DIR}/lib/identity.sh" recheck-breakglass "$slug" "$reason"     || log_warn "the break-glass re-check for ${slug} could not run. Run it by hand: sudo vibe identity recheck-breakglass ${slug}" slug="$slug"
 }
 
+# The dump carries the tables' owners and grants, but nothing about the
+# database itself: who owns it and who may connect. Those are set again here
+# to what lib/db-bootstrap.sh sets on every enable. Without that, the
+# superuser owned the restored database, so until the next enable the app's
+# own role could not create a table (the next update's migrations failed) and
+# every other app's role could connect.
 _pg_restore_for_app() {
-  local slug="$1" db_name="$2" backup_path="$3"
+  local slug="$1" db_name="$2" backup_path="$3" manifest="$4"
+  local role owner="" connect=""
+  # Read before anything is dropped. A role that does not exist is left out:
+  # CREATE DATABASE would fail on it with the old database already gone.
+  for role in $(_manifest_field "$manifest" '" ".join(r for r in (data.get("database",{}).get(k) for k in ("user","appUser")) if r)'); do
+    [[ "$role" =~ ^[a-z][a-z0-9_]*$ ]] || continue
+    [[ "$(docker exec -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
+      psql -U "${POSTGRES_USER:-postgres}" -d postgres -tAc "SELECT 1 FROM pg_roles WHERE rolname = '${role}';" 2>>"$VIBE_LOG_FILE")" == "1" ]] || continue
+    [[ -n "$owner" ]] || owner="$role"
+    connect+="${connect:+, }\"${role}\""
+  done
   # Drop and recreate the database, then pipe the gz dump in.
   docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
     -c "DROP DATABASE IF EXISTS \"${db_name}\" WITH (FORCE);" >>"$VIBE_LOG_FILE" 2>&1 || return 1
   docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
-    -c "CREATE DATABASE \"${db_name}\";" >>"$VIBE_LOG_FILE" 2>&1 || return 1
+    -c "CREATE DATABASE \"${db_name}\"${owner:+ OWNER \"${owner}\"};" >>"$VIBE_LOG_FILE" 2>&1 || return 1
+  if [[ -n "$connect" ]]; then
+    docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
+      psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
+      -c "GRANT CONNECT ON DATABASE \"${db_name}\" TO ${connect};" \
+      -c "REVOKE CONNECT ON DATABASE \"${db_name}\" FROM PUBLIC;" >>"$VIBE_LOG_FILE" 2>&1 || return 1
+  else
+    log_warn "the database role for $slug was not found, so the restored database has no owner of its own" \
+      "fix:sudo bash ${APPLIANCE_DIR}/lib/enable-app.sh $slug"
+  fi
   gunzip -c "$backup_path" | docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "$db_name" \
     >>"$VIBE_LOG_FILE" 2>&1

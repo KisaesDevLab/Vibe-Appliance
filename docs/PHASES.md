@@ -2838,6 +2838,39 @@ Append to this list as phases complete. Format:
     held no secret.
   - **Not verified.** No fresh Ubuntu host. Lines logged before the update
     stay in Docker's log for `vibe-caddy` (TROUBLESHOOTING.md, "Logs").
+- **2026-12-25 — Vibe Standby checked against every app (fix).**
+  - **Drill reached live files.** A named volume over a host folder (`o: bind`,
+    as Vibe QMS will use) was passed to the practice drill unchanged, so the
+    drill would have used `/opt/vibe/data` itself, not its copy. It now gets
+    the copy. A volume on another disk or server is reported "not drilled".
+  - **App test left out needed apps.** It followed `depends`, which only names
+    postgres and redis. It now follows `requiredApps`: a test of Vibe 1040 or
+    Recap starts the AI router too.
+  - **Kept true.** `tests/standby/all-apps.test.js` fails when an overlay keeps
+    files where the standby does not copy them, or needs an app the test omits.
+    A database's restricted second role is tested through a real restore.
+  - **Not verified.** Two real boxes (`docs/STANDBY_TWO_BOX_TEST.md`), and the
+    firm's apps running inside a drill.
+- **2026-12-24 — A key between the console and Vibe Backup, and a summary for Vibe QMS (feat).**
+  - **Console key.** Vibe Backup signs nobody in, and every container on
+    `vibe_net` can reach it. `routing.consoleKey` names an env var that
+    `enable-app.sh` fills once. The console sends it as
+    `X-Vibe-Console-Key` and drops any that a visitor sent. It takes effect
+    with the Vibe Backup release that checks it (Vibe-Backup #3); older ones
+    ignore it.
+  - **Existing installs.** `update.sh` does not re-render an app's env, so
+    they need `sudo vibe enable vibe-backup` once. `vibe doctor` warns until
+    then.
+  - **Summary.** `GET http://vibe-console:3009/api/qms-summary`, for an app
+    whose manifest has `summaryReader`. A port of its own because Caddy
+    publishes 3000. A fact that cannot be read makes the answer a 503.
+  - **Copied keys.** `from: "app:<slug>:<KEY>"` fills a marker from another
+    app's env file on every render, blank while that app is off.
+  - **Verified.** Console suite in node:24-bookworm. The real console, Vibe
+    Backup (#3 and v0.6.1) and Standby (from source) on a throwaway network,
+    with settings rendered by `_render_app_env`, read by Vibe QMS's own code.
+  - **Not verified.** A real appliance, a running tunnel or tailnet, a paired
+    standby, a configured backup, or `vibe doctor` as a whole.
 - **2026-12-24 — Optional restricted database role (feat).** For Vibe QMS,
   whose signed records must be append-only for its own server.
   - Manifest `database.appUser` makes enable create a second login role that
@@ -3012,6 +3045,17 @@ Append to this list as phases complete. Format:
   - The filter is shared with the planned admin chat.
   - **Verified.** Console suite in node:24-bookworm: 720 pass, 0 fail, 1
     skipped. Not run on a real host or against the live Anthropic API.
+- **2026-12-24 — A database rollback keeps the database's owner (fix).**
+  `update.sh`, both for `--rollback --with-db` and the automatic rollback of
+  a failed update, recreated the database owned by the superuser and open to
+  every role. Until the next enable the app's own role could not create a
+  table, so the next update failed if its migrations did, and other apps'
+  roles could connect (they still could not read the tables). It now sets the
+  owner and the right to connect as `lib/db-bootstrap.sh` does.
+  - **Verified.** `tests/enable/restore-owner.test.js`; full console suite in
+    node:24-bookworm: 791 pass, 1 skipped; the dump and restore functions
+    against postgres:16-alpine, with and without the change.
+  - **Not verified.** A rollback on an Ubuntu host.
 - **2026-12-23 — Vibe MyBooks keeps an adopted encryption key, runs its
   worker and knows its public URL; two console faults on the Network page
   (fix).** Found moving a standalone production MyBooks into an appliance on

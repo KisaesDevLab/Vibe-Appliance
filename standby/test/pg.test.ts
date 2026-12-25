@@ -103,3 +103,35 @@ test("pg: a swap interrupted between its two renames is rolled back on the next 
   assert.equal((await s.sql("vibe_tb_db", "SELECT count(*) FROM entries"))[0]![0], "2000");
   assert.equal(await s.recoverSwap("vibe_tb_db"), "none");
 });
+
+test("pg: an app's restricted second role (database.appUser) works after a restore, and is still restricted", { skip }, async () => {
+  const db = "vibe_two_role_db", dump = join(dir, "two.dump"), globals = join(dir, "two-globals.sql");
+  await p.sql("postgres", "CREATE ROLE two_owner LOGIN PASSWORD 'owner-pw'");
+  await p.sql("postgres", "CREATE ROLE two_app LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'app-pw'");
+  await p.sql("postgres", `CREATE DATABASE ${db} OWNER two_owner`);
+  try {
+    // As the app's own migration does it: the owner grants, now and for tables still to come.
+    const owner = new Pg({ ...primary.conn, user: "two_owner", password: "owner-pw" });
+    await owner.sql(db, `CREATE TABLE signed (id int); INSERT INTO signed VALUES (1);
+      GRANT SELECT, INSERT ON signed TO two_app; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO two_app;`);
+    const fig = await p.captureDatabase(db, dump);
+    await p.dumpGlobals(globals);
+
+    await s.applyGlobals(globals);
+    assert.equal(await s.restoreIncoming(db, dump, fig.owner), "");
+    assert.deepEqual(await s.verifyIncoming(db, fig), []);
+    await s.swap(db);
+
+    const app = new Pg({ ...standby.conn, user: "two_app", password: "app-pw" });
+    await app.sql(db, "INSERT INTO signed VALUES (2)");
+    assert.equal((await app.sql(db, "SELECT count(*) FROM signed"))[0]![0], "2");
+    await assert.rejects(app.sql(db, "DELETE FROM signed"), /permission denied/);
+    await assert.rejects(app.sql(db, "DROP TABLE signed"), /must be owner/);
+    // The next update's migration still runs as the owner, and its new tables are readable.
+    const sOwner = new Pg({ ...standby.conn, user: "two_owner", password: "owner-pw" });
+    await sOwner.sql(db, "CREATE TABLE later (id int)");
+    assert.equal((await app.sql(db, "SELECT count(*) FROM later"))[0]![0], "0");
+  } finally {
+    for (const x of [p, s]) await x.sql("postgres", `DROP DATABASE IF EXISTS ${db} WITH (FORCE)`);
+  }
+});

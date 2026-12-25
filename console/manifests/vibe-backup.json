@@ -13,7 +13,8 @@
   "ports": { "server": 4000 },
 
   "routing": {
-    "default_upstream": "vibe-backup:4000"
+    "default_upstream": "vibe-backup:4000",
+    "consoleKey": "VIBE_BACKUP_CONSOLE_KEY"
   },
 
   "userFacing": false,
@@ -23,7 +24,9 @@
   "env": {
     "required": [
       { "name": "DOCKER_HOST", "from": "static:tcp://vibe-backup-socket-proxy:2375", "doc": "Filtered Docker socket proxy — never the raw socket. Endpoint allowlist: docs/socket-proxy.md in the Vibe-Backup repo." },
-      { "name": "VIBE_BACKUP_PG_CONTAINER", "from": "static:vibe-postgres", "doc": "The appliance's Postgres container; dumps exec inside it so tooling always matches the server version." }
+      { "name": "VIBE_BACKUP_PG_CONTAINER", "from": "static:vibe-postgres", "doc": "The appliance's Postgres container; dumps exec inside it so tooling always matches the server version." },
+      { "name": "VIBE_BACKUP_CONSOLE_KEY", "from": "generated:hex32", "secret": true, "doc": "Sent by the console with each request it passes on. With it set, nothing but the health check answers without it. A Vibe Backup from before 2026-12-24 ignores it." },
+      { "name": "VIBE_BACKUP_SUMMARY_KEY", "from": "generated:hex32", "secret": true, "doc": "Opens GET /api/qms-summary on port 4001 to Vibe QMS, and nothing else: when the last backup and restore test worked, in dates and counts." }
     ],
     "optional": [
       { "name": "VIBE_BACKUP_LOCAL_REPO", "doc": "Local restic repository path (USB/NAS mount). Empty = B2 only, warned about in the console." },
