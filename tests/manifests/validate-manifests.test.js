@@ -1126,6 +1126,7 @@ test('a foreign-runtime unit is never offered to the customer landing page', () 
 const INTERNAL_PORTS = {
   'vibe-files-portal': [3102 /* Vibe Notes */, 3103 /* Vibe 1099 */],
   'vibe-notes':        [3111 /* other apps' messages to staff */],
+  'vibe-backup':       [4001 /* Vibe QMS */],
 };
 const REPO = path.join(__dirname, '..', '..');
 const readRepo = (...p) => fs.readFileSync(path.join(REPO, ...p), 'utf8');
@@ -1177,6 +1178,18 @@ test('an app with an internal port publishes nothing to the host', () => {
       `apps/${slug}.yml: publishes a port to the host; reach it through Caddy instead`);
     assert.doesNotMatch(compose, /network_mode["']?\s*:\s*["']?host/,
       `apps/${slug}.yml: host networking would open its internal ports`);
+  }
+});
+
+test('the console\'s summary port is not published and no proxy names it', () => {
+  const { PORT } = require('../../console/lib/qms-summary');
+  const named = new RegExp(`(^|\\D)${PORT}(\\D|$)`, 'm');
+  for (const p of [['docker-compose.yml'], ['caddy', 'Caddyfile.tmpl'], ['lib', 'render-caddyfile.sh'], ['lib', 'render-haproxy.sh'],
+    ['lib', 'ufw-rules.sh'], ['infra', 'cloudflared.yml'], ['infra', 'cloudflared-up.sh']]) {
+    assert.doesNotMatch(readRepo(...p), named, `${p.join('/')} names ${PORT}`);
+  }
+  for (const { file, data } of manifests) {
+    for (const { at, value } of routingValues(data)) assert.doesNotMatch(value, new RegExp(`console:${PORT}`), `${file}: ${at}`);
   }
 });
 
