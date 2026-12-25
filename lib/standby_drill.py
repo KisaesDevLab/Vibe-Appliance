@@ -20,8 +20,9 @@ drill from touching the verified copy or the outside world:
   - no published ports, no extra hosts, restart "no" (a reboot mid-drill
     brings nothing back), pull_policy "never" (only the images this box
     already pulled for the primary's version);
-  - bind mounts: /opt/vibe/data -> the drill's copy-on-write view of the
-    mirror; not-replicated data (postgres, redis, ...) -> empty scratch;
+  - bind mounts, and named volumes that are host folders underneath:
+    /opt/vibe/data -> the drill's copy-on-write view of the mirror;
+    not-replicated data (postgres, redis, ...) -> empty scratch;
     /opt/vibe/env -> the drill's copy of the restored settings. Any other
     host path, the Docker socket, privileged mode, host networking,
     devices or an external volume make that app "not drilled", never
@@ -78,6 +79,21 @@ def map_bind(src, vibe, drill):
     raise Unsafe("it mounts a host path outside the app data (%s)" % src)
 
 
+def volume_bind(name, decl):
+    """(host path, read-only) of a named volume that is really a host folder
+    (local driver, `type: none`, `o: bind`), None for a plain Docker volume.
+    Anything else is a disk the drill cannot copy: Unsafe."""
+    opts = decl.get("driver_opts") or {}
+    if (decl.get("driver") or "local") != "local":
+        raise Unsafe("it uses a volume with its own driver (%s)" % name)
+    if not opts:
+        return None
+    flags = str(opts.get("o") or "").split(",")
+    if not opts.get("device") or not ({"bind", "rbind"} & set(flags)):
+        raise Unsafe("it uses a volume on another disk or server (%s)" % name)
+    return opts["device"], "ro" in flags
+
+
 def drill_service(name, svc, vibe, drill, top_volumes):
     for key, why in (("privileged", "it runs privileged"), ("devices", "it uses host devices"),
                      ("pid", "it shares the host's processes"), ("ipc", "it shares host memory")):
@@ -106,6 +122,12 @@ def drill_service(name, svc, vibe, drill, top_volumes):
             decl = top_volumes.get(v.get("source"), {}) if v.get("source") else {}
             if decl.get("external"):
                 raise Unsafe("it uses an external volume (%s)" % v.get("source"))
+            # A named volume over a host folder is a bind mount by another
+            # name: it gets the drill's copy of that folder, never the folder.
+            bound = volume_bind(v.get("source"), decl)
+            if bound:
+                v = {"type": "bind", "source": map_bind(bound[0], vibe, drill), "target": v["target"],
+                     "read_only": bool(v.get("read_only") or bound[1]), "bind": {"create_host_path": True}}
         elif t not in ("tmpfs",):
             raise Unsafe("it uses a %s mount" % t)
         vols.append(v)
