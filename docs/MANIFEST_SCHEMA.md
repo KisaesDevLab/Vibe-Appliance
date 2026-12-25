@@ -527,6 +527,23 @@ lines), for values that carry client data or credentials (file names,
 Payroll's kiosk tokens). `logRedact.query` is still accepted but has no effect: the
 whole query is already dropped, and Caddy takes one filter per field.
 
+### `routing.consoleKey`
+
+```jsonc
+"routing": {
+  "default_upstream": "vibe-backup:4000",
+  "consoleKey": "VIBE_BACKUP_CONSOLE_KEY"
+}
+```
+
+For a console-proxied app (`userFacing: false`, no `subdomains[]`), whose only
+door is the console's login. Every container on `vibe_net` can still reach it
+directly. This names the app's env var that holds a key. The console sends its
+value as `X-Vibe-Console-Key` with every request, and the app refuses requests
+without it (all but its health check). Declare the variable in `env` with
+`"from": "generated:hex32"`. While the app's env file has no value, the console
+sends nothing, so an install from before the key works as it did.
+
 ### `routing.logSkip`
 
 ```jsonc
