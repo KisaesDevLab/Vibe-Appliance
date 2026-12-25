@@ -886,6 +886,66 @@ check_standby_boot_hold() {
   fi
 }
 
+check_app_keys() {
+  _check_begin "Keys between the console and the apps"
+  # enable-app.sh makes these, and update.sh does not re-render an app's
+  # settings. So an app that was on before a key existed has none until it
+  # is enabled again, and until then it answers whoever can reach it.
+  local missing
+  missing="$(python3 - "$VIBE_STATE_FILE" "${VIBE_DIR}/env" "${APPLIANCE_DIR}/console/manifests" <<'PYEOF'
+import json, os, sys
+state, env_dir, manifests = sys.argv[1:]
+def env(slug):
+    rows = {}
+    try:
+        with open(os.path.join(env_dir, slug + ".env")) as f:
+            for line in f:
+                k, eq, v = line.strip().partition("=")
+                if eq and not k.startswith("#"):
+                    rows[k] = v
+    except OSError:
+        pass
+    return rows
+try:
+    with open(state) as f:
+        apps = json.load(f).get("apps", {})
+except (OSError, ValueError):
+    sys.exit(0)
+on = lambda slug: (apps.get(slug) or {}).get("enabled") is True
+for slug in sorted(apps):
+    path = os.path.join(manifests, slug + ".json")
+    if not on(slug) or not os.path.exists(path):
+        continue
+    with open(path) as f:
+        m = json.load(f)
+    mine = env(slug)
+    key = (m.get("routing") or {}).get("consoleKey")
+    if key and not mine.get(key):
+        print("open", slug)
+        continue
+    for section in ("required", "optional"):
+        for e in (m.get("env") or {}).get(section) or []:
+            src = str(e.get("from", "")).split(":")
+            if src[0] == "app" and on(src[1]) and mine.get(e["name"], "") != env(src[1]).get(src[2], ""):
+                print("differs", slug)
+PYEOF
+)"
+  if [[ -z "$missing" ]]; then
+    _check_pass "every app that needs one has its key"
+    return
+  fi
+  local kind slug
+  while read -r kind slug; do
+    if [[ "$kind" == open ]]; then
+      _check_warn "$slug has no console key, so any container on this server can use it without the console's sign-in" \
+        "Fix: sudo vibe enable $slug"
+    else
+      _check_warn "$slug does not have the key of an app that it reads from, so it cannot read it" \
+        "Fix: sudo vibe enable $slug"
+    fi
+  done < <(sort -u <<<"$missing")
+}
+
 check_host_runner() {
   _check_begin "Host-action runner"
   # The bridge behind the console's Sentinel buttons: requests queue
@@ -1321,6 +1381,7 @@ check_ufw_rules                 # Workstream D
 check_system_updates            # host OS update picture (attestation)
 check_host_runner               # console → host bridge for Sentinel actions
 check_standby_boot_hold         # paired primary held at boot until the role check
+check_app_keys                  # keys that enable-app.sh makes, on older installs
 check_settings_audit_db         # Workstream C
 check_cookie_policy             # security-gate drift
 check_landing_gate              # client portal requires Vibe Auth (when on)

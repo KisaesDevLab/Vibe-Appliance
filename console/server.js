@@ -1155,6 +1155,10 @@ app.set('trust proxy', 1);
 app.use(require('./lib/cross-site-guard').crossSiteGuard);
 
 // ----- console-proxied internal apps (BK-10a) --------------------------
+const { HEADER: CONSOLE_KEY_HEADER, consoleKeyHeaders } = require('./lib/console-key');
+const qmsSummary = require('./lib/qms-summary');
+const consoleKeyFor = (m) => consoleKeyHeaders(m, (slug) => parseEnvFile(path.join(ENV_DIR, `${slug}.env`)));
+
 // An appliance-runtime app with `userFacing: false` and no subdomains[]
 // has NO Caddy surface anywhere — lib/render-caddyfile.sh skips it in
 // every renderer, including the LAN catch-alls — because its UI carries
@@ -1179,7 +1183,8 @@ const appProxyUrl = (m) => (consoleProxiedApp(m) ? `/admin/apps/${m.slug}/` : nu
 // Stream one request to an internal upstream ("host:port") on vibe_net.
 // `mount` is the console path the upstream is served under (with its
 // trailing slash); `name` and `container` only shape the error message.
-function proxyToInternal(req, res, { upstream, mount, name, container }) {
+// `extraHeaders` are the console's own, and win over the visitor's.
+function proxyToInternal(req, res, { upstream, mount, name, container, extraHeaders = {} }) {
   // The mount root must carry a trailing slash or the app's relative
   // URLs ("api/status") resolve against the parent path and miss.
   if (req.url === '/' && !req.originalUrl.split('?')[0].endsWith('/')) {
@@ -1196,6 +1201,10 @@ function proxyToInternal(req, res, { upstream, mount, name, container }) {
   delete headers.upgrade;
   delete headers['keep-alive'];
   delete headers['proxy-authorization'];
+  // Only the console says this. What a visitor sent under the same name
+  // goes nowhere, whether or not this app has a key.
+  delete headers[CONSOLE_KEY_HEADER];
+  Object.assign(headers, extraHeaders);
   headers.host = upstream;
   const up = http.request(
     { host: upHost, port: Number(upPort) || 80, method: req.method, path: req.url, headers },
@@ -1230,6 +1239,7 @@ app.use('/admin/apps/:slug', requireAdmin, (req, res) => {
     mount: `/admin/apps/${m.slug}/`,
     name: m.displayName,
     container: m.slug,
+    extraHeaders: consoleKeyFor(m),
   });
 });
 
@@ -6686,8 +6696,8 @@ const adminChat = createAdminChat({
 });
 
 // GET one internal service's JSON status over vibe_net.
-async function internalStatus(upstream) {
-  const r = await fetch(`http://${upstream}/api/status`, { signal: AbortSignal.timeout(8000) });
+async function internalStatus(upstream, headers = {}) {
+  const r = await fetch(`http://${upstream}/api/status`, { headers, signal: AbortSignal.timeout(8000) });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.json();
 }
@@ -6703,7 +6713,7 @@ async function backupApps() {
     const enabled = (apps[m.slug] || {}).enabled === true;
     let status = null;
     if (enabled) {
-      try { status = await internalStatus(m.routing.default_upstream); } catch (err) {
+      try { status = await internalStatus(m.routing.default_upstream, consoleKeyFor(m)); } catch (err) {
         log('warn', 'admin-chat: app status not readable', { slug: m.slug, err: err.message });
       }
       if (status && !(status.health && status.health.headline && 'backups' in status)) return null;
@@ -8588,6 +8598,29 @@ const server = http.createServer(app);
 server.listen(PORT, '0.0.0.0', () => {
   log('info', 'console listening', { port: PORT, vibe_dir: VIBE_DIR });
 });
+
+// What this appliance tells Vibe QMS, on a port of its own (lib/qms-summary.js).
+const summaryServer = qmsSummary.createSummaryServer({
+  manifests: MANIFESTS,
+  version: require('./package.json').version,
+  log,
+  readState,
+  readEnv: (name) => parseEnvFile(path.join(ENV_DIR, `${name}.env`)),
+  tunnelRunning: async () => {
+    try {
+      const { State } = await docker.getContainer('vibe-cloudflared').inspect();
+      return State.Running === true && State.Paused !== true;
+    } catch (err) {
+      if (err.statusCode === 404) return false;
+      throw new Error('the state of the Cloudflare Tunnel could not be read');
+    }
+  },
+  tailscaleStatus: () => tsHost('status', '--json'),
+  standbyStatus: () => internalStatus(STANDBY_UPSTREAM),
+});
+// The console matters more than this: a port in use must not take it down.
+summaryServer.on('error', (err) => log('error', 'qms summary address not available', { port: qmsSummary.PORT, err: err.message }));
+summaryServer.listen(qmsSummary.PORT, '0.0.0.0');
 
 process.on('SIGTERM', shutdown('SIGTERM'));
 process.on('SIGINT',  shutdown('SIGINT'));

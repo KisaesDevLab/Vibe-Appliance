@@ -257,6 +257,11 @@
           },
           "description": "Query parameters and request headers dropped from the access log of the app's ROOT-SERVED vhost, for values that carry client data (Vibe-Portal sends file names and notes in X-Vibe-Name / X-Vibe-Note, older clients as ?name= / ?note=)."
         },
+        "consoleKey": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_]*$",
+          "description": "For a console-proxied app (userFacing false, no subdomains[]): the app's own env var that holds a key only the console sends, as the header X-Vibe-Console-Key. Declare the variable in env with from: generated:hex32. Without it, every container on vibe_net can use the app without the console's login."
+        },
         "logSkip": {
           "type": "object",
           "additionalProperties": false,
@@ -296,6 +301,12 @@
           }
         }
       }
+    },
+
+    "summaryReader": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]*$",
+      "description": "The app's own env var that holds the key with which it reads GET http://vibe-console:3009/api/qms-summary: which apps are on, how the appliance is reached, when it was updated, the standby copy, and which outside services have a key. Declare the variable in env with from: generated:hex32. vibe-qms is the one reader."
     },
 
     "provides": {
@@ -695,6 +706,7 @@
             { "pattern": "^shared:[A-Z][A-Z0-9_]*$" },
             { "pattern": "^appliance:[A-Z][A-Z0-9_]*$" },
             { "pattern": "^generated:[a-z0-9-]+$" },
+            { "pattern": "^app:[a-z][a-z0-9-]+:[A-Z][A-Z0-9_]*$" },
             { "const": "subdomain-url" },
             { "const": "database-url" },
             { "const": "redis-url" },
