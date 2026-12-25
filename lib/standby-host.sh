@@ -1192,8 +1192,8 @@ def man(slug):
         with open(os.path.join(appl, "console", "manifests", slug + ".json")) as f: return json.load(f)
     except Exception: return {}
 if only:
-    # The chosen apps, and every enabled app they need: one they depend on
-    # by name, or one that provides a capability they require (sign-in).
+    # The chosen apps, and every enabled app they need: one they name in
+    # requiredApps, or one that provides a capability they require (sign-in).
     providers = {}
     for s in enabled:
         for cap in man(s).get("provides") or []: providers.setdefault(cap, []).append(s)
@@ -1201,7 +1201,7 @@ if only:
     todo = list(want)
     while todo:
         m = man(todo.pop())
-        need = [d for d in (m.get("depends") or []) if d in enabled]
+        need = [d for d in (m.get("requiredApps") or []) if d in enabled]
         need += [p for cap in (m.get("requires") or []) for p in providers.get(cap, [])]
         for n in need:
             if n not in want: want.add(n); todo.append(n)

@@ -2838,6 +2838,19 @@ Append to this list as phases complete. Format:
     held no secret.
   - **Not verified.** No fresh Ubuntu host. Lines logged before the update
     stay in Docker's log for `vibe-caddy` (TROUBLESHOOTING.md, "Logs").
+- **2026-12-25 — Vibe Standby checked against every app (fix).**
+  - **Drill reached live files.** A named volume over a host folder (`o: bind`,
+    as Vibe QMS will use) was passed to the practice drill unchanged, so the
+    drill would have used `/opt/vibe/data` itself, not its copy. It now gets
+    the copy. A volume on another disk or server is reported "not drilled".
+  - **App test left out needed apps.** It followed `depends`, which only names
+    postgres and redis. It now follows `requiredApps`: a test of Vibe 1040 or
+    Recap starts the AI router too.
+  - **Kept true.** `tests/standby/all-apps.test.js` fails when an overlay keeps
+    files where the standby does not copy them, or needs an app the test omits.
+    A database's restricted second role is tested through a real restore.
+  - **Not verified.** Two real boxes (`docs/STANDBY_TWO_BOX_TEST.md`), and the
+    firm's apps running inside a drill.
 - **2026-12-24 — Optional restricted database role (feat).** For Vibe QMS,
   whose signed records must be append-only for its own server.
   - Manifest `database.appUser` makes enable create a second login role that

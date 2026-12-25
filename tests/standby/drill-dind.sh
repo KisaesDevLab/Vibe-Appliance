@@ -94,6 +94,11 @@ w "$APPL/apps/$1.yml" <<YML
 name: vibe
 networks:
   $1-internal: { name: $1-internal, driver: bridge }
+volumes:
+  $1-files:
+    name: $1-files
+    driver: local
+    driver_opts: { type: none, o: bind, device: /opt/vibe/data/apps/$1/files }
 services:
   $1-migrate:
     image: postgres:16-alpine
@@ -109,7 +114,7 @@ services:
     restart: unless-stopped
     env_file: [/opt/vibe/env/shared.env, /opt/vibe/env/$1.env]
     command: ["sh", "-c", "$2"]
-    volumes: ["/opt/vibe/data/apps/$1/www:/www"]
+    volumes: ["/opt/vibe/data/apps/$1/www:/www", "$1-files:/files"]
     networks:
       vibe_net: {}
       $1-internal: { aliases: [api] }
@@ -123,7 +128,9 @@ w "$APPL/console/manifests/$1.json" <<JSON
  "routing": {"default_upstream": "$1-web:8080"}, "firstLogin": {"url": "/login"}}
 JSON
 }
-demo_overlay vibe-demo 'echo changed-by-drill > /www/index.html; httpd -f -p 8080 -h /www'
+# It also keeps files in a named volume over its data folder (as Vibe QMS
+# does): it only starts when it finds the copy's file there, then changes it.
+demo_overlay vibe-demo 'grep -q primary-file /files/note || exit 9; echo changed-by-drill > /files/note; echo changed-by-drill > /www/index.html; httpd -f -p 8080 -h /www'
 # Like a real app whose api fails at start: its migrate step fails, so its
 # web tier is never started. That must not stop any other app starting.
 demo_overlay vibe-broken 'exit 3' 'echo broken-app-says-why >&2; exit 1'
@@ -162,6 +169,9 @@ w "$SRC/env/vibe-broken.env" <<<'X=1'
 w "$SRC/data/apps/vibe-demo/www/index.html" <<<'primary'
 w "$SRC/data/apps/vibe-demo/www/health" <<<'ok'
 w "$SRC/data/apps/vibe-demo/www/login" <<<'sign in'
+w "$SRC/data/apps/vibe-demo/files/note" <<<'primary-file'
+# This box's own folder of the same name: a drill must never touch it.
+w "$VIBE/data/apps/vibe-demo/files/note" <<<'this-box'
 mkdir -p "$SRC/data/apps/vibe-broken/www"
 # A dump and globals from a real Postgres, as capture makes them.
 docker run -d --name mkdump -e POSTGRES_PASSWORD=x postgres:16-alpine >/dev/null
@@ -204,6 +214,8 @@ ready; run drill >/tmp/drill.out 2>&1 || { cat /tmp/drill.out; cat "$VIBE/logs/s
 echo "== the verified copy and this box's own containers are unchanged"
 [[ "$(sum)" == "$before" ]] || fail "the mirror changed during the drill"
 [[ "$(cat "$SRC/data/apps/vibe-demo/www/index.html")" == "primary" ]] || fail "an app write reached the mirror"
+[[ "$(cat "$SRC/data/apps/vibe-demo/files/note")" == "primary-file" ]] || fail "a write to a named volume reached the mirror"
+[[ "$(cat "$VIBE/data/apps/vibe-demo/files/note")" == "this-box" ]] || fail "a write to a named volume reached this box's own files"
 [[ "$(docker ps -a --filter label=com.docker.compose.project=vibe --format '{{.Names}} {{.State}}' | sort)" == "$own_before" ]] || fail "the standby's own containers changed"
 
 echo "== nothing of the drill is left"
@@ -284,6 +296,10 @@ app_ready '["vibe-broken"]'; run drill >/tmp/two.out 2>&1 || fail "an app test c
 [[ "$(report 'sorted(a["slug"] for a in d["apps"])')" == "['vibe-broken', 'vibe-demo']" ]] || fail "the app it needs was not started with it: $(report 'd["apps"]')"
 [[ "$(report '[a["slug"] for a in d["apps"] if not a["ok"]]')" == "['vibe-broken']" ]] || fail "wrong result: $(report 'd["apps"]')"
 [[ "$(report 'd["databasesRestored"]')" == "1" ]] || fail "the needed app's database was not restored: $(report 'd["databasesRestored"]')"
+# The same for an app it names in requiredApps (Vibe 1040 and the AI router).
+mpatch vibe-broken '{"requires":[],"requiredApps":["vibe-demo"]}'
+app_ready '["vibe-broken"]'; run drill >/tmp/three.out 2>&1 || fail "an app test could not run: $(tail -5 /tmp/three.out)"
+[[ "$(report 'sorted(a["slug"] for a in d["apps"])')" == "['vibe-broken', 'vibe-demo']" ]] || fail "a required app was not started with it: $(report 'd["apps"]')"
 mpatch vibe-demo '{"database":{"name":"not_in_copy","user":"x"}}'
 app_ready '["vibe-demo"]'; run drill >/dev/null 2>&1 || true
 [[ "$(report 'd["databasesRestored"]')" == "0" ]] || fail "a database of an app not tested was restored"
