@@ -28,7 +28,7 @@ document is the human-readable companion.
   "logo": "tb.svg",                         // optional, asset under console/ui/static/logos/
 
   "image":      { ... },                    // required, see below
-  "subdomain":  "tb",                       // required for domain mode
+  "subdomain":  "tb",                       // required for domain mode; the DEFAULT host label (see "Host labels")
   "ports":      { ... },                    // required for routing
   "routing":    { ... },                    // required, how Caddy splits traffic
   "depends":    ["postgres", "redis"],      // optional, hard deps the appliance must run
@@ -54,6 +54,7 @@ document is the human-readable companion.
   "requiredExtensions": ["vector"],         // optional; PG extensions the app's migrations need
 
   "firstLogin": { ... },                    // optional, default credentials surfaced in admin
+  "adminActions": [ ... ],                  // optional, fixed in-container commands behind console buttons
   "health":     "/api/v1/health",           // required, path that returns 200 only when fully up
   "migrations": { ... }                     // optional; how the appliance runs migrations
 }
@@ -175,10 +176,28 @@ can be reverse-proxied.
 as colliding with everything on that port and two different specific binds as
 compatible. `optional: true` marks a publish that only happens behind an opt-in.
 
+`when` marks a publish that depends on the owning installer's own settings:
+
+```jsonc
+{ "port": 443, "proto": "tcp", "bind": "mesh",
+  "label": "Vaultwarden - the published endpoint in mesh_only mode",
+  "when": { "config": ".modules.keys.vaultwarden_mode", "equals": "mesh_only" } }
+```
+
+`config` is a dot path into that installer's config file (for `runtime:
+"sentinel"`, `/etc/vibe-sentinel/config.json`); `equals` is a string, boolean or
+number. A conflict check skips the entry when the value there is absent or
+different. The installer merges the compose file that publishes such a port only
+when the condition holds, and its CI fails a `when` port that the module's base
+compose publishes unconditionally.
+
 Declaring them is what lets **either** installer catch a conflict before a
-container fails to bind. The motivating case is live today: the appliance's
-Caddy binds `0.0.0.0:443` and Sentinel's Vaultwarden binds `<mesh-ip>:443` in
-`mesh_only` mode, and Sentinel's `preflight/ports.sh` does not check 443 at all.
+container fails to bind. The motivating case: the appliance's Caddy binds
+`0.0.0.0:443` and Sentinel's Vaultwarden binds `<mesh-ip>:443` in `mesh_only`
+mode. Sentinel's `preflight/ports.sh` checks it in that mode and skips it in
+tunnel mode, where Vaultwarden publishes nothing. This appliance does not run a
+host-port conflict check of its own; the declarations and the tests below are
+what it holds.
 
 Two constraints are enforced by tests: host ports are globally unique across
 every manifest, and none may fall inside `5171–5198`, which belongs to the
@@ -309,6 +328,55 @@ shape for exactly that reason.
 
 ---
 
+## Host labels and operator overrides
+
+`subdomain` and `subdomains[].name` are *default* host labels, not the
+final hostname. `lib/vibe_hosts.py` resolves what is actually served:
+
+| Surface | Default | Operator override (used verbatim) |
+|---|---|---|
+| App primary | `subdomain`, plus `-<HOST_TAG>` when the appliance has a tag | `VIBE_APP_SUBDOMAIN` in `<slug>.env` |
+| Extra surface (`subdomains[]` entry that is not the primary and not `internal`) | its `name`, plus the tag | `VIBE_APP_SUBDOMAIN_<NAME>` in `<slug>.env` |
+
+`<NAME>` is the surface name upper-cased with every non-alphanumeric
+character replaced by `_`: `client` → `VIBE_APP_SUBDOMAIN_CLIENT`,
+`gateway.shield` → `VIBE_APP_SUBDOMAIN_GATEWAY_SHIELD`. A dotted name is
+tagged on the label next to the domain (`gateway.shield-office2`).
+
+An app makes a label editable in the console by declaring the key as a
+Tier-1 field — nothing in the appliance lists apps or surfaces:
+
+```jsonc
+{
+  "name": "VIBE_APP_SUBDOMAIN_CLIENT",
+  "ui": {
+    "tier": 1, "category": "Network", "label": "Client portal subdomain",
+    "input": "text", "appliance": "per-app",
+    "validate": "regex:^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)?$",
+    "postSaveJob": "routing-reconcile"
+  }
+}
+```
+
+`postSaveJob: "routing-reconcile"` is what makes a save re-render the
+app's env file, Caddy and the Cloudflare Tunnel; `lib/settings-save.sh`
+reads it from the manifest. `tests/routing/hostnames.test.js` fails if an
+app declares a public surface without the matching field.
+
+An app learns an extra surface's public URL from its env template: the
+marker `@SURFACE_URL_<NAME>@` (same `<NAME>` derivation) becomes
+`https://<label>.<domain>` in domain mode and is blanked in LAN and
+Tailscale modes, where extra surfaces have no hostname. Vibe-Recap's
+`watch` surface reaches it as `SHARE_PUBLIC_URL=@SURFACE_URL_WATCH@`.
+`@CLIENT_PORTAL_URL@` remains for the `client` surface Vibe Connect and
+Vibe Time & Billing read. `tests/enable/surface-urls.test.js` fails if a
+template asks for a surface its manifest does not declare.
+
+No schema change is involved: these are ordinary `env` entries, so
+`console/manifest.schema.json` (the contract `vibe-sentinel-installer`
+vendors) is untouched. Units with `runtime` other than `appliance` are
+never tagged or renamed here.
+
 ## `image`
 
 ```jsonc
@@ -426,6 +494,58 @@ unchanged. vibe-auth is the case: the broker serves `/vibe-auth/setup`
 and `/vibe-auth/admin` from `VIBE_AUTH_BASE_PATH`. Ignored in
 subdomain-per-app mode (root-served, no prefix).
 
+### `routing.clientIpHeader` and `routing.logRedact`
+
+```jsonc
+"routing": {
+  "default_upstream": "vibe-files-portal:3101",
+  "clientIpHeader":   "CF-Connecting-IP",
+  "logRedact": { "query": ["name", "note"], "headers": ["X-Vibe-Name", "X-Vibe-Note"] }
+}
+```
+
+`clientIpHeader` applies to the app's **root-served** vhost only (`render_vhost`).
+
+`clientIpHeader` names the header the app reads the visitor's address from
+(for per-address sign-in limits). Caddy overwrites it with the connecting
+address, so a client cannot choose it. With the Cloudflare Tunnel on,
+requests from vibe_net (the `vibe-cloudflared` connector) keep the header
+Cloudflare set. The renderer reads vibe_net's subnet from docker and falls
+back to Docker's default pool `172.16.0.0/12`, with a warning. An app that
+declares it must have **no** `emergencyPort`, because HAProxy proxies
+straight to the app and would pass a client's own header through. A test
+enforces this, and such an app is reachable in domain mode only.
+
+Every site's access log already keeps only the path of a URL: the query
+and fragment of the request URI, the `Referer` and the `Location` response
+header become `?[REDACTED]` / `#[REDACTED]` (OIDC codes, magic-link
+tokens, the SSO hand-off's `#sso_token=`), on all vhosts and for all apps,
+with no manifest key. `logRedact.headers` adds request headers to delete
+from the app's vhost logs (its root-served vhost, its extra subdomains,
+the shared single-host vhost, and the global log that carries error
+lines), for values that carry client data or credentials (file names,
+Payroll's kiosk tokens). `logRedact.query` is still accepted but has no effect: the
+whole query is already dropped, and Caddy takes one filter per field.
+
+### `routing.logSkip`
+
+```jsonc
+"routing": {
+  "default_upstream": "vibe-qms:8250",
+  "logSkip": { "paths": ["/api/concerns"] }
+}
+```
+
+For a request that no log may tie to a visitor (Vibe QMS lets staff report a
+concern without being identified). Each entry is a Caddy path matcher. On the
+app's **root-served** vhost those requests are left out of the access log.
+Handler errors (a 502 while the app restarts) are written regardless of that,
+so all of this vhost's error lines go to a separate logger that drops the
+visitor's address, the headers and the path, and keeps the status and the
+cause. Path-mounted modes share one log between apps, so the setting does
+nothing there: an app that depends on it should be reachable in domain mode
+only.
+
 ### `routing.mounts`
 
 ```jsonc
@@ -472,6 +592,7 @@ enable.
   "breakglassService": "vibe-tb-server",
   "breakglassCommand": ["npx", "vibe-auth", "breakglass", "ensure", "--json"],
   "breakglassIdentifier":    "vibe-breakglass@vibe-1099.local",   // optional
+  "breakglassProvided":      true,                                // optional; false = none by design
   "breakglassStatusCommand": ["node", "dist/auth/breakglass-status.js"], // optional
   "recreate":                ["vibe-tb-server"],                  // optional
   "minBroker":               "1.0.4",                             // optional
@@ -488,6 +609,21 @@ serves `/auth/login`, `/auth/verify` and `/auth/reset-password` from its own
 SPA, so a blanket `/auth/*` matcher would break those pages. Set it only when
 the image really does that proxying — without it and without a matcher, the
 OIDC callback lands on the SPA and sign-in fails.
+
+A third layout exists for a product whose SPA owns some `/auth/*` pages but
+whose image does NOT proxy the engine routes itself: route the engine's paths
+to the api tier **one matcher at a time** — `/auth/oidc/*`, `/auth/status`,
+`/auth/me`, `/auth/settings`, `/auth/settings/*` — and leave the SPA's own
+pages (`/auth/magic`, `/auth/reset`, …) on the default upstream.
+`vibe-payroll` does this. The rules the manifest test enforces for it: every
+`sso.redirectPaths` / `logoutPaths` entry AND each engine route above is
+covered by some matcher; every matcher under `/auth` names the same upstream;
+and that upstream is the one `sso.internalUrl` names. `lib/identity.sh`
+resolves the auth tier from `sso.internalUrl` first, then from the first
+matcher under `/auth` (the path itself or a sub-path), then from
+`routing.default_upstream` — so matcher order never matters. Document the
+reason in the manifest's top-level `_doc`: `routing` and `sso` are closed
+objects in the schema and take no `_doc` of their own.
 
 When `vibe-auth` is enabled, `lib/identity.sh register <slug>` (run by
 `enable-app.sh` and by the console's Identity panel) registers the product
@@ -510,8 +646,31 @@ whole app (D10, off by default); `publicPaths` bypass it.
   `breakglassStatusCommand` when the product has rules of its own, such as
   Vibe 1040's mandatory second factor) and pipes the stored password to
   `… verify` on stdin (package ≥ 1.0.6) to confirm it still signs in. The
-  panel's pill, and the `oidc_only` switch, use that answer. A product on an
-  older package still reports exists/active; `passwordChecked` is then false.
+  panel's pill, `vibe identity status <slug>` (its `breakglassCheck`; the
+  console passes `--no-verify` and loads the same answer lazily) and the
+  `oidc_only` switch use that answer. Its `state` is `verified` (the product
+  confirmed the stored password signs in), `unverified` (ready, but the
+  password could not be checked: a product on an older package, an adapter
+  without `verifyLocalPassword`, or a verify command that did not answer —
+  `oidc_only` is still allowed then, with a warning in `identity mode`, the
+  console's confirm dialog and the pill — owner 2026-12-06), `not_ready`, or
+  `not_provided` (both refuse `oidc_only`).
+- **Re-checked after a restore.** A product already in `oidc_only` never
+  passes the mode guard again, so `identity.sh recheck-breakglass [slug]
+  [reason]` re-tests every product in `oidc_only` after each database
+  restore the appliance performs: `update.sh <slug> --rollback --with-db`,
+  the automatic restore after a failed update, and a standby promote
+  (`standby-host.sh place`). Anything not `verified` gets a red alert
+  (`breakglass-alerts`; `breakglassAlert` in `identity status`; the Single
+  sign-on panel) and an error in the log. **The mode is never changed.** The
+  alert clears when a later check is `verified` or the product leaves
+  `oidc_only`. Vibe Backup restores run inside its own sidecar with no
+  appliance hook; run `sudo vibe identity recheck-breakglass` after one.
+- **`breakglassProvided: false`** says the product has no break-glass account
+  by design (Vibe MyBooks keeps its own sign-in as the backup to single
+  sign-on). Nothing is provisioned, rotated or exec'd for it; it is reported
+  as "not provided", never as a failure; and `oidc_only` stays refused,
+  because nobody could get in if single sign-on went down.
 - **`breakglassIdentifier`** is what the operator types at `/login/local`.
   Default `vibe-breakglass`. A product that validates the login field as an
   email names its full address (a dotted domain, never `@localhost`). It is
@@ -651,6 +810,96 @@ The Settings page reads/writes through `lib/settings-save.sh` with atomic
 write + restart + rollback (Phase 8.5 Workstream C). Test buttons are
 gated behind admin basic auth and rate-limited 10 req/min/endpoint.
 
+### Settings before the first Enable, and `requiredBeforeEnable`
+
+A per-app field can be saved before the app has ever been enabled. The
+save starts `/opt/vibe/env/<slug>.env` (mode 600) holding just the saved
+keys, and the first Enable renders the rest from the template and keeps
+them (`_merge_env_render`: a Tier-1 per-app key keeps a saved non-empty
+value). This works only for a slug with an appliance manifest. If a later
+step of the same save rolls back, the file is removed again. Saving a
+never-enabled or disabled app's subdomain does not enable it: the routing
+reconcile re-enables enabled apps only, and the next Enable uses the new
+name.
+
+`"requiredBeforeEnable": true` marks a value the app cannot start without.
+Enable's pre-flight (`lib/enable-app.sh`, step 8b) checks it against what
+the app would start with: the dry-run render (template plus saved
+values), then `appliance.env` for a `shared` / `both` field. While it is
+empty, Enable refuses before any image pull or container start and names
+the field and where to fill it in. A field its `showIf` / `hideIf` hides
+is not required. Use it for settings whose absence makes the app exit at
+boot (Vibe Portal's `SMTP_HOST` and `EMAIL_FROM`), not for settings an app
+only needs later. `validate: "non-empty"` is separate: it governs what a
+save accepts, not whether Enable may start.
+
+---
+
+## `adminActions`
+
+Fixed commands the console may run inside one of the app's running
+containers, each behind a button in an **Actions** section of Settings →
+Apps → *app*. This is rule 4's click-to-execute: the operator picks from
+this list and fills in the declared parameters, and nothing else reaches
+the command line. Use it for routine operations an app ships as a CLI
+inside its image. It is not for secret rotation, env edits or anything
+that grants extra rights; those stay copy-paste.
+
+```jsonc
+"adminActions": [
+  {
+    "id":       "reset-staff",                       // ^[a-z][a-z0-9-]{1,39}$, unique per app
+    "label":    "Reset a staff member's sign-in",    // button text and heading
+    "helpText": "…",                                 // what it does, in the operator's words
+    "service":  "vibe-files-portal",                 // container_name from apps/<slug>.yml
+    "command":  ["node_modules/.bin/tsx", "src/scripts/staff-setup.ts", "reset", "{email}"],
+    "params":   [ { "name": "email", "label": "Staff member's email", "placeholder": "name@yourfirm.com", "validate": "email" } ],
+    "output":   "secret",                            // "text" (default) or "secret"
+    "confirm":  "Reset this staff member's sign-in? …",  // optional question before running
+    "timeoutSeconds": 60                             // 5..300, default 60
+  }
+]
+```
+
+- **How it runs.** The console runs `docker exec <service> <command…>`
+  with no shell and no TTY. The button is disabled while the container
+  isn't running. The run holds the app's lock, so it can't overlap an
+  Enable, Update or Disable of the same app, and it is refused during
+  appliance-wide operations. The route accepts JSON requests only, so a
+  cross-site form cannot trigger an action. On timeout the console stops
+  waiting, but `docker exec` does not stop the command inside the
+  container. The operator is therefore told it may still have completed,
+  and to run it again for a fresh result.
+- **Parameters.** A command element that is exactly `"{name}"` is replaced
+  by that parameter's value, as one argv element. A placeholder inside a
+  longer string is a declaration error and is never expanded. Every
+  parameter is required and is checked by its `validate` rule: `email`,
+  `url`, `non-empty` or `regex:…`. It is limited to 254 characters and
+  may not contain a line break or start with `-`, so the program cannot
+  read it as an option. A request carrying an undeclared parameter is
+  refused.
+- **Output.** With `text`, stdout is shown on success and stderr on failure
+  (the app's own plain-words reason). When the image lacks the command
+  (an app older than the action), the operator sees "this version of the
+  app does not have this command yet" instead of a stack trace. That
+  covers exit 126/127 (no such program) and Node's
+  a "not found" error naming a script file from the action's own
+  `command`, such as Node's `ERR_MODULE_NOT_FOUND` (exit 1). A secret
+  output that holds exactly one URL is shown as that URL alone, with any
+  other stdout text shown as a note.
+  With `secret` (a sign-in or
+  reset link), stdout goes to the HTTP response only, with
+  `Cache-Control: no-store`. The page shows it once, with a Copy button.
+  It is never logged or stored in `state.json`, the audit table or a job
+  file. For every action, the console log records the slug, action id
+  and exit code only, never parameters or output.
+- **Tests.** `tests/console/admin-actions.test.js` checks every shipped
+  declaration: each placeholder is declared and used, and each `service`
+  is a `container_name` in the app's own overlay.
+
+This field is part of the schema contract `vibe-sentinel-installer`
+vendors. It is optional, and a unit that doesn't declare it is unaffected.
+
 ---
 
 ## `database`
@@ -665,6 +914,32 @@ gated behind admin basic auth and rate-limited 10 req/min/endpoint.
 Omit for stateless apps. The appliance creates the database and role
 idempotently on the shared Postgres instance via `lib/db-bootstrap.sh`;
 the role gets only the privileges it needs on its own database.
+
+### `database.appUser` (optional)
+
+`user` **owns** the database, so whatever runs as `user` can undo any
+REVOKE or trigger on its tables. An app that must not be able to change its
+own records (signed statements, an audit trail) declares a second role:
+
+```jsonc
+"database": { "name": "vibe_qms", "user": "vibeqms", "appUser": "vibeqms_app" }
+```
+
+The appliance creates `appUser` with permission to connect and nothing else,
+and re-applies that on every enable. The app does the rest:
+
+- Its env template carries both `DATABASE_URL=@DATABASE_URL@` (the owner) and
+  `APP_DATABASE_URL=@APP_DATABASE_URL@` (the restricted role).
+- Its migrations run as the owner and grant `appUser` what it needs, table by
+  table. A one-shot service in the overlay is the usual place (see
+  `apps/vibe-1040.yml`), and `migrations.command` runs the same program.
+- Its overlay sets `DATABASE_URL: ""` on every long-running service, because
+  both URLs are in the one env file, and does not load `shared.env` there,
+  because that holds the superuser's password.
+
+`appUser` must differ from `user` and be unique across manifests. It limits
+the app, not the host: root on the box, or any container that loads
+`shared.env`, still has the superuser.
 
 ---
 

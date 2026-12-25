@@ -6,8 +6,16 @@ the v1 ship gate — has never been run.** This runbook makes that first
 end-to-end droplet test turnkey. Treat a clean pass of §7 (failure drills)
 and §9 (sign-off) as the gate before pointing a real CPA at it.
 
+**Releasing v0.5.0?** Run §10 too: it covers what changed since v0.4.0,
+including upgrading a box that is already on v0.4.0.
+
 Everything here is doable by one operator with a droplet, a domain, and
 ~30–45 minutes. Copy the boxes into an issue and tick them.
+
+**Handing it to a first-time IT contractor?** Run
+[NOVICE_ACCEPTANCE.md](NOVICE_ACCEPTANCE.md) first: one fresh server, the
+appliance, Vibe Auth and Sentinel, two planted mistakes and a re-run, with a
+log of every place the tester got stuck.
 
 ---
 
@@ -23,8 +31,8 @@ Everything here is doable by one operator with a droplet, a domain, and
       **Zone:DNS:Edit** only, plus the custom Caddy build (see PLAN §4.1).
 - [ ] Confirm the app images you plan to enable are published (they are —
       see §8 image-availability table; `vibe-1099`'s three images published
-      2026-07-28). **`vibe-1099` needs image ≥ v0.1.1** — v0.1.0 refuses the
-      plain-http base URLs LAN/Tailscale modes render; v0.1.1 ships
+      2026-07-28). **`vibe-1099` needs image ≥ 0.1.1** (the GHCR tag has no "v") — 0.1.0 refuses the
+      plain-http base URLs LAN/Tailscale modes render; 0.1.1 ships
       `ALLOW_HTTP_BASE_URLS` (the appliance env template sets it), verified
       working in LAN mode on a live appliance. Its first-login bootstrap
       needs the release containing upstream PR #5 — on older images the
@@ -45,7 +53,7 @@ Everything here is doable by one operator with a droplet, a domain, and
 
 ```bash
 # Domain mode, HTTP-01 (port 80 reachable):
-curl -fsSL https://install.kisaes.com/vibe.sh | sudo bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/KisaesDevLab/Vibe-Appliance/main/bootstrap.sh | sudo bash -s -- \
   --mode domain --domain firm.example --email admin@firm.example
 
 # Add --tailscale --tailscale-authkey tskey-... to also expose over a tailnet.
@@ -107,6 +115,19 @@ For each app you want (`vibe-tb`, `vibe-mybooks`, …) in **/admin → Apps**:
   which gives them a root-served vhost at their own subdomain in BOTH
   routing modes (see docs/addenda/emergency-access.md).
 
+### More than one appliance under one domain
+
+- [ ] Every appliance after the first: `--host-tag <tag> --no-apex` at
+      bootstrap (or *Hostname tag* + *This appliance owns the bare
+      domain = No* in Settings → Network).
+- [ ] Settings → Network → **Hostnames this appliance serves** lists no
+      name the other appliance uses.
+- [ ] Each appliance has its own Cloudflare Tunnel (the default name is
+      `vibe-appliance-<domain>[-<tag>]`); provisioning one leaves the
+      other's CNAMEs untouched.
+- [ ] `subdomain-per-app` + Vibe Auth on a tagged appliance: Vibe Auth
+      is 1.0.9 or newer.
+
 If you switch modes or change a subdomain:
 
 - [ ] Save runs the `routing-reconcile` job (re-render env + force-recreate +
@@ -140,17 +161,17 @@ GHCR and update-ready (audited 2026-07-24):
 |---|---|---|---|---|
 | vibe-tb | vibe-tb-server | vibe-tb-client | — | ✅ |
 | vibe-mybooks | vibe-mybooks-api | vibe-mybooks-web | — | ✅ |
-| vibe-connect | vibe-connect-server | vibe-connect-client | — | ✅ |
 | vibe-payroll | vibe-payroll-api | vibe-payroll-web | — | ✅ |
 | vibe-tax-research | vibe-tax-api | vibe-tax-web | — | ✅ |
 | vibe-calculators | vibe-calculators-server | vibe-calculators-client | — | ✅ |
 | vibe-tx-converter | vibe-tx-converter | — | — | ✅ |
-| vibe-1099 | vibe1099-app | vibe1099-web | render | ✅ (2026-07-28; use ≥ v0.1.1 — see Known blockers) |
+| vibe-1099 | vibe1099-app | vibe1099-web | render | ✅ (2026-07-28; use ≥ 0.1.1 — see Known blockers) |
 | vibe-1040 | vibe-1040 | — | sidecar | ✅ (v0.0.1, 2026-08-26) |
 | vibe-ai-router | vibe-ai-router | — | — | ✅ |
 | vibe-printer | vibe-printer | — | — | ✅ (v0.1.0) |
 
-(`vibe-glm-ocr` and `vibe-shield` were removed from the appliance — 2026-07-24.)
+(`vibe-glm-ocr` and `vibe-shield` were removed from the appliance — 2026-07-24;
+`vibe-connect` and `vibe-time-billing` — 2026-12-06.)
 
 `vibe-ai-router` runs **two containers from that one image**, split by
 `ROUTER_ROLE`: `vibe-ai-router` (gateway, `:8220`, internal-only `/v1`) and
@@ -177,13 +198,109 @@ alone being healthy is not enough.
       ← this is the real gate.
 - [ ] Append `Phase 9 verified <date> on <hosts>` to `docs/PHASES.md`.
 
+## 10. v0.5.0 release gate (what changed since v0.4.0)
+
+v0.4.0 (2026-10-06) is the last tag. Everything below has passed the
+automated suites (console 512/512 and Standby 163/163, in a Linux container) but
+has **never run on a real host**. Do §1–§9 on a fresh droplet first, then
+these. Tick them before tagging v0.5.0.
+
+### 10.1 Upgrade a box that is already on v0.4.0 (existing customers)
+
+This is the path every current customer takes, so it matters more than a
+fresh install.
+
+- [ ] Fresh droplet, install **v0.4.0** (clone, `git checkout v0.4.0`,
+      `sudo ./bootstrap.sh --mode lan`). Enable Vibe-TB, MyBooks and
+      **Vibe Connect** (so the retire step has something to retire).
+- [ ] Put a little data in TB and MyBooks (one client, one entry).
+- [ ] Update the box to `main` **from SSH**, not the button:
+      `sudo systemd-run --collect --unit=vibe-self-update --setenv=HOME=/root -p StandardOutput=append:/opt/vibe/logs/self-update.log -p StandardError=append:/opt/vibe/logs/self-update.log bash /opt/vibe/appliance/lib/self-update.sh`
+      (its own unit, so a dropped SSH session does not stop it).
+      v0.4.0's **Update the appliance** button never works: the update
+      it starts is killed as soon as the button's helper exits (the status
+      stays on `launch` and the log stays empty). Fixed for v0.5.0 and
+      later; v0.4.0 customers need this one SSH update, so say so in the
+      release notes. `/opt/vibe/logs/self-update.status.json` ends `ok`.
+- [ ] On the updated box, press **Update the appliance** once (nothing new
+      to pull is fine): the status leaves `launch` within a minute.
+- [ ] Vibe Connect is gone from the Apps page (its manifest was removed, so
+      the console does not list it) and `state.json` marks it `retired`.
+      Its env file, data folder and database are still there. Nothing in
+      the console tells the operator the data was kept: the release notes
+      must.
+- [ ] TB and MyBooks data is unchanged; `vibe doctor` is green.
+- [ ] Run the `rollback_cmd` from the status file → box is back on v0.4.0.
+      That command was written by v0.4.0's own update script, so it does
+      **not** turn Vibe Connect back on or restore the Cloudflare tunnel.
+      Then run `sudo bash /opt/vibe/appliance/lib/enable-app.sh vibe-connect`
+      (and `sudo bash /opt/vibe/appliance/infra/cloudflared-up.sh` on a
+      tunnel box) → Connect healthy, its data intact. Put both commands in
+      the release notes' rollback section. Update forward again (from SSH
+      again: the box is back on v0.4.0's button).
+- [ ] Re-run `sudo /opt/vibe/appliance/bootstrap.sh` once more → no changes
+      (idempotency).
+
+### 10.2 Firewall (new: setup turns UFW on)
+
+- [ ] On the fresh install, `sudo ufw status` shows active with SSH (22),
+      80 and 443 allowed. **Open a second SSH session before you log out of
+      the first** — if SSH is locked out, that is a release blocker.
+- [ ] On the upgraded v0.4.0 box, UFW is turned on once and SSH still works.
+- [ ] `--no-firewall` on a re-run leaves UFW alone and is remembered.
+
+### 10.3 Single sign-on (Vibe Auth)
+
+- [ ] Enable Vibe Auth, then MyBooks. Firm staff sign in at `/login/firm`
+      through Vibe Auth; the break-glass local login still works.
+- [ ] Vibe Portal staff sign-in through Vibe Auth.
+- [ ] Vibe Tax Research: sign-in through Vibe Auth. A user **without MFA**
+      is refused (MFA-AMR is on by default); with MFA they get in.
+      `/admin/queues/` opens for an admin and is refused for a non-admin.
+- [ ] Vibe Notes: first sign-in works; enabling it without its required
+      apps shows the plain "needs …" message, not an error.
+
+### 10.4 Vibe Backup (needs Vibe-Backup PR #1 merged and a `v*` tag)
+
+The compose file pulls `vibe-backup:${APP_TAG:-latest}`, so the image a
+customer gets is whatever the last Vibe-Backup release published.
+
+- [ ] With a real Backblaze B2 bucket: setup wizard → first backup → restore
+      one file from the B2 copy.
+- [ ] Add a second disk to the droplet (DO volume) mounted for
+      `/var/lib/vibe-backup-local`: the local folder turns **on** by itself.
+      On a box without the second disk it stays off; if forced on, the
+      panel says "on the appliance's own disk".
+- [ ] Rotate the B2 key from the panel; old printed recovery kit is flagged
+      stale at the next B2 health check (at most ~15 minutes apart) after
+      the old key is deleted in Backblaze.
+- [ ] Start over (wipe and re-setup) from the panel.
+
+### 10.5 Vibe Standby
+
+- [ ] Work through `docs/STANDBY_TWO_BOX_TEST.md` on two test boxes,
+      including the practice drill and a promote. About half a day.
+
+### 10.6 Tag
+
+- [ ] §1–§9 and §10.1–§10.5 ticked, or each gap written down as a known
+      limitation in `docs/RELEASE_v1.md`.
+- [ ] Bump `"version"` in `console/package.json` to the release number
+      (`0.5.0`) in its own `chore(release): v0.5.0` commit on main, the
+      way v0.4.0 was done (`git show 8d55d36 --stat`). There is no
+      committed `console/package-lock.json` (it is gitignored), so
+      package.json is the only file to change.
+- [ ] `git tag -a v0.5.0` on main and push the tag. (If PR #24, the public
+      release channel, has merged by then, follow `docs/RELEASING.md`
+      instead; releases must be signed before the repo goes private.)
+
 ---
 
 ## Known blockers & gotchas (from the 2026-07-24 pre-deploy audit)
 
-- **`vibe-1099` needs image ≥ v0.1.1** (images published 2026-07-28; v0.1.0
+- **`vibe-1099` needs image ≥ 0.1.1** (GHCR tag, no "v"; images published 2026-07-28; 0.1.0
   crash-loops on the plain-http base URLs LAN/Tailscale modes render —
-  fixed by `ALLOW_HTTP_BASE_URLS` in v0.1.1, which the appliance env
+  fixed by `ALLOW_HTTP_BASE_URLS` in 0.1.1, which the appliance env
   template sets; LAN mode verified live on :5176 the same day). Routing
   mode doesn't matter: the manifest's `rootServedOnly` serves it at
   `1099.<domain>` in both domain modes. **First login needs the release

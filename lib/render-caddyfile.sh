@@ -56,10 +56,13 @@ render_caddyfile() {
   # secrets — env_file pulls those at Caddy runtime.
   chmod 644 "$tmp"
 
-  python3 - \
+  # lib/vibe_hosts.py decides every hostname; the renderer imports it.
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${APPLIANCE_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}" python3 - \
       "$tmpl" "$snippets_dir" "$manifests_dir" \
       "$VIBE_STATE_FILE" "$tmp" <<'PYEOF'
 import json, os, re, sys
+
+import vibe_hosts
 
 (tmpl_path, snippets_dir, manifests_dir,
  state_path, out_path) = sys.argv[1:6]
@@ -184,10 +187,153 @@ def list_enabled_apps(state, manifests_dir):
     return out
 
 
-def render_vhost(slug, manifest, domain, subdomain, tls_internal=False):
+# Set by main(): True when CLOUDFLARE_TUNNEL_ENABLED=true, and the source
+# ranges a request from the tunnel connector (vibe-cloudflared, on vibe_net)
+# arrives from. Consulted by client_ip_lines.
+TUNNEL_ACTIVE = False
+TUNNEL_PEER_RANGES = []
+
+# Docker's default address pool for bridge networks. Used only when vibe_net's
+# own subnet cannot be read (no docker CLI where the renderer runs).
+DOCKER_DEFAULT_POOL = "172.16.0.0/12"
+
+
+def vibe_net_ranges():
+    """vibe_net's subnet(s), the addresses vibe-cloudflared can come from.
+
+    VIBE_NET_SUBNETS (space-separated) overrides, for tests. Otherwise ask
+    docker; on any failure fall back to Docker's default bridge pool and say
+    so — wider than vibe_net, but still never an office or internet address
+    on a normal LAN."""
+    override = os.environ.get("VIBE_NET_SUBNETS", "").split()
+    if override:
+        return override
+    try:
+        import subprocess
+        r = subprocess.run(
+            ["docker", "network", "inspect", "vibe_net",
+             "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"],
+            capture_output=True, text=True, timeout=10)
+        subnets = r.stdout.split() if r.returncode == 0 else []
+    except (OSError, ValueError):
+        subnets = []
+    subnets = [s for s in subnets if re.match(r"^[0-9a-fA-F:.]+/[0-9]+$", s)]
+    if subnets:
+        return subnets
+    print(f"# WARNING: could not read vibe_net's subnet; trusting the tunnel "
+          f"connector's client-address header from {DOCKER_DEFAULT_POOL}",
+          file=sys.stderr)
+    return [DOCKER_DEFAULT_POOL]
+
+
+def client_ip_lines(manifest, indent):
+    """`routing.clientIpHeader` (e.g. "CF-Connecting-IP"): the header the app
+    reads the visitor's address from, for per-address sign-in limits.
+
+    Caddy makes the header trustworthy on every path into the vhost:
+      - tunnel off: always overwritten with the connecting address, so a
+        client can't send its own value;
+      - tunnel on: overwritten unless the request comes from vibe_net (the
+        tunnel connector), where Cloudflare set it and a client cannot.
+    An app that sets this should declare no emergencyPort: HAProxy goes
+    straight to the app and would pass a client's header through."""
+    header = (manifest.get("routing") or {}).get("clientIpHeader")
+    if not header or not re.match(r"^[A-Za-z][A-Za-z0-9-]*$", header):
+        return []
+    out = [f"{indent}# The visitor's address for the app's sign-in limits "
+           f"(routing.clientIpHeader)."]
+    if TUNNEL_ACTIVE and TUNNEL_PEER_RANGES:
+        out.append(f"{indent}@direct_client not remote_ip {' '.join(TUNNEL_PEER_RANGES)}")
+        out.append(f"{indent}request_header @direct_client {header} {{remote_host}}")
+    else:
+        out.append(f"{indent}request_header {header} {{remote_host}}")
+    return out
+
+
+# Access-log redaction, on every site block (access_log_lines). Query strings
+# and URL fragments carry credentials on this appliance's routes: OIDC
+# ?code=&state= on callbacks, id_token_hint on logout, magic-link and
+# password-reset ?token=, and the SSO hand-off redirect that puts access and
+# refresh tokens in a fragment (Location: /#sso_token=...&sso_refresh=...).
+# The filter keeps the path and replaces everything from the first ? or # with
+# [REDACTED], in the request URI, the Referer (the next request carries the
+# previous URL) and the Location response header; the same block is the
+# global (default) logger, which carries handler-error lines with the request
+# URI and headers. Caddy itself already writes Cookie, Set-Cookie,
+# Authorization and Proxy-Authorization as REDACTED unless a server sets
+# log_credentials, which this renderer never emits.
+# A field takes one filter, so the old per-key `query { delete k }` form of
+# routing.logRedact.query cannot sit beside this; stripping the whole query
+# covers it.
+LOG_URL_REDACT = 'regexp ([?#]).*$ "${1}[REDACTED]"'
+LOG_URL_FIELDS = ("request>uri", "request>headers>Referer", "resp_headers>Location")
+
+
+def redact_headers(manifests):
+    """routing.logRedact.headers of the given manifests, de-duplicated, in
+    order. Request headers that carry client data (file names, notes)."""
+    out = []
+    for manifest in manifests:
+        redact = (manifest.get("routing") or {}).get("logRedact") or {}
+        for h in redact.get("headers") or []:
+            if re.match(r"^[A-Za-z][A-Za-z0-9-]*$", h) and h not in out:
+                out.append(h)
+    return out
+
+
+def log_skip_paths(manifest):
+    """routing.logSkip.paths: requests no log may tie to a visitor."""
+    skip = (manifest.get("routing") or {}).get("logSkip") or {}
+    return [p for p in skip.get("paths") or [] if re.match(r"^/[A-Za-z0-9/_.*-]+$", p)]
+
+
+def private_logger(slug):
+    """The access logger's name on a vhost with routing.logSkip. Caddy files
+    that vhost's handler-error lines under the same name."""
+    return "private_" + re.sub(r"[^a-z0-9]", "_", slug)
+
+
+def private_error_log_lines(manifests):
+    """Handler errors (a 502 while the app restarts) of the vhosts that
+    declare routing.logSkip. log_skip only covers the ACCESS log: the error
+    line is written anyway, with the path and the visitor's address. So those
+    lines leave the default logger (private_exclude_lines) for this one, which
+    drops everything that identifies the visitor and keeps the rest, so a
+    stopped app still shows in `docker logs`."""
+    names = [private_logger(s) for s, m in manifests if log_skip_paths(m)]
+    if not names:
+        return []
+    out = ["\tlog private_errors {", "\t\toutput stdout",
+           "\t\tinclude " + " ".join(f"http.log.error.{n}" for n in names),
+           "\t\tformat filter {", "\t\t\twrap console", "\t\t\tfields {"]
+    out.extend(f"\t\t\t\t{f} delete" for f in
+               ("request>remote_ip", "request>remote_port", "request>client_ip",
+                "request>headers", "request>uri", "request>tls"))
+    out += ["\t\t\t}", "\t\t}", "\t}"]
+    return out
+
+
+def private_exclude_lines(manifests):
+    names = [private_logger(s) for s, m in manifests if log_skip_paths(m)]
+    return ["\t\texclude " + " ".join(f"http.log.error.{n}" for n in names)] if names else []
+
+
+def access_log_lines(indent, headers=(), name="", extra=()):
+    """A site block's access log: stdout, console format, with the URL
+    credentials filtered out (LOG_URL_REDACT) and `headers` deleted."""
+    i2, i3, i4 = indent * 2, indent * 3, indent * 4
+    out = [f"{indent}log {name + ' ' if name else ''}{{", f"{i2}output stdout", *extra, f"{i2}format filter {{",
+           f"{i3}wrap console", f"{i3}fields {{"]
+    out.extend(f"{i4}{field} {LOG_URL_REDACT}" for field in LOG_URL_FIELDS)
+    out.extend(f"{i4}request>headers>{h} delete" for h in headers)
+    out += [f"{i3}}}", f"{i2}}}", f"{indent}}}"]
+    return out
+
+
+def render_vhost(slug, manifest, host, tls_internal=False):
     """
-    Emit a Caddy site block serving the app at the ROOT of
-    <subdomain>.<domain> — the per-app-subdomain routing model
+    Emit a Caddy site block serving the app at the ROOT of `host`
+    (<label>.<domain>) — the per-app-subdomain routing model
     (DOMAIN_ROUTING_MODE=subdomain-per-app).
 
     The app is served at root: no path prefix, no catch-all redirect.
@@ -204,10 +350,9 @@ def render_vhost(slug, manifest, domain, subdomain, tls_internal=False):
     re-runs enable-app on every affected app when the routing mode or a
     subdomain changes.
 
-    `subdomain` is the EFFECTIVE subdomain: the operator's per-app
-    override (state.apps.<slug>.subdomain, from VIBE_APP_SUBDOMAIN in the
-    per-app env file) if set, else manifest.subdomain. The caller
-    resolves it via _effective_subdomain().
+    `host` is the app's resolved primary hostname from lib/vibe_hosts.py:
+    the label lib/enable-app.sh applied (the operator's VIBE_APP_SUBDOMAIN
+    override, else the manifest default with the appliance HOST_TAG).
 
     tls_internal=True makes Caddy use its embedded local CA for the
     cert (self-signed). Required when the appliance is fronted by
@@ -216,10 +361,8 @@ def render_vhost(slug, manifest, domain, subdomain, tls_internal=False):
     cloudflared's ingress with noTLSVerify=true accepts the self-
     signed cert; Cloudflare's edge handles the real public TLS.
     """
-    if not domain or not subdomain:
+    if not host:
         return ""
-
-    host = f"{subdomain}.{domain}"
 
     routing = manifest.get("routing", {})
     matchers = routing.get("matchers", []) or []
@@ -229,11 +372,15 @@ def render_vhost(slug, manifest, domain, subdomain, tls_internal=False):
     if tls_internal:
         lines.append("    tls internal")
     lines.append("    encode gzip zstd")
-    lines.append("    log {")
-    lines.append("        output stdout")
-    lines.append("        format console")
-    lines.append("    }")
+    skip = log_skip_paths(manifest)
+    lines.extend(access_log_lines("    ", redact_headers([manifest]),
+                                  name=private_logger(slug) if skip else ""))
+    lines.extend(f"    log_skip {p}" for p in skip)
     lines.append("")
+    client_ip = client_ip_lines(manifest, "    ")
+    if client_ip:
+        lines.extend(client_ip)
+        lines.append("")
     lines.append("    handle /caddy-health {")
     lines.append("        respond \"ok\" 200")
     lines.append("    }")
@@ -289,8 +436,12 @@ def render_vhost(slug, manifest, domain, subdomain, tls_internal=False):
         lines.extend(mounts)
         lines.append("")
 
-    gate = edge_gate_lines(slug, manifest, "    ")
+    # The gate is site-wide on this host, so the outpost's own endpoints
+    # (the sign-in callback lands on THIS host, at the root path) bypass
+    # it and go to authentik.
+    gate = edge_gate_lines(slug, manifest, "    ", extra_public=(OUTPOST_PATH,))
     if gate:
+        lines.extend(outpost_handle_lines("    "))
         lines.extend(gate)
         lines.append("")
 
@@ -333,18 +484,22 @@ INFRA_SERVICES = [
 ]
 
 
-def render_apex_vhost(domain, tunnel_subdomain="", tls_internal=False):
+def render_apex_vhost(apex_hosts, main_host="", tls_internal=False):
     """Render the apex site block for domain mode.
 
     In the single-hostname routing model every app — and the console —
-    lives under `${tunnel_subdomain}.${domain}`. The apex itself isn't
+    lives under the main host (`main_host`). The apex itself isn't
     tunnelled; this block only catches the case where the operator (or
     someone on their LAN with split DNS) lands on the bare apex by
     accident. We redirect there so a typo on `firm.com` doesn't return
     nothing, while `vibe.firm.com` stays the canonical surface.
 
-    When `tunnel_subdomain` is empty (legacy callers, or a pre-migration
-    state.json with no `tunnel_subdomain` set), fall back to proxying
+    `apex_hosts` is [<domain>, www.<domain>], or empty when this
+    appliance does not own the apex (APEX_DOMAIN_OWNED=false — a second
+    appliance under the same domain must leave it to the first), in which
+    case no block is emitted.
+
+    When `main_host` is empty (legacy callers), fall back to proxying
     the console at the apex — preserves the old "apex serves the landing
     page" behavior so an in-place upgrade doesn't black out the apex.
 
@@ -353,10 +508,11 @@ def render_apex_vhost(domain, tunnel_subdomain="", tls_internal=False):
     Caddy's local CA; cloudflared's ingress is configured with
     noTLSVerify so the self-signed cert is accepted.
     """
-    if not domain:
+    if not apex_hosts:
         return ""
+    sites = ", ".join(apex_hosts)
     tls_line = "    tls internal\n" if tls_internal else ""
-    if tunnel_subdomain:
+    if main_host:
         # Redirect every request to the single-hostname surface. We use
         # 308 (RFC 7538) instead of 301/302/`permanent` because 301/302
         # downgrade POST→GET per RFC 7231 §6.4.{2,3} — the exact failure
@@ -364,36 +520,29 @@ def render_apex_vhost(domain, tunnel_subdomain="", tls_internal=False):
         # (commits 4907588 / 3a6ffee). 308 is method-preserving and is
         # supported by every modern HTTP client / browser.
         return (
-            f"{domain}, www.{domain} {{\n"
+            f"{sites} {{\n"
             f"{tls_line}"
-            f"    redir https://{tunnel_subdomain}.{domain}{{uri}} 308\n"
+            f"    redir https://{main_host}{{uri}} 308\n"
             f"}}\n"
         )
-    # Legacy: no tunnel_subdomain configured, keep the old apex→console
+    # Legacy: no main host configured, keep the old apex→console
     # behavior so we don't break appliances mid-upgrade.
     return (
-        f"{domain}, www.{domain} {{\n"
+        f"{sites} {{\n"
         f"{tls_line}"
         f"    encode gzip zstd\n"
-        f"    log {{\n"
-        f"        output stdout\n"
-        f"        format console\n"
-        f"    }}\n"
+        + "\n".join(access_log_lines("    ")) + "\n"
         f"\n"
         f"    handle /caddy-health {{\n"
         f"        respond \"ok\" 200\n"
         f"    }}\n"
         f"\n"
-        f"    handle {{\n"
-        f"        reverse_proxy console:3000 {{\n"
-        f"            header_up X-Real-IP {{remote_host}}\n"
-        f"        }}\n"
-        f"    }}\n"
+        + "\n".join(console_handle_lines("    ", "    ", "strip")) + "\n"
         f"}}\n"
     )
 
 
-def render_domain_app_vhost(domain, tunnel_subdomain, enabled, tls_internal=False):
+def render_domain_app_vhost(host, enabled, tls_internal=False):
     """Single TLS vhost serving every app under one hostname.
 
     Replaces the per-app subdomain layout (`tb.example.com`,
@@ -431,18 +580,14 @@ def render_domain_app_vhost(domain, tunnel_subdomain, enabled, tls_internal=Fals
 
     tls_internal: see render_apex_vhost.
     """
-    if not domain or not tunnel_subdomain:
+    if not host:
         return ""
-    host = f"{tunnel_subdomain}.{domain}"
 
     lines = [f"{host} {{"]
     if tls_internal:
         lines.append("\ttls internal")
     lines.append("\tencode gzip zstd")
-    lines.append("\tlog {")
-    lines.append("\t\toutput stdout")
-    lines.append("\t\tformat console")
-    lines.append("\t}")
+    lines.extend(access_log_lines("\t", redact_headers(m for _s, m in enabled)))
     lines.append("")
     lines.append("\thandle /caddy-health {")
     lines.append("\t\trespond \"ok\" 200")
@@ -489,35 +634,19 @@ def render_domain_app_vhost(domain, tunnel_subdomain, enabled, tls_internal=Fals
         lines.append(render_path_handler(slug, manifest).rstrip("\n"))
         lines.append("")
 
-    # Default → console (landing + admin UI).
-    lines.append("\thandle {")
-    lines.append("\t\treverse_proxy console:3000 {")
-    lines.append("\t\t\theader_up X-Real-IP {remote_host}")
-    lines.append("\t\t}")
-    lines.append("\t}")
+    # The outpost's root path, when anything on this host is gated (the
+    # client portal, or a path-mounted app with sso.edgeGate): the
+    # sign-in callback returns to <this host>/outpost.goauthentik.io/.
+    if gated_host_needs_outpost(enabled):
+        lines.extend(outpost_handle_lines("\t", "\t"))
+    # Default → console (landing + admin UI). This host is where the
+    # client portal lives, so it carries the landing gate when one is on.
+    lines.extend(console_handle_lines("\t", "\t", "canonical"))
     lines.append("}")
     return "\n".join(lines) + "\n"
 
 
-def _effective_subdomain(slug, manifest, state):
-    """Resolve an app's effective primary subdomain.
-
-    Precedence: the operator's per-app override — persisted to
-    state.apps.<slug>.subdomain by lib/enable-app.sh from the
-    VIBE_APP_SUBDOMAIN key in the per-app env file — wins; otherwise the
-    manifest's built-in `subdomain`. Every consumer (this renderer,
-    infra/cloudflared-up.sh, the console's appPublicUrl) resolves the
-    subdomain the same way so Caddy vhosts, tunnel ingress, and the URLs
-    shown in the admin UI all agree.
-    """
-    entry = (state.get("apps") or {}).get(slug) or {}
-    sub = (entry.get("subdomain") or "").strip()
-    if sub:
-        return sub
-    return manifest.get("subdomain", "")
-
-
-def render_console_host_vhost(domain, tunnel_subdomain, tls_internal=False):
+def render_console_host_vhost(host, tls_internal=False):
     """Render the console (landing + admin) site block for
     subdomain-per-app mode.
 
@@ -529,32 +658,30 @@ def render_console_host_vhost(domain, tunnel_subdomain, tls_internal=False):
 
     tls_internal: see render_vhost.
     """
-    if not domain or not tunnel_subdomain:
+    if not host:
         return ""
-    host = f"{tunnel_subdomain}.{domain}"
     lines = [f"{host} {{"]
     if tls_internal:
         lines.append("    tls internal")
     lines.append("    encode gzip zstd")
-    lines.append("    log {")
-    lines.append("        output stdout")
-    lines.append("        format console")
-    lines.append("    }")
+    lines.extend(access_log_lines("    "))
     lines.append("")
     lines.append("    handle /caddy-health {")
     lines.append("        respond \"ok\" 200")
     lines.append("    }")
     lines.append("")
-    lines.append("    handle {")
-    lines.append("        reverse_proxy console:3000 {")
-    lines.append("            header_up X-Real-IP {remote_host}")
-    lines.append("        }")
-    lines.append("    }")
+    # The client portal's host. With the landing gate on, the sign-in
+    # round trip ends on this host's /outpost.goauthentik.io/callback, so
+    # the outpost gets a handle of its own.
+    if landing_gate_active():
+        lines.extend(outpost_handle_lines("    "))
+        lines.append("")
+    lines.extend(console_handle_lines("    ", "    ", "canonical"))
     lines.append("}")
     return "\n".join(lines) + "\n"
 
 
-def render_root_served_vhosts(enabled, domain, state, tls_internal=False):
+def render_root_served_vhosts(enabled, hosts, tls_internal=False):
     """Root-served vhosts for `rootServedOnly` apps in SINGLE-HOST mode.
 
     Single-host normally path-mounts every app under the one tunnel
@@ -568,27 +695,20 @@ def render_root_served_vhosts(enabled, domain, state, tls_internal=False):
     render_per_app_subdomain_vhosts already emits these hosts, and
     emitting both would give Caddy two site blocks for one hostname.
 
-    Same skip gates as the other renderers: a primary marked
-    `internal: true` stays off the edge, and an app with no resolvable
-    subdomain is reported rather than silently dropped.
+    The skip gates live in lib/vibe_hosts.py (`served`): an app with no
+    operator surface at all, or a primary marked `internal: true`, stays
+    off the edge — rootServedOnly doesn't make a headless service public.
+    An app with no resolvable subdomain is reported rather than silently
+    dropped.
     """
-    if not domain:
-        return ""
     blocks = []
     for slug, manifest in enabled:
         if not root_served_only(manifest):
             continue
-        subdomains = manifest.get("subdomains") or []
-        # Same "no operator surface at all" gate the other two renderers
-        # apply — rootServedOnly doesn't make a headless service public.
-        if manifest.get("userFacing") is False and not subdomains:
-            continue
-        primary = manifest.get("subdomain", "")
-        if any((s.get("name") == primary and s.get("internal") is True)
-               for s in subdomains):
-            continue
-        sub = _effective_subdomain(slug, manifest, state)
-        if not sub:
+        primary = hosts["apps"][slug]["primary"]
+        if not primary["served"]:
+            if primary["label"]:
+                continue
             print(
                 f"# WARNING: {slug} is rootServedOnly but has no resolvable "
                 f"subdomain — vhost skipped; it stays reachable on its "
@@ -596,16 +716,16 @@ def render_root_served_vhosts(enabled, domain, state, tls_internal=False):
                 file=sys.stderr,
             )
             continue
-        blocks.append(render_vhost(slug, manifest, domain, sub, tls_internal))
+        blocks.append(render_vhost(slug, manifest, primary["fqdn"], tls_internal))
     return "\n".join(b for b in blocks if b.strip())
 
 
-def render_per_app_subdomain_vhosts(enabled, domain, state, tls_internal=False):
+def render_per_app_subdomain_vhosts(enabled, hosts, tls_internal=False):
     """Emit one root-served vhost per enabled app at its effective
     subdomain — the subdomain-per-app routing model.
 
-    Skip rules mirror render_domain_app_vhost so the two routing models
-    hide the same surfaces:
+    Skip rules (lib/vibe_hosts.py `served`) mirror render_domain_app_vhost
+    so the two routing models hide the same surfaces:
       (a) `userFacing: false` AND no subdomains[] → no operator surface
           at all (vibe-glm-ocr); skip wholesale.
       (b) the primary subdomain entry in `subdomains[]` carries
@@ -618,32 +738,21 @@ def render_per_app_subdomain_vhosts(enabled, domain, state, tls_internal=False):
     render_extra_subdomain_vhosts, same as in single-host mode, so this
     function only owns each app's PRIMARY subdomain.
     """
-    if not domain:
-        return ""
     blocks = []
     for slug, manifest in enabled:
-        subdomains = manifest.get("subdomains") or []
-        if manifest.get("userFacing") is False and not subdomains:
+        primary = hosts["apps"][slug]["primary"]
+        if not primary["served"]:
+            if not primary["label"]:
+                print(
+                    f"# WARNING: {slug} has no resolvable subdomain — vhost skipped",
+                    file=sys.stderr,
+                )
             continue
-        primary = manifest.get("subdomain", "")
-        primary_internal = any(
-            (s.get("name") == primary and s.get("internal") is True)
-            for s in subdomains
-        )
-        if primary_internal:
-            continue
-        sub = _effective_subdomain(slug, manifest, state)
-        if not sub:
-            print(
-                f"# WARNING: {slug} has no resolvable subdomain — vhost skipped",
-                file=sys.stderr,
-            )
-            continue
-        blocks.append(render_vhost(slug, manifest, domain, sub, tls_internal))
+        blocks.append(render_vhost(slug, manifest, primary["fqdn"], tls_internal))
     return "\n".join(b for b in blocks if b.strip())
 
 
-def render_extra_subdomain_vhosts(enabled, domain, tls_internal=False):
+def render_extra_subdomain_vhosts(enabled, hosts, tls_internal=False):
     """Emit additional per-subdomain vhosts for apps that declare a
     `subdomains[]` array beyond their primary `subdomain` field.
 
@@ -672,26 +781,19 @@ def render_extra_subdomain_vhosts(enabled, domain, tls_internal=False):
     container DNS on vibe_net (e.g. http://vibe-shield-gateway:8080),
     not via Caddy.
     """
-    if not domain:
-        return ""
     blocks = []
     for slug, manifest in enabled:
-        subdomains = manifest.get("subdomains") or []
-        if not subdomains:
-            continue
-        # App-level userFacing: false STILL blocks all of its secondary
-        # vhosts (covers GLM-OCR-shaped apps that might one day declare
-        # subdomains[]). Per-entry internal: true is the new finer gate.
-        if manifest.get("userFacing") is False:
-            continue
-        primary = manifest.get("subdomain", "")
+        # Which entries are public surfaces is decided once, in
+        # lib/vibe_hosts.py::extra_entries: app-level userFacing: false
+        # blocks all of an app's secondary vhosts, per-entry
+        # internal: true is the finer gate, and the primary is skipped.
+        # Each surface carries its resolved hostname (operator override
+        # VIBE_APP_SUBDOMAIN_<NAME>, else the name with the HOST_TAG).
+        by_name = {e.get("name"): e for e in (manifest.get("subdomains") or [])}
         default_upstream = (manifest.get("routing", {}) or {}).get("default_upstream", "")
-        for entry in subdomains:
-            name = entry.get("name")
-            if not name or name == primary:
-                continue
-            if entry.get("internal") is True:
-                continue
+        for surface in hosts["apps"][slug]["extras"]:
+            name = surface["name"]
+            entry = by_name[name]
             target = entry.get("target") or default_upstream
             if not target:
                 print(
@@ -700,7 +802,7 @@ def render_extra_subdomain_vhosts(enabled, domain, tls_internal=False):
                     file=sys.stderr,
                 )
                 continue
-            host = f"{name}.{domain}"
+            host = surface["fqdn"]
             # Streaming directive — if the manifest declares a streaming
             # matcher AND that matcher's path is generic enough to apply
             # to this subdomain (i.e. `/socket.io/*` or similar), wrap
@@ -717,10 +819,7 @@ def render_extra_subdomain_vhosts(enabled, domain, tls_internal=False):
             if tls_internal:
                 lines.append("    tls internal")
             lines.append("    encode gzip zstd")
-            lines.append("    log {")
-            lines.append("        output stdout")
-            lines.append("        format console")
-            lines.append("    }")
+            lines.extend(access_log_lines("    ", redact_headers([manifest])))
             lines.append("")
             # deny_paths is an app-level statement about what must not be
             # reachable from the edge, so it holds on secondary surfaces
@@ -753,11 +852,13 @@ def render_extra_subdomain_vhosts(enabled, domain, tls_internal=False):
     return "\n".join(blocks)
 
 
-def render_infra_vhost(svc, mode, domain, tls_internal=False):
-    """Render a domain-mode site block for an infra service."""
-    if mode != "domain" or not domain:
+def render_infra_vhost(svc, host, tls_internal=False):
+    """Render a domain-mode site block for an infra service. `host` is
+    its resolved hostname (INFRA_SUBDOMAIN_<SLUG> override, else the slug
+    with the HOST_TAG, else behind a chosen main host label); empty
+    outside domain mode."""
+    if not host:
         return ""
-    host = f"{svc['slug']}.{domain}"
     upstream = svc["upstream"]
     scheme = svc.get("scheme", "http")
     proxy_target = f"{scheme}://{upstream}" if scheme == "https" else upstream
@@ -765,10 +866,7 @@ def render_infra_vhost(svc, mode, domain, tls_internal=False):
     if tls_internal:
         lines.append("    tls internal")
     lines.append("    encode gzip zstd")
-    lines.append("    log {")
-    lines.append("        output stdout")
-    lines.append("        format console")
-    lines.append("    }")
+    lines.extend(access_log_lines("    "))
     lines.append("")
     lines.append(f"    reverse_proxy {proxy_target} {{")
     if svc.get("tls_skip_verify"):
@@ -783,7 +881,7 @@ def render_infra_vhost(svc, mode, domain, tls_internal=False):
     return "\n".join(lines) + "\n"
 
 
-def render_lan_gated_handlers(handlers_str):
+def render_lan_gated_handlers(handlers_str, main_host=""):
     """Wrap a tab-indented path-handler block in a `@lan` remote_ip
     matcher so direct host-IP traffic from the LAN / Tailscale CGNAT
     range reaches app + infra paths, while any external request that
@@ -807,10 +905,14 @@ def render_lan_gated_handlers(handlers_str):
     app path (e.g. `/admin`) drops into the void instead of reaching
     the console.
     """
+    # The console default inside @lan. With the landing gate on, the
+    # portal routes go to the main host, where the gate is.
+    console_default = "\n".join(console_handle_lines(
+        "\t", "\t", "redirect", redirect_host=main_host, suffix="_lan"))
     if not handlers_str.strip():
         # No apps + no infra rendered; @lan block still needs the
         # console default so LAN /admin keeps working.
-        inner = "\t# (no apps enabled)\n\thandle {\n\t\treverse_proxy console:3000 {\n\t\t\theader_up X-Real-IP {remote_host}\n\t\t}\n\t}"
+        inner = "\t# (no apps enabled)\n" + console_default
     else:
         indented = "\n".join(
             ("\t" + ln) if ln.strip() else ln
@@ -818,10 +920,7 @@ def render_lan_gated_handlers(handlers_str):
         )
         # Append a per-block console default INSIDE the @lan handle.
         # Outer console default exists for non-LAN traffic.
-        inner = (
-            indented +
-            "\n\n\thandle {\n\t\treverse_proxy console:3000 {\n\t\t\theader_up X-Real-IP {remote_host}\n\t\t}\n\t}"
-        )
+        inner = indented + "\n\n" + console_default
     return (
         "\t# LAN / Tailscale direct-IP access — path-routes apps so a\n"
         "\t# staff member on the office network can reach\n"
@@ -959,18 +1058,68 @@ def render_path_handler(slug, manifest):
 IDENTITY_PROVIDER_ENABLED = False
 
 
-def edge_gate_lines(slug, manifest, indent):
+# Set by main() from appliance.env: LANDING_REQUIRE_VIBE_AUTH=true asks for
+# the console's public landing (the client portal at /) to sit behind the
+# Vibe Auth edge gate. See console_handle_lines.
+LANDING_GATE_REQUIRED = False
+
+AUTHENTIK_UPSTREAM = "vibe-auth-authentik-server:9000"
+# authentik's embedded outpost. It answers at the ROOT path even though the
+# rest of authentik is served under AUTHENTIK_WEB__PATH=/auth/ (verified
+# against 2026.8: /outpost.goauthentik.io/ping is 204, the same path under
+# /auth/ is authentik's 404 page — which is what every gated request got
+# when the gate asked /auth/outpost.goauthentik.io/auth/caddy). After
+# sign-in the browser returns to <gated host>/outpost.goauthentik.io/
+# callback, so every gated HOST routes this root path to authentik; the
+# /auth/* mount does not cover it.
+OUTPOST_PATH = "/outpost.goauthentik.io/*"
+AUTHENTIK_HEADERS = ("X-Authentik-Username", "X-Authentik-Groups",
+                     "X-Authentik-Email", "X-Authentik-Uid")
+# The console routes that make up the client portal: the landing page, the
+# card API it fetches, and the public mini-apps. /admin and the admin API
+# keep their own login and are never gated (a second prompt in front of
+# HTTP Basic would only lock staff out when Vibe Auth is down).
+LANDING_GATED_PATHS = ("/", "/index.html", "/api/v1/public/*", "/tools/*")
+
+
+def forward_auth_lines(matcher, indent, step="\t"):
+    """The authentik forward_auth directive, scoped by `matcher` (a named
+    matcher reference like "@x", or "")."""
+    m = f"{matcher} " if matcher else ""
+    return [
+        f"{indent}forward_auth {m}{AUTHENTIK_UPSTREAM} {{",
+        f"{indent}{step}uri /outpost.goauthentik.io/auth/caddy",
+        f"{indent}{step}copy_headers {' '.join(AUTHENTIK_HEADERS)}",
+        f"{indent}}}",
+    ]
+
+
+def outpost_handle_lines(indent, step="    "):
+    """`handle` for the outpost's own endpoints (start, callback, sign_out)
+    on a gated host that has no /auth mount of its own."""
+    return [
+        f"{indent}handle {OUTPOST_PATH} {{",
+        f"{indent}{step}reverse_proxy {AUTHENTIK_UPSTREAM}",
+        f"{indent}}}",
+    ]
+
+
+def edge_gate_lines(slug, manifest, indent, extra_public=()):
     """Vibe Auth D10 — opt-in Caddy forward_auth in front of a product via
     authentik's embedded outpost (served under /auth/ with
     AUTHENTIK_WEB__PATH=/auth/). sso.publicPaths (webhooks, health, API-key
     routes) bypass the gate. Emitted only when the product asks for it AND
     an identity provider is enabled; otherwise the product's own middleware
-    is the only gate, which is the D10 default."""
+    is the only gate, which is the D10 default.
+
+    extra_public: paths that bypass the gate on this host as well — the
+    outpost's own endpoints, on a vhost where the gate is site-wide."""
     sso = manifest.get("sso") or {}
     if not sso.get("edgeGate") or not IDENTITY_PROVIDER_ENABLED:
         return []
     out = []
     pub = [p for p in (sso.get("publicPaths") or []) if isinstance(p, str) and p]
+    pub += [p for p in extra_public if p not in pub]
     # Caddy sorts `forward_auth` ahead of every `handle` in a block, so a
     # public-path `handle` placed next to it never bypasses the gate — the
     # request is challenged first. The bypass has to live on the
@@ -980,11 +1129,93 @@ def edge_gate_lines(slug, manifest, indent):
     if pub:
         gid = _matcher_id(slug, "gated")
         out.append(f"{indent}@{gid} not path {' '.join(pub)}")
-        gate_matcher = f"@{gid} "
+        gate_matcher = f"@{gid}"
     out.append(f"{indent}# vibe-auth edge gate (sso.edgeGate): authentik forward_auth")
-    out.append(f"{indent}forward_auth {gate_matcher}vibe-auth-authentik-server:9000 {{")
-    out.append(f"{indent}\turi /auth/outpost.goauthentik.io/auth/caddy")
-    out.append(f"{indent}\tcopy_headers X-Authentik-Username X-Authentik-Groups X-Authentik-Email X-Authentik-Uid")
+    out.extend(forward_auth_lines(gate_matcher, indent))
+    return out
+
+
+def landing_gate_active():
+    """The landing gate can be rendered: it is required AND an identity
+    provider is enabled to answer it."""
+    return LANDING_GATE_REQUIRED and IDENTITY_PROVIDER_ENABLED
+
+
+def gated_host_needs_outpost(enabled):
+    """A host that path-mounts apps (single-host, LAN, Tailscale) needs the
+    outpost's root path when the client portal or any path-mounted app on it
+    is behind the edge gate."""
+    if not IDENTITY_PROVIDER_ENABLED:
+        return False
+    if LANDING_GATE_REQUIRED:
+        return True
+    return any((m.get("sso") or {}).get("edgeGate") and not root_served_only(m)
+               for _s, m in enabled)
+
+
+def console_handle_lines(indent, step, entry="canonical", redirect_host="", suffix="",
+                         portal_origin=""):
+    """The default `handle` that proxies to the console (landing + admin).
+    `indent` is the handle's own indent, `step` one nesting level.
+
+    portal_origin (canonical entry on a site that answers any hostname —
+    the LAN catch-all): the scheme://host the portal is registered at. A
+    portal request for another name (<hostname>.local, a second address)
+    is sent there first, because the outpost matches on host and a
+    sign-in could never complete on any other name.
+
+    With LANDING_REQUIRE_VIBE_AUTH off this is the plain proxy every
+    caller used to emit inline, byte for byte. With it on:
+
+      * every entry strips client-supplied X-Authentik-* headers, so the
+        console's own check (console/server.js) only ever sees headers the
+        outpost set;
+      * entry="canonical" — the host the client portal is registered at
+        (the broker's `vibe-portal` edge registration, lib/identity.sh
+        portal-gate) — puts forward_auth on the portal routes while an
+        identity provider is enabled. When none is, nothing could answer
+        the gate, and the console refuses the portal routes itself (503):
+        the switch says "required", so the portal is closed, never
+        silently open;
+      * entry="redirect" — another way in (the :80 catch-all, the LAN
+        block in domain mode) — sends the portal routes to the canonical
+        host. The outpost matches on host, so a gate here could never
+        complete a sign-in;
+      * entry="strip" — header stripping only.
+
+    `suffix` keeps matcher names unique when two entries share a site.
+    """
+    out = [f"{indent}handle {{"]
+    inner = indent + step
+    if LANDING_GATE_REQUIRED:
+        out.append(f"{inner}# client portal requires Vibe Auth (LANDING_REQUIRE_VIBE_AUTH)")
+        # `route` runs its directives in the order written. In a plain
+        # handle Caddy sorts forward_auth AHEAD of request_header, so the
+        # strip would delete the very headers the outpost just set and
+        # every signed-in visitor would get the console's 503.
+        out.append(f"{inner}route {{")
+        inner += step
+        for h in AUTHENTIK_HEADERS:
+            out.append(f"{inner}request_header -{h}")
+        mid = f"landing_gated{suffix}"
+        if entry == "canonical" and landing_gate_active():
+            if portal_origin:
+                host = portal_origin.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+                out.append(f"{inner}@{mid}_offhost {{")
+                out.append(f"{inner}{step}path {' '.join(LANDING_GATED_PATHS)}")
+                out.append(f"{inner}{step}not host {host}")
+                out.append(f"{inner}}}")
+                out.append(f"{inner}redir @{mid}_offhost {portal_origin}{{uri}} 302")
+            out.append(f"{inner}@{mid} path {' '.join(LANDING_GATED_PATHS)}")
+            out.extend(forward_auth_lines(f"@{mid}", inner, step))
+        elif entry == "redirect" and redirect_host:
+            out.append(f"{inner}@{mid} path {' '.join(LANDING_GATED_PATHS)}")
+            out.append(f"{inner}redir @{mid} https://{redirect_host}{{uri}} 302")
+    out.append(f"{inner}reverse_proxy console:3000 {{")
+    out.append(f"{inner}{step}header_up X-Real-IP {{remote_host}}")
+    out.append(f"{inner}}}")
+    if LANDING_GATE_REQUIRED:
+        out.append(f"{indent}{step}}}")
     out.append(f"{indent}}}")
     return out
 
@@ -1088,9 +1319,6 @@ def main():
     mode = config.get("mode", "lan")
     domain = config.get("domain", "")
     email = config.get("email", "")
-    # Single subdomain that fronts every app in domain mode. Default
-    # 'vibe' for state.json files written before this field existed.
-    tunnel_subdomain = (config.get("tunnel_subdomain") or "vibe").strip()
 
     # Tunnel detection — when CLOUDFLARE_TUNNEL_ENABLED=true is in
     # appliance.env, all per-host site blocks switch to `tls internal`
@@ -1103,19 +1331,39 @@ def main():
     appliance_env = _read_appliance_env("/opt/vibe/env/appliance.env")
     tunnel_active = (appliance_env.get("CLOUDFLARE_TUNNEL_ENABLED", "")
                      .strip().lower() == "true")
+    global TUNNEL_ACTIVE, TUNNEL_PEER_RANGES
+    TUNNEL_ACTIVE = tunnel_active
+    if tunnel_active and any((m.get("routing") or {}).get("clientIpHeader")
+                             for _s, m in list_enabled_apps(state, manifests_dir)):
+        TUNNEL_PEER_RANGES = vibe_net_ranges()
+
+    # Every hostname this render emits comes from lib/vibe_hosts.py — the
+    # main host (state.config.tunnel_subdomain, default 'vibe'), each
+    # app's applied label, the extra surfaces, the infra hosts and the
+    # apex — with the appliance HOST_TAG and operator overrides already
+    # applied. The tunnel, doctor and the console read the same map.
+    hosts = vibe_hosts.resolve(state, vibe_hosts.load_manifests(manifests_dir), appliance_env)
+    main_host = hosts["main"]["fqdn"]
+    dupes = vibe_hosts.duplicate_hosts(hosts)
+    if dupes:
+        for fqdn, owners in dupes:
+            print(f"ERROR: hostname {fqdn} is claimed by " + " and ".join(owners), file=sys.stderr)
+        print("Fix: give one of them a different label (Configuration → Network), "
+              "then re-run: sudo bash /opt/vibe/appliance/bootstrap.sh", file=sys.stderr)
+        sys.exit(3)
 
     # Domain-mode routing style. 'single-host' (default) fronts every app
-    # under one hostname (`${tunnel_subdomain}.${domain}`) with path
+    # under one hostname (the main host) with path
     # prefixes; 'subdomain-per-app' gives each app its own
     # <subdomain>.<domain> served at root. Operator-selectable via
     # Settings → Network (DOMAIN_ROUTING_MODE in appliance.env). Unknown
     # or blank falls back to single-host so an empty appliance.env — the
     # state on every pre-existing install — never changes behavior.
-    routing_mode = (appliance_env.get("DOMAIN_ROUTING_MODE", "") or "").strip() or "single-host"
-    if routing_mode not in ("single-host", "subdomain-per-app"):
-        print(f"# WARNING: DOMAIN_ROUTING_MODE='{routing_mode}' unknown; using single-host",
+    _raw_routing_mode = (appliance_env.get("DOMAIN_ROUTING_MODE", "") or "").strip()
+    routing_mode = hosts["routingMode"]
+    if _raw_routing_mode and _raw_routing_mode.strip("\"'") != routing_mode:
+        print(f"# WARNING: DOMAIN_ROUTING_MODE='{_raw_routing_mode}' unknown; using single-host",
               file=sys.stderr)
-        routing_mode = "single-host"
 
     with open(tmpl_path) as f:
         body = f.read()
@@ -1143,14 +1391,16 @@ def main():
 
     enabled = list_enabled_apps(state, manifests_dir)
     _mount_paths_unique(enabled)
-    global IDENTITY_PROVIDER_ENABLED
+    global IDENTITY_PROVIDER_ENABLED, LANDING_GATE_REQUIRED
     IDENTITY_PROVIDER_ENABLED = any("identity" in (m.get("provides") or []) for _s, m in enabled)
+    LANDING_GATE_REQUIRED = (appliance_env.get("LANDING_REQUIRE_VIBE_AUTH", "")
+                             .strip().strip("\"'").lower() == "true")
 
     if mode == "domain" and domain:
         # Two routing styles, selected by DOMAIN_ROUTING_MODE:
         #
         # single-host (default): every app + the console live under
-        #   `${tunnel_subdomain}.${domain}` with path-prefix routing
+        #   the main host with path-prefix routing
         #   (mirroring LAN mode). The apex (and www) redirects there.
         #   Adopted 2026-05-12 because per-app subdomains had broken
         #   login flows — the bundled SPAs are built with a base-path
@@ -1160,7 +1410,7 @@ def main():
         #
         # subdomain-per-app: each app gets its own <subdomain>.<domain>
         #   served at ROOT (VITE_BASE_PATH=/, set by enable-app.sh), with
-        #   the console on `${tunnel_subdomain}.${domain}`. No catch-all
+        #   the console on the main host. No catch-all
         #   redirect — the 302 that caused the original breakage is gone;
         #   the SPA base just has to be re-rendered to `/` and the
         #   container force-recreated, which enable-app.sh and the
@@ -1169,31 +1419,31 @@ def main():
         #   (infra/cloudflared-up.sh).
         if routing_mode == "subdomain-per-app":
             vhost_pieces = [
-                render_apex_vhost(domain, tunnel_subdomain=tunnel_subdomain,
+                render_apex_vhost(hosts["apex"], main_host=main_host,
                                   tls_internal=tunnel_active),
-                render_console_host_vhost(domain, tunnel_subdomain,
+                render_console_host_vhost(main_host,
                                           tls_internal=tunnel_active),
-                render_per_app_subdomain_vhosts(enabled, domain, state,
+                render_per_app_subdomain_vhosts(enabled, hosts,
                                                 tls_internal=tunnel_active),
-                render_extra_subdomain_vhosts(enabled, domain,
+                render_extra_subdomain_vhosts(enabled, hosts,
                                               tls_internal=tunnel_active),
             ]
         else:
             vhost_pieces = [
-                render_apex_vhost(domain, tunnel_subdomain=tunnel_subdomain,
+                render_apex_vhost(hosts["apex"], main_host=main_host,
                                   tls_internal=tunnel_active),
-                render_domain_app_vhost(domain, tunnel_subdomain, enabled,
+                render_domain_app_vhost(main_host, enabled,
                                         tls_internal=tunnel_active),
                 # Apps that can't be path-mounted (rootServedOnly) get the
                 # subdomain-per-app treatment even here — they're absent
                 # from the path handlers above.
-                render_root_served_vhosts(enabled, domain, state,
+                render_root_served_vhosts(enabled, hosts,
                                           tls_internal=tunnel_active),
                 # Per-app extra subdomains (apps that declare `subdomains[]`
                 # beyond their primary). vibe-connect uses this to expose the
                 # client portal at client.<domain> on a different internal
                 # port than the staff app's /connect/ mount.
-                render_extra_subdomain_vhosts(enabled, domain,
+                render_extra_subdomain_vhosts(enabled, hosts,
                                               tls_internal=tunnel_active),
             ]
         # Infra services (Cockpit, Portainer, Duplicati) keep their own
@@ -1204,7 +1454,8 @@ def main():
         # adds DNS or /etc/hosts pointing the infra subdomain at the
         # host's LAN IP) or Tailscale only — same as the prior design.
         infra_vhosts = "\n".join(
-            render_infra_vhost(s, mode, domain, tls_internal=tunnel_active)
+            render_infra_vhost(s, hosts["infra"][s["slug"]]["fqdn"],
+                               tls_internal=tunnel_active)
             for s in INFRA_SERVICES
         )
         if infra_vhosts.strip():
@@ -1240,7 +1491,7 @@ def main():
             render_infra_path_handler(s) for s in INFRA_SERVICES
         )
         combined = (app_path_blocks + ("\n" if app_path_blocks and infra_path_blocks else "") + infra_path_blocks)
-        path_blocks = render_lan_gated_handlers(combined)
+        path_blocks = render_lan_gated_handlers(combined, main_host=main_host)
     elif mode in ("lan", "tailscale"):
         # rootServedOnly apps get no path mount here either. There is no
         # per-app hostname to give them in LAN/Tailscale mode (mDNS
@@ -1274,6 +1525,10 @@ def main():
             render_infra_path_handler(s) for s in INFRA_SERVICES
         )
         path_blocks = app_path_blocks + "\n" + infra_path_blocks
+        # This site is the client portal's (and every path-mounted app's)
+        # address in LAN/Tailscale mode: the sign-in callback returns here.
+        if gated_host_needs_outpost(enabled):
+            path_blocks += "\n" + "\n".join(outpost_handle_lines("\t", "\t"))
         vhost_blocks = "# (non-domain mode: see path handlers in the :80 site)\n"
     else:
         vhost_blocks = "# (no apps enabled yet)\n"
@@ -1319,8 +1574,32 @@ def main():
         return re.sub(pattern, lambda _m: replacement.rstrip("\n"), text)
 
     body = substitute_block(body, "@VIBE_GLOBAL_SNIPPET@", global_snippet)
+    # Only the vhosts that were rendered with a private logger: path-mounted
+    # modes share one site log and do not apply routing.logSkip.
+    root_served = [(s, m) for s, m in enabled if f"log {private_logger(s)} {{" in vhost_blocks]
+    # The default logger (global options) also takes the handler-error lines,
+    # which carry the request URI and headers: same filter as the sites.
+    body = substitute_block(body, "@VIBE_GLOBAL_LOG@",
+                            "\n".join(access_log_lines("\t", redact_headers(m for _s, m in enabled),
+                                                       extra=private_exclude_lines(root_served))
+                                      + private_error_log_lines(root_served)))
     body = substitute_block(body, "@VIBE_VHOSTS@",         vhost_blocks)
     body = substitute_block(body, "@VIBE_PATH_HANDLERS@",  path_blocks)
+    # The catch-all's console default. LAN/Tailscale: this site IS the
+    # client portal's address, so it carries the gate. Domain mode: the
+    # portal lives on the main host; the catch-all only sends there.
+    if mode == "domain" and domain:
+        catchall_console = console_handle_lines("\t", "\t", "redirect",
+                                                redirect_host=main_host)
+    else:
+        # This site answers every hostname; in LAN mode the portal is
+        # registered at http://<host address> (lib/identity.sh
+        # _id_portal_base_url). Tailscale mode cannot register it at all.
+        host_ip = str(config.get("host_ip") or "").strip() if mode == "lan" else ""
+        catchall_console = console_handle_lines(
+            "\t", "\t", "canonical",
+            portal_origin=f"http://{host_ip}" if host_ip else "")
+    body = substitute_block(body, "@VIBE_CONSOLE_DEFAULT@", "\n".join(catchall_console))
 
     # Inline-substitutions (the placeholder is part of a directive line —
     # `@VIBE_LISTEN@ {`, `email @VIBE_ACME_EMAIL@`, etc.). These are
@@ -1420,7 +1699,7 @@ reload_caddyfile() {
       log_info "caddy reloaded"
       return 0
     else
-      die "caddy reload failed. Check 'docker logs vibe-caddy'."
+      die "caddy reload failed. Check 'sudo docker logs vibe-caddy'."
     fi
   fi
 
@@ -1462,10 +1741,18 @@ _caddy_can_validate() {
   docker image inspect "$VIBE_CADDY_IMAGE" >/dev/null 2>&1
 }
 
+# Format, then validate, the rendered (not yet installed) file. The
+# renderer's indentation is not Caddy's own, so `caddy validate` used to
+# log "Caddyfile input is not formatted" on every render - a warning that
+# reads like a fault to anyone looking at the log after a real failure.
+# `caddy fmt --overwrite` rewrites the temp file in place (same inode, so
+# the bind mount sees it), and that formatted file is the one installed.
+# A file fmt cannot parse is left as it was; validate then reports why.
 _caddy_validate() {
   local file="$1"
   docker run --rm \
-    -v "${file}:/etc/caddy/Caddyfile:ro" \
+    -v "${file}:/etc/caddy/Caddyfile" \
     "$VIBE_CADDY_IMAGE" \
-    caddy validate --config /etc/caddy/Caddyfile >>"$VIBE_LOG_FILE" 2>&1
+    sh -c 'caddy fmt --overwrite /etc/caddy/Caddyfile || true; caddy validate --config /etc/caddy/Caddyfile' \
+    >>"$VIBE_LOG_FILE" 2>&1
 }

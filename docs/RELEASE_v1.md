@@ -61,10 +61,10 @@ reversible.
   `lib/disable-app.sh` orchestrate env render → image pull → DB
   bootstrap → compose up → health-check → Caddy reload (and the
   reverse for disable). Data volumes are never destroyed by toggle.
-- **Eight apps shipped**: Vibe Trial Balance, Vibe MyBooks, Vibe Connect
-  (ELv2; staff + client portal subdomains), Vibe Time Keeper, Vibe
-  Tax Research Chat, Vibe Calculators, Vibe Transactions Converter, and
-  Vibe 1099.
+- **Fifteen apps shipped**: Vibe Trial Balance, Vibe MyBooks, Vibe 1040,
+  Vibe 1099, Vibe Time Keeper, Vibe Tax Research Chat, Vibe Calculators,
+  Vibe Transactions Converter, Vibe Recap, Vibe Notes, Vibe Portal,
+  Vibe Print, Vibe AI Router, Vibe Auth, and Vibe Backup.
   Vibe-GLM-OCR and Vibe Shield were removed before release (see
   `docs/PHASES.md`): OCR now goes to Anthropic over the API rather than
   a local vision model, which drops the recommended droplet a tier.
@@ -171,9 +171,9 @@ the appliance repo if any of them blocks your install.
 
 ### From the Phase 7 update work
 
-- **GHCR private repos aren't supported by `--check`.** Anonymous
-  pull token only. Apps in private repos return `check_failed`;
-  manual `update <slug>` against a tag still works.
+- ~~**GHCR private repos aren't supported by `--check`.**~~ Superseded
+  2026-10-01: private images are pulled and update-checked with the
+  GitHub token saved in Configuration → System → GitHub access.
 - **Rollback is single-step.** Only the immediate prior digest is
   saved as `vibe-rollback-<slug>`. Older versions can be redeployed
   via `docker pull <image>:<old-tag>` + `docker tag … :latest`, but

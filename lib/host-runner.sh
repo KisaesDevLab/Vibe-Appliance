@@ -62,8 +62,8 @@ if ! flock -n 9; then
   exit 0
 fi
 
-# Parse + validate one request file. Prints TAB-separated validated
-# fields (id, action, slug, modules, reason, approver) or exits 1.
+# Parse + validate one request file. Prints the validated fields joined
+# by the ASCII Unit Separator (0x1f) (id, action, slug, modules, reason, approver, ref) or exits 1.
 _ha_parse() { # <file>
   python3 - "$1" <<'PYEOF'
 import json, re, sys
@@ -78,23 +78,43 @@ slug   = str(r.get("slug", ""))
 args   = r.get("args") or {}
 if not re.fullmatch(r"[0-9]{10,16}-[a-f0-9]{8}", rid):
     print("invalid id", file=sys.stderr); sys.exit(1)
-if action not in ("sentinel-enable", "sentinel-disable", "sentinel-health", "sentinel-install", "sentinel-enroll"):
+STANDBY_ACTIONS = ("standby-mode-on", "standby-mode-off", "standby-place", "standby-tunnel-up", "standby-follow-version", "standby-archive", "standby-boot-release", "standby-tunnel-teardown", "standby-drill", "standby-drill-clean")
+if action not in ("sentinel-enable", "sentinel-disable", "sentinel-health", "sentinel-install", "sentinel-enroll", "sentinel-prereqs", "sentinel-identity") + STANDBY_ACTIONS:
     print(f"unknown action {action!r}", file=sys.stderr); sys.exit(1)
 if not re.fullmatch(r"[a-z][a-z0-9-]+", slug):
     print("invalid slug", file=sys.stderr); sys.exit(1)
 modules = str(args.get("modules", ""))
 if modules and not re.fullmatch(r"[a-z]+(,[a-z]+)*", modules):
     print("invalid modules list", file=sys.stderr); sys.exit(1)
-reason   = str(args.get("reason", ""))[:500].replace("\t", " ").replace("\n", " ")
-approver = str(args.get("approver", ""))[:200].replace("\t", " ").replace("\n", " ")
-print("\t".join([rid, action, slug, modules, reason, approver]))
+# Standby actions take the fixed slug and at most one argument: a git
+# commit for follow-version. Nothing else from the request is used.
+ref = str(args.get("ref", ""))
+if action in STANDBY_ACTIONS and slug != "vibe-standby":
+    print("invalid slug for a standby action", file=sys.stderr); sys.exit(1)
+if ref and not re.fullmatch(r"[0-9a-f]{7,40}", ref):
+    print("invalid ref", file=sys.stderr); sys.exit(1)
+# sentinel-identity: one verb of lib/identity.sh, from a fixed list.
+verb = str(args.get("verb", ""))
+if action == "sentinel-identity" and verb not in (
+        "status", "register", "rotate", "disable", "rotate-breakglass", "breakglass-status",
+        "mode:local", "mode:both", "mode:oidc_only"):
+    print("invalid identity verb", file=sys.stderr); sys.exit(1)
+if action != "sentinel-identity":
+    verb = ""
+reason   = str(args.get("reason", ""))[:500].replace("\x1f", " ").replace("\t", " ").replace("\n", " ")
+approver = str(args.get("approver", ""))[:200].replace("\x1f", " ").replace("\t", " ").replace("\n", " ")
+# Unit Separator, not TAB: bash treats TAB as IFS *whitespace* and
+# collapses a run of them, so an empty field in the middle shifted every
+# later field left (an empty modules/reason/approver put `ref` into
+# `modules`). A non-whitespace separator keeps empty fields in place.
+print("\x1f".join([rid, action, slug, modules, reason, approver, ref, verb]))
 PYEOF
 }
 
-_ha_write_done() { # <id> <action> <slug> <exit_code> <started_at> [note]
-  python3 - "$HA_DIR/done/$1.json" "$1" "$2" "$3" "$4" "$5" "${6:-}" <<'PYEOF'
+_ha_write_done() { # <id> <action> <slug> <exit_code> <started_at> [note] [summary-json]
+  python3 - "$HA_DIR/done/$1.json" "$1" "$2" "$3" "$4" "$5" "${6:-}" "${7:-}" <<'PYEOF'
 import datetime, json, os, sys
-path, rid, action, slug, code, started, note = sys.argv[1:8]
+path, rid, action, slug, code, started, note, summary = sys.argv[1:9]
 doc = {
     "id": rid, "action": action, "slug": slug,
     "exit_code": int(code),
@@ -103,6 +123,14 @@ doc = {
 }
 if note:
     doc["note"] = note
+# Why it failed, in a few lines (lib/ha-summary.py): the console's failure
+# summary. Only on a failure; never the whole transcript.
+try:
+    lines = json.loads(summary) if summary else []
+    if isinstance(lines, list) and lines:
+        doc["summary"] = [str(x)[:500] for x in lines][:40]
+except Exception:
+    pass
 tmp = path + ".tmp"
 with open(tmp, "w") as f:
     json.dump(doc, f, indent=2)
@@ -138,8 +166,8 @@ _ha_run_one() { # <queue-file>
     rm -f "$qfile"
     return 0
   fi
-  local rid action slug modules reason approver
-  IFS=$'\t' read -r rid action slug modules reason approver <<<"$parsed"
+  local rid action slug modules reason approver ref verb
+  IFS=$'\x1f' read -r rid action slug modules reason approver ref verb <<<"$parsed"
 
   # The request file name must match its inner id, or a crafted file
   # could overwrite another request's result.
@@ -186,7 +214,7 @@ _ha_run_one() { # <queue-file>
         echo "firm-config payload is not valid JSON" >>"$logf"; rc=96
       else
         { _ha_ensure_tools && \
-          ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && _sm_ensure_installer ) && \
+          ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && _sm_ensure_installer update ) && \
           timeout 5400 /bin/bash "$SENTINEL_INSTALLER_DIR/install.sh" \
             --unattended --config "$payload" \
             ${modules:+--modules "$modules"}; } \
@@ -198,6 +226,9 @@ _ha_run_one() { # <queue-file>
           timeout 1800 env VIBE_SENTINEL_ACTION=enable \
             /bin/bash "$APPLIANCE_DIR/lib/sentinel-module.sh" "$slug" \
             </dev/null >>"$logf" 2>&1 || rc=$?
+          # The Single sign-on panel's row for Sentinel (status only, no secret).
+          timeout 300 /bin/bash "$APPLIANCE_DIR/lib/identity.sh" report-sentinel \
+            </dev/null >/dev/null 2>>"$logf" || true
           note="transcript-contains-credential"
           {
             echo ""
@@ -211,6 +242,62 @@ _ha_run_one() { # <queue-file>
         fi
       fi
       rm -f "$payload"
+      # Record the outcome for the catalog whatever the exit code: an
+      # install whose follow-on enable failed is still an install.
+      ( . "$APPLIANCE_DIR/lib/preflight.sh" && preflight_sentinel_host_prereqs ) \
+        </dev/null >>"$logf" 2>&1 || true
+      ;;
+    sentinel-identity)
+      # Vibe Sentinel's single sign-on (lib/identity.sh): its settings live
+      # in /etc/vibe-sentinel, which the console container cannot see. Only
+      # a unit whose manifest says runtime "sentinel". stdout - the status
+      # JSON, or a new break-glass password shown once - goes to
+      # done/<id>.out (600), which the console reads once and deletes; the
+      # transcript gets stderr only. The status fact is refreshed whatever
+      # the outcome.
+      if [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("runtime") or "appliance")' \
+              "$APPLIANCE_DIR/console/manifests/$slug.json" 2>/dev/null)" != "sentinel" ]]; then
+        echo "sentinel-identity is for Sentinel units only; $slug is not one" >>"$logf"; rc=96
+      else
+        local -a idargs=()
+        case "$verb" in
+          mode:*) idargs=(mode "$slug" "${verb#mode:}") ;;
+          status) idargs=(status "$slug" --no-verify) ;;
+          *)      idargs=("$verb" "$slug") ;;
+        esac
+        ( umask 077
+          timeout 1200 /bin/bash "$APPLIANCE_DIR/lib/identity.sh" "${idargs[@]}" \
+            >"$HA_DIR/done/$rid.out" 2>>"$logf" </dev/null ) || rc=$?
+        /bin/bash "$APPLIANCE_DIR/lib/identity.sh" report-host "$slug" >/dev/null 2>>"$logf" </dev/null || true
+      fi
+      ;;
+    sentinel-prereqs)
+      # Facts for the console's Set up Sentinel panel, which cannot see the
+      # host. It downloads the Sentinel installer (with git and jq, the
+      # first time, if missing) and copies its Cloudflare token permission
+      # list - the installer's one list, not a copy kept in this repo - to
+      # /opt/vibe/sentinel/, then refreshes the host facts bootstrap writes
+      # (auditd, whether Sentinel is installed). It starts, configures and
+      # upgrades nothing: on a host where Sentinel is installed the
+      # checkout is left where it is.
+      { { [[ -d "$SENTINEL_INSTALLER_DIR/.git" ]] || _ha_ensure_tools; } && \
+        ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && \
+          if [[ -s /etc/vibe-sentinel/compose.yml ]]; then _sm_ensure_installer; else _sm_ensure_installer update; fi ) && \
+        install -d -m 755 "$VIBE_DIR/sentinel" && \
+        install -m 644 "$SENTINEL_INSTALLER_DIR/preflight/cloudflare-scopes.json" \
+          "$VIBE_DIR/sentinel/cloudflare-scopes.json"; } \
+        </dev/null >>"$logf" 2>&1 || rc=$?
+      ( . "$APPLIANCE_DIR/lib/preflight.sh" && preflight_sentinel_host_prereqs ) \
+        </dev/null >>"$logf" 2>&1 || true
+      ;;
+    standby-mode-on|standby-mode-off|standby-place|standby-tunnel-up|standby-follow-version|standby-archive|standby-boot-release|standby-tunnel-teardown|standby-drill|standby-drill-clean)
+      # Vibe Standby's host-side half (lib/standby-host.sh). The action
+      # name maps to a fixed subcommand; the only argument, a validated
+      # commit id, travels as an environment variable. `place` and
+      # `follow-version` re-run bootstrap, so they get a long timeout.
+      timeout 7200 env VIBE_STANDBY_REF="$ref" \
+        /bin/bash "$APPLIANCE_DIR/lib/standby-host.sh" "${action#standby-}" \
+        </dev/null >>"$logf" 2>&1 || rc=$?
       ;;
     sentinel-enroll)
       # Connect THIS box to a firm's Sentinel running elsewhere: NetBird
@@ -230,7 +317,25 @@ _ha_run_one() { # <queue-file>
       ;;
   esac
 
-  _ha_write_done "$rid" "$action" "$slug" "$rc" "$started" "$note"
+  # A failure leaves its reason where it is found without the transcript:
+  # in done/<id>.json for the console's failure summary, and in this
+  # runner's JSONL log (logs/host-actions.log), which outlives a cleared
+  # transcript. ha-summary.py drops anything that looks like a secret, and
+  # for Sentinel actions (whose output can hold the one-time break-glass
+  # credential) it never falls back to the transcript's last lines.
+  local summary="" tailarg=""
+  [[ "$action" == sentinel-* ]] && tailarg="--no-tail"
+  if (( rc != 0 )); then
+    summary="$(python3 "$APPLIANCE_DIR/lib/ha-summary.py" $tailarg "$logf" 2>/dev/null || true)"
+    local line
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && log_warn "$action $slug: $line" id="$rid"
+    done < <(python3 -c 'import json,sys
+for l in json.loads(sys.argv[1] or "[]"): print(l)' "$summary" 2>/dev/null || true)
+    log_warn "full transcript: $logf" id="$rid"
+  fi
+
+  _ha_write_done "$rid" "$action" "$slug" "$rc" "$started" "$note" "$summary"
   rm -f "$run_file"
   log_ok "host action finished: $action $slug (exit $rc)" id="$rid"
 }
@@ -246,6 +351,11 @@ for stale in "$HA_DIR"/running/*.json; do
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "interrupted by a restart; re-request the action" 2>/dev/null || true
   rm -f "$stale"
 done
+
+# A sentinel-identity result (done/<id>.out) can hold a break-glass password
+# shown once; the console reads and deletes it. One nobody collected within
+# an hour (the browser went away) is deleted here.
+find "$HA_DIR/done" -maxdepth 1 -name '*.out' -type f -mmin +60 -delete 2>/dev/null || true
 
 # Drain, oldest first (ids begin with a millisecond timestamp, so
 # lexical order is arrival order).

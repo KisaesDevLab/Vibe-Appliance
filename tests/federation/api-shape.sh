@@ -66,6 +66,19 @@ curl -s -u admin:probe-pass -X POST -o /tmp/sentinel.enable -w '%{http_code}' \
 AID="$(python3 -c "import json;print(json.load(open('/tmp/sentinel.enable')).get('action_id',''))" 2>/dev/null || true)"
 curl -s -u admin:probe-pass -o /tmp/sentinel.status \
   "http://127.0.0.1:39117/api/v1/host-actions/${AID:-none}" 2>/dev/null || true
+# sentinel-keys is enabled in this state, so Sentinel counts as installed
+# and a first install is refused (409) rather than run over it. Then, with
+# nothing installed, the endpoint validates the firm form (400).
+curl -s -u admin:probe-pass -X POST -H 'Content-Type: application/json' -d '{}' \
+  -o /tmp/sentinel.install.again -w '%{http_code}' \
+  "http://127.0.0.1:39117/api/v1/sentinel/install" > /tmp/sentinel.install.again.code 2>/dev/null || true
+python3 - <<'PY'
+import json
+p = "/tmp/vibe/state.json"
+s = json.load(open(p))
+s["apps"]["sentinel-keys"]["enabled"] = False
+json.dump(s, open(p, "w"))
+PY
 curl -s -u admin:probe-pass -X POST -H 'Content-Type: application/json' -d '{}' \
   -o /tmp/sentinel.install -w '%{http_code}' \
   "http://127.0.0.1:39117/api/v1/sentinel/install" > /tmp/sentinel.install.code 2>/dev/null || true
@@ -188,6 +201,14 @@ try:
           'install answered HTTP %s body %r' % (code, inst))
 except Exception as exc:
     check(False, '', 'sentinel install probe failed: %s' % exc)
+try:
+    code = open('/tmp/sentinel.install.again.code').read().strip()
+    again = json.load(open('/tmp/sentinel.install.again'))
+    check(code == '409' and 'already installed' in again.get('error', ''),
+          'sentinel install is refused once Sentinel is installed (409)',
+          'install over an installed Sentinel answered HTTP %s body %r' % (code, again))
+except Exception as exc:
+    check(False, '', 'sentinel install-again probe failed: %s' % exc)
 try:
     code = open('/tmp/sentinel.enroll.code').read().strip()
     enr = json.load(open('/tmp/sentinel.enroll'))

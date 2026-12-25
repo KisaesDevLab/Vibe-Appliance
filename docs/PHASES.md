@@ -364,8 +364,8 @@ Cover the full verification matrix from the original design plan: settings save 
 **Test matrix.**
 | Host | Mode | Apps | Cert path |
 |---|---|---|---|
-| DO droplet `s-1vcpu-2gb`, Ubuntu 24.04 | domain | all 6 | Cloudflare DNS-01 |
-| Hetzner CX22, Ubuntu 24.04 | domain | 3 (TB, MyBooks, Connect) | HTTP-01 fallback |
+| DO droplet `s-1vcpu-2gb`, Ubuntu 24.04 | domain | all 15 Vibe apps | Cloudflare DNS-01 |
+| Hetzner CX22, Ubuntu 24.04 | domain | 3 (TB, MyBooks, Tax Research) | HTTP-01 fallback |
 | Bare-metal NUC or local VM, Ubuntu 24.04 | lan | 2 (TB, MyBooks) | none (HTTP) |
 
 **For each.**
@@ -384,6 +384,21 @@ Cover the full verification matrix from the original design plan: settings save 
 - All three hosts complete clean installs.
 - All three hosts pass the failure-injection tests with recovery hints leading to resolution without external help.
 - **A non-engineer (a CPA, ideally) walks through INSTALL.md on a fresh host and gets to working apps without contacting Kurt for help.** This is the actual ship gate; everything before this is a build phase.
+
+---
+
+## Phase 10 — Admin chat
+
+**Goal.** A support chat on the admin page that diagnoses problems from live status and logs, and proposes enable, disable and update check for the admin to approve. Full design: `docs/addenda/admin-chat.md`.
+
+**Deliverables.**
+
+- **10A, read-only chat:** read tools, redaction filter, `ADMIN_CHAT_MODEL` setting, chat drawer, limits and audit rows.
+- **10B, proposed actions:** proposal cards for enable, disable and update check, run through the existing endpoints.
+
+**Success criteria.** Addendum §10. The owner chose on 2026-12-16 to build 10B before 10A had been tested on a real host; `docs/ADMIN_CHAT_TEST.md` covers both. Both ship in the first release.
+
+**Test target.** Fresh Ubuntu 24.04 host with a real Anthropic API key. Steps: `docs/ADMIN_CHAT_TEST.md`.
 
 ---
 
@@ -1234,6 +1249,17 @@ Append to this list as phases complete. Format:
      public deny rules idempotently; `haproxy/503.http` static error
      page; wired through `phase_pull` (image) and `phase_caddy` (config
      + UFW); CREDENTIALS.txt extended with emergency-access section.
+     2026-11-25: setup now turns UFW on itself (it printed a five-step
+     copy-paste box before, which novices skipped). SSH is allowed first
+     (22, `sshd -T` ports, sshd listeners and live sessions' ports), then
+     80/443, then `ufw --force enable`; any failed SSH allow leaves it
+     off. Once only: if it is turned off later, re-runs leave it off.
+     `--no-firewall` opts out, `--firewall` or `ufw-rules.sh --enable`
+     forces it on. Also fixed: Cockpit :9090 is now allowed from private
+     ranges in every mode (Caddy reaches it from a Docker bridge, so
+     cockpit.<domain> was a 502 under UFW), and `allow in on tailscale0`
+     when Tailscale is on. Tests: `tests/security/ufw-enable.test.js`;
+     checked against real ufw in an Ubuntu 24.04 container.
   4. Workstream A: `infra/cockpit-install.sh` post-install reachability
      poll + tailnet hostname in `Origins`; symmetric `tailscale serve
      --bg --https=9090 https+insecure://localhost:9090` rule in both
@@ -2410,3 +2436,705 @@ Append to this list as phases complete. Format:
   (7) The panel's unapplied-edit guard compares each dropdown with what
   it showed at render, so an out-of-range `VIBE_AUTH_MODE` no longer
   stops background reloads. (8) New refusals carry diagnose and fix hints.
+- 2026-10-01: operator-named hostnames, so more than one appliance can
+  run under one Cloudflare domain (branch `feat/host-resolver`; not
+  merged). Plan revised in PLAN.md §4. (1) `lib/vibe_hosts.py` is now the
+  single hostname resolver; the Caddy renderer, tunnel provisioner,
+  enable-app, doctor, secrets, the bootstrap banner and the console read
+  it instead of each carrying its own copy of the rule. With no tag set
+  the rendered Caddyfile and tunnel ingress are byte-identical to the
+  previous code over the shipped manifests, both routing modes. (2)
+  `HOST_TAG` (`--host-tag`) suffixes every built-in label;
+  `APEX_DOMAIN_OWNED=false` (`--no-apex`) gives up `<domain>`/`www`;
+  `INFRA_SUBDOMAIN_*`, `VIBE_APP_SUBDOMAIN` (added to vibe-auth and
+  vibe-ai-router) and `VIBE_APP_SUBDOMAIN_<NAME>` (extra surfaces) are
+  verbatim overrides. (3) The `routing-reconcile` job is selected from
+  the manifests' `ui.postSaveJob`, not from key names in the script, and
+  re-enables identity providers first. (4) Hostnames are pre-flighted
+  (duplicates, reserved `www`, 63 characters) by bootstrap and by the
+  console before a save or a mode change writes anything. (5) Cloudflare
+  guards: tunnel found by recorded id, a name match alone is not
+  ownership, and a read-only DNS check refuses to repoint a record
+  another live tunnel answers; API calls are time-bounded. (6) Console:
+  resolved-hostnames list, Main host label field, domain mode editable in
+  place. Deviations and open items: the tunnel guards and the reconcile
+  flow have unit tests only and have NOT been run against a real
+  Cloudflare account or a droplet — the two-appliance test in the plan
+  (fresh droplet A untagged, droplet B `--host-tag office2 --no-apex`,
+  refusal when B has no tag, idempotent re-run, tag change and revert,
+  interrupted reconcile) is still owed. Bundled manifests gained fields
+  that must also land in each app's own `.appliance/manifest.json`
+  (vibe-auth, vibe-ai-router, vibe-connect, vibe-time-billing). Vibe Auth
+  needs broker 1.0.9 (branch `fix/appliance-host-verbatim` in Vibe-Auth)
+  for a non-`auth` label in subdomain-per-app mode. Deferred: a
+  host-runner action to refresh Cockpit's allowed origins after a rename
+  (copy-paste hint until then); DDNS still publishes per-app hosts only
+  in subdomain-per-app mode; Namecheap DDNS has no ownership signal, so
+  two appliances there are kept apart only by the tag and `--no-apex`.
+- 2026-10-01: saved API keys and the Settings Test buttons (branch
+  `fix/emailit-saved-key`). The Test button posted a saved secret as
+  blank (the page never echoes stored secrets), so every test of a saved
+  key answered "<KEY> required"; the test endpoints now fall back to
+  `appliance.env`. `vibe-recap.env.tmpl` shipped a live blank
+  `EMAILIT_API_KEY=` that overrode the appliance's saved key and wiped a
+  hand-set one on every re-render; it is commented out, and the env merge
+  drops a leftover blank for any key the template documents as inherited.
+- 2026-10-01: code-review fixes on `feat/host-resolver`. (1) The hostname
+  pre-flight counted every manifest's labels, enabled or not, so an
+  existing install whose main host label matched some app's default
+  (`portal`, `client`, `tb`) would have been refused on every bootstrap
+  re-run and routing save; it now counts only hostnames that are served
+  (enabled apps; a primary host only in subdomain-per-app mode or for
+  rootServedOnly apps). (2) bootstrap pre-flights the candidate names
+  before writing state.json or appliance.env, not after. (3) A crashed
+  checker exits 70, never 1, so it cannot read as "invalid hostnames";
+  env files with a non-UTF-8 byte no longer crash the resolver. (4) The
+  routing reconcile's affected set comes from the routing changes only.
+  (5) The scripts' fallback tunnel name is `vibe-appliance` again (the
+  wizard still proposes a unique one), so a legacy unnamed tunnel is
+  found. (6) The console caches a resolver failure instead of re-spawning
+  it per request. (7) Test buttons fill a saved secret only when the
+  request's destination (host, endpoint, URL) is the saved one. (8) The
+  Cockpit-origins hint is a warning and is in the Hostname tag help text.
+  Known and left as is: an appliance that adopted another appliance's
+  tunnel under the old same-domain guard still trusts that tunnel's id
+  (checking it would falsely refuse a legitimate single-host install that
+  renames its only hostname); and the provision makes two DNS lookups per
+  hostname.
+- 2026-10-01: private app images (branch `feat/github-access`). The
+  appliance pulls private `ghcr.io/kisaesdevlab` images with one
+  read-only GitHub token per customer, entered and managed in the console
+  (Configuration → System → GitHub access: Save & verify, Test, Remove).
+  Plan revised in PLAN.md §1a. `lib/registry-auth.sh` stores it in
+  `/opt/vibe/docker/config.json` (not in an env file, so app containers
+  never see it; not backed up); `registry_auth_env` in
+  `lib/compose-files.sh` points docker at it for every compose call,
+  inside the console container and on the host. `lib/ghcr_access.py`
+  verifies the token with GitHub and classifies every manifest image;
+  it replaces the anonymous "image not published" probe (now also
+  covering `image.extras[]`) and `update.sh`'s anonymous digest lookup,
+  and feeds a new doctor check. Pull failures now name the cause
+  (refused / missing / rate limit). Verified: 336/336 tests on Linux
+  (node:24-bookworm container, as CI); a console smoke run against the
+  real registry (fake token refused with nothing stored and no copy of
+  it anywhere; the anonymous scan found `vibe-time-billing`'s image not
+  anonymously pullable). Owed: a run with a real private package and a
+  real token, and a fresh-droplet install. Deferred: credentials for
+  other registries; a command-line way to set the token for unattended
+  installs.
+- 2026-10-02: three small joins. (1) `@SURFACE_URL_<NAME>@` env-template
+  marker: an app learns any extra surface's public URL without a bespoke
+  marker (MANIFEST_SCHEMA.md). (2) vibe-recap v0.6.1 manifest sync: the
+  client `watch` surface. (3) vibe-payroll declares single sign-on (Vibe
+  Auth Phase 8 step 13, PR #9): the engine routes are matched one path at
+  a time because the SPA owns /auth/magic and /auth/reset; documented as
+  the third SSO routing layout in MANIFEST_SCHEMA.md.
+- 2026-10-03: review of the week's changes (code-review, max). Fixes:
+  the Cloudflare guards fail closed on an unreadable tunnel config and on
+  a mixed-case domain (names compared lowercased everywhere; bootstrap
+  lowercases --domain); a freshly created tunnel is claimed with a
+  placeholder ingress so a second appliance cannot adopt it as empty;
+  `cloudflared-up.sh --adopt-tunnel <id>` takes an orphaned own tunnel
+  back; teardown always finishes the host side even when the Cloudflare
+  lookup fails. The resolver ignores a disabled app's stale applied label,
+  survives a label stored as a JSON boolean, and keeps pre-release extra
+  surfaces untagged while the primary is applied; applied labels are
+  recorded only after the app is healthy (enable step 6b). `--host-tag`
+  re-enables failed apps too. Template-comment inheritance became
+  manifest-driven (`from: appliance:<KEY>`; vibe-recap now declares
+  EMAILIT_API_KEY). Console: saved secrets reach per-app Tests and
+  default-valued destinations, DDNS respects the resolver outside domain
+  mode, hostMap retries a failed resolver after a minute, the GHCR check
+  reads on 'close', a token save applies its own report, the pasted token
+  survives a failed save. doctor skips the GHCR sweep offline and no
+  longer passes on "unknown". Infra-label/apex saves no longer recreate
+  every app (`ui.routingAffects: "hosts"`). The manifest test now really
+  validates against the schema (payroll's routing._doc and time-billing's
+  sso._doc moved to the top level). Left as follow-ups: one resolver spawn
+  per app render, a single Cloudflare DNS listing, a shared spawn helper
+  in the console, the main-host `vibe` sentinel, Cockpit reconfigure via
+  the host runner, a `dns-label` validator rule.
+- 2026-10-05: "Require Vibe Auth for the client portal" — Claude (Opus 5.5)
+  on the Windows dev host. A Settings → Landing page switch,
+  `LANDING_REQUIRE_VIBE_AUTH` (`console/manifests/_appliance.json`), puts the
+  console's public landing — `/`, `/api/v1/public/*`, `/tools/*` — behind the
+  Vibe Auth edge gate (D10). Scope is the appliance landing page only; the
+  in-app client portals (Connect, Practice Management, MyBooks, 1099) are
+  untouched, because gating them would reverse Vibe-Auth D5/D29/I11 and the
+  broker has no client identities. Vibe Auth accounts are firm accounts, so
+  a gated portal is a staff-only portal; the setting's help text says so.
+  Pieces:
+  - `lib/identity.sh portal-gate status|on|off|access`: the portal registers
+    with the broker as the edge-only pseudo-product `vibe-portal`
+    (`edgeGate: true`, no manifest/env/recreate/break-glass). Refused in
+    Tailscale mode, while vibe-auth is down, or when an `sso.edgeGate`
+    product shares the portal's host (the outpost matches by host).
+    `register-all`, `rebase` and `reapply-address` converge it to the
+    switch; `disable-all` drops it. `id_access` split into checks +
+    `_id_access_core`, which the portal reuses.
+  - `lib/settings-save.sh`: saving "on" registers the portal during
+    pre-flight and rolls the save back with an operator-facing `detail`
+    when refused; the `landing-gate` post-save job re-renders/reloads Caddy
+    and, on "off", drops the registration afterwards. (Deviation from the
+    plan: a dedicated job instead of `routing-reconcile`, which would have
+    re-provisioned the tunnel and could not order register → render.)
+  - `lib/render-caddyfile.sh` `console_handle_lines`: the gate lives inside
+    the console's catch-all `handle` on the portal's host (main host in
+    domain modes, the catch-all site in LAN/Tailscale). The header strip and
+    `forward_auth` sit in a `route` block — in a plain handle Caddy sorts
+    `forward_auth` ahead of `request_header`, so the strip would delete the
+    outpost's headers (seen in `caddy adapt`). Other ways in (the `:80`
+    catch-all, the `@lan` block in domain mode) redirect the portal routes
+    to the main host. Subdomain-per-app: the console host routes
+    `/outpost.goauthentik.io/*` itself (root path — see the 2026-10-06 outpost fix below). The same gap existed for a
+    per-app `sso.edgeGate` vhost in subdomain-per-app mode (the sign-in
+    callback hit the gate); fixed, dormant until a manifest sets it.
+    Switch off: rendered output unchanged apart from a template comment.
+  - `console/lib/landing-gate.js`: while the switch is on, the portal routes
+    refuse (503) a request without the outpost's `X-Authentik-Uid` — the
+    portal fails CLOSED whenever the Caddy gate is missing (vibe-auth
+    disabled, render pending, another way in). The landing page now
+    fetches its card list with `credentials: 'same-origin'` (`omit` dropped
+    the sign-in cookie) and shows "Signed in as … · Sign out".
+  - Admin → Single sign-on gains a "Client portal" card: state, problems,
+    and Open/Restricted access (`/api/v1/identity/portal-gate[/access]`).
+  - `doctor.sh check_landing_gate` fails if the switch is on and an
+    anonymous `GET /` is served (200); `update.sh` warns that the portal is
+    closed while vibe-auth updates.
+  Verified on the dev host: rendered Caddyfiles for LAN, Tailscale,
+  single-host and subdomain-per-app (switch on, plus a per-app edge gate)
+  pass `caddy validate` (caddy:2-alpine); `caddy adapt` shows strip →
+  forward_auth → proxy in that order. New tests: routing/landing-gate,
+  console/identity-portal-gate, console/settings-landing-gate,
+  landing/landing-gate, and portal-gate routes in console/identity.test.js.
+  Suite 379/380 (the one failure is the pre-existing Windows-only
+  `subdomain-per-app` matcher case, also failing on `main`).
+  **Owed before this is trusted** (4 GB Ubuntu 24.04 host, vibe-auth
+  enabled): (1) an anonymous visit to `/` lands on authentik and returns to
+  the portal with cards after sign-in, in LAN, single-host and
+  subdomain-per-app — this is the first real run of the D10 edge gate and
+  of authentik's `/outpost.goauthentik.io/` callback (root path) alongside
+  `AUTHENTIK_WEB__PATH=/auth/`; (2) `/admin` still answers HTTP Basic only;
+  (3) Restricted + seed `none` refuses a non-admin user and admits a
+  vibe-admin member; (4) stop vibe-auth → portal 502/503 and doctor FAIL;
+  start it → portal back without a manual step; disable vibe-auth → closed
+  with the warning; switch off → open; (5) save "on" twice and run
+  `vibe identity register-all` → one `vibe-edge:vibe-portal` provider in
+  authentik. Also owed: a one-line note in `../Vibe-Auth` (COMPAT.md or
+  QUESTIONS.md) that the appliance registers the pseudo-slug `vibe-portal`
+  — no broker change is needed.
+- 2026-10-06: Node 24 everywhere the appliance installs or builds Node. The
+  console image was already `node:24-bookworm-slim`; the host install for
+  Claude Code (`infra/claude-code-install.sh`, `--with-claude-code`) moved
+  from NodeSource `node_20.x` (end of life 2026-04-30) to `node_24.x`
+  (`NODE_MAJOR`, the Active LTS). Existing hosts converge on the next run:
+  a NodeSource list naming another major is rewritten and apt upgrades the
+  package; the script then health-checks the installed major and fails with
+  a recovery hint (held/pinned package, NodeSource unreachable) instead of
+  reporting success. Verified with stubbed apt: a Node 20 host upgrades, a
+  Node 24 host is a no-op, a held package fails with the hint. CI actions
+  moved to their Node 24 majors (checkout v7, setup-node v7), and the app
+  publish template `docs/templates/publish-ghcr.yml` to checkout v7,
+  setup-qemu v4, setup-buildx v4, login v4, metadata v6, build-push v7.
+  Owed: run `bootstrap.sh --with-claude-code` on a host that has Node 20.
+- 2026-10-06: edge gate outpost path (live box: the client portal showed
+  authentik's "Not Found" with LANDING_REQUIRE_VIBE_AUTH on). authentik's
+  embedded outpost answers `/outpost.goauthentik.io/*` at the ROOT even with
+  `AUTHENTIK_WEB__PATH=/auth/` (2026.8: `/outpost.goauthentik.io/ping` 204,
+  the `/auth/`-prefixed path authentik's 404). The gate asked
+  `/auth/outpost.goauthentik.io/auth/caddy`, so every gated request got the
+  404 page. Now: `uri /outpost.goauthentik.io/auth/caddy`, and every gated
+  host routes the root `/outpost.goauthentik.io/*` to authentik (the sign-in
+  callback returns there; the `/auth/*` mount never covered it) — console
+  host (subdomain-per-app), main host (single-host), the LAN/Tailscale
+  catch-all, and per-app `sso.edgeGate` vhosts. Sign-out link fixed to match.
+  Verified end to end: the rendered single-host Caddyfile in a Caddy
+  container on the Vibe-Auth test network with a real `vibe-portal` edge
+  registration — `/` and `/api/v1/public/apps` 302 to authentik's authorize
+  endpoint with `redirect_uri=https://<host>/outpost.goauthentik.io/callback`,
+  the callback reaches authentik, `/admin` is not gated, a client-supplied
+  `X-Authentik-Uid` does not bypass. Still owed on the box: one complete
+  browser sign-in to the portal.
+- 2026-11-10: Vibe Portal (KisaesDevLab/Vibe-Portal) as an installable app,
+  slug `vibe-files-portal` (`vibe-portal` is already the broker key of the
+  landing-page gate). Manifest, overlay and env template. It is one container
+  (`ghcr.io/kisaesdevlab/vibe-portal`, :3101) on the shared Postgres with no
+  Redis, root-served at `files.<domain>`. Its data dir holds `.firm-key.seal`;
+  Duplicati backs up `/opt/vibe/data`. Email is per-app SMTP: the app accepts
+  only smtp in production, and its overlay loads no shared/appliance env.
+  New manifest fields, used by the root-served vhost only:
+  `routing.clientIpHeader` (Caddy sets CF-Connecting-IP itself and keeps it
+  from the tunnel connector on vibe_net) and `routing.logRedact` (file names
+  and notes out of the access log, Vibe-Portal P47). No emergency port, on
+  purpose: the cookies are Secure, and HAProxy would let a LAN client forge
+  the header. Verified: Caddy 2.11 `validate` on renders with the tunnel on and
+  off; a live Caddy check (forged header overwritten from outside the docker
+  range, kept from inside it, `?name=` and `X-Vibe-Name` absent from the log);
+  the test suite in a Linux container. Deviations: TODO(preflight) — the
+  first Enable stops on the app's own "SMTP_HOST: required" until SMTP is
+  saved, because Settings can only write a per-app env file once it exists.
+  Owed: the GHCR image is not published or public yet (anonymous pull is
+  denied), so Enable stays disabled; then a fresh-droplet enable, the
+  idempotency re-run, and a phone sign-in over the tunnel. Not done on a
+  host. Vibe-Portal's docs/firm-setup.md describes vibe-installer commands
+  (`vibe install portal`, `vibe portal setup-link`); on this appliance the
+  equivalents are in the manifest's firstLogin note.
+- 2026-11-10 (later): Vibe Portal first-time setup without a command line,
+  requested by the Vibe-Portal session (Vibe-Portal P52, branch
+  `first-admin-email`). Closes the TODO(preflight) above.
+  - **Settings before the first Enable** (`lib/settings-save.sh`). Saving a
+    per-app field of a never-enabled app starts its env file (mode 600)
+    with just those keys; the first Enable's render keeps them. Allowed
+    only for a slug with an appliance manifest. A rollback inside the save
+    removes the file it created (`_settings_rollback_env`).
+  - **Routing fix** found on the way. Saving a never-enabled or disabled
+    app's subdomain no longer enables it: the reconcile now re-enables
+    enabled apps only. Until now the "per-app env missing" refusal was all
+    that prevented this.
+  - **`ui.requiredBeforeEnable`** (new, optional schema field). Enable's
+    pre-flight (step 8b) refuses before any pull or start while such a
+    value is empty in the dry-run render. It names each field and where to
+    fill it in. Vibe Portal's SMTP host and From address carry it.
+  - **`adminActions`** (new, optional schema field). Fixed in-container
+    commands behind console buttons on Settings → Apps → *app*: `docker
+    exec`, argv from the manifest, whole-element `{param}` substitution, no
+    shell. Values are validated and can't start with `-`. The run holds the
+    app's lock. Secret output (a sign-in link) goes to the HTTP response
+    only (`no-store`); the log records slug, action and exit code only.
+  - **Vibe Portal manifest.** `FIRST_ADMIN_EMAIL` (Application category,
+    since the category enum has no "First admin"). Three actions: Send a
+    test email, Get a staff setup link, Reset a staff member's sign-in.
+    Reset never passes `--admin`; granting admin stays copy-paste (rule 4).
+    The firstLogin note now leads with Settings; the `docker exec` commands
+    remain as the fallback.
+  - **Verified.** The full suite (418) in a node:24-bookworm container;
+    new tests: required-before-enable, settings-preenable, admin-actions.
+  - **QA fixes** (independent review):
+    - The required-settings check fails closed when it can't read the
+      manifest.
+    - A blank per-app line counts as empty, and JSON booleans in showIf
+      compare as "true" / "false".
+    - The action route accepts JSON only, which blocks cross-site form
+      posts.
+    - A timeout says the command may still have completed.
+    - A secret output with exactly one URL shows that URL alone.
+    - The missing-command check is generic (any script file in the
+      action's command).
+    - "Check again" refreshes the running state.
+  - **Smoke test, second run.** Against the published 0.2.0 image with a
+    TLS mail catcher: Send a test email returns "sent" and the message
+    arrives; a form-encoded POST gets 415; the setup link still appears in
+    neither the console log nor its data directory.
+  - **Smoke test.** The console built from this branch, with Postgres and
+    Vibe-Portal's local `vibe-portal:p52-test` (c47f5e0) as
+    `vibe-files-portal`, driven over HTTP:
+    - The setup link returns 200, `no-store`.
+    - Test email with a bad SMTP host returns 422 with the portal's
+      "The SMTP host name was not found".
+    - Reset of an unknown email returns 422 "No staff account with that
+      email".
+    - `--admin` as a value returns 400.
+    - A stopped container returns 409 and the button greys out.
+    - The `:latest` image gives the missing-command hint.
+    - The link appeared in neither the console log nor its data
+      directory.
+    - Not run: a successful test email, since no TLS mail catcher was set
+      up.
+  - **Vibe Portal 0.2.0** is published (`:latest` = `:0.2.0` =
+    `sha-c47f5e0`, digest `sha256:f155bf5db6c2…`, anonymous pull) and has
+    `FIRST_ADMIN_EMAIL` and `test-email.ts`. Against an older image
+    (783b3fd) the test-email command exits 1 with `ERR_MODULE_NOT_FOUND`
+    (checked); the button shows "this version of the app does not have
+    this command yet" instead of the stack trace.
+  - **Not verified.** No fresh-droplet run.
+  - **Owed.** Sync the schema (`requiredBeforeEnable`, `adminActions`, and
+    the earlier `clientIpHeader` and `logRedact`) to
+    vibe-sentinel-installer.
+- 2026-11-10 (latest): Vibe Portal staff sign-in through Vibe Auth
+  (Vibe-Portal P44, image 0.3.0, engine @kisaesdevlab/vibe-auth 1.0.21).
+  - `requires: ["identity"]` and an `sso` block in
+    `console/manifests/vibe-files-portal.json`: callback and back-channel
+    under `/api/staff/sso`, break-glass via the package CLI in the one
+    container, `breakglassIdentifier` vibe-breakglass@vibe-auth.local,
+    `minBroker` 1.0.20 (older brokers end Test connection / step-up on
+    authentik's "Not Found", so oidc_only could never be chosen).
+  - `ALLOWED_ORIGIN` (same value as `PORTAL_URL`) added to the template and
+    env.required: lib/identity.sh registers from it. An already-installed
+    portal gets it on its next Enable / update.
+  - The portal answers the appliance's fixed paths at its root:
+    `/auth/status` (registration probe), `/auth/oidc/logged-out`, and
+    `/login/local` (302 to `/staff/login?local=1`). No schema change.
+  - **Verified.** Manifest/console tests; 0.3.0 image contains the CLI and
+    vibe-auth 1.0.21. Peer session tested registration, sign-in, logout and
+    break-glass against the real Vibe Auth stack. **Not verified** on an
+    appliance.
+- 2026-11-18: Admin tools follow a chosen main host label, and a review of Vibe Standby.
+  - **Hostnames** (branch `feat/infra-hosts-follow-main-label`). With no hostname
+    tag, a main host label chosen or changed from now on also names Cockpit,
+    Portainer and Duplicati (`vibe2-cockpit`, ...). `state.config.infra_follow_main_label`
+    records it, so an appliance that already had its own label is not renamed
+    by an update. A main label of `cockpit`, `portainer` or `backup` is refused.
+    PLAN.md and INSTALL.md updated.
+  - **Standby review** (branch `fix/standby-review`, on top). 34 findings from
+    four read-only reviews; status of each in `standby/STATE.md`, decisions
+    in `standby/QUESTIONS.md` (Q41-Q44). Appliance-side changes: standby
+    gates in `update.sh`, `infra/cloudflared-up.sh`, `lib/settings-save.sh`
+    and the console routes; the Standby control token moved out of
+    `shared.env` into `/opt/vibe/standby/local/control.token`;
+    `lib/standby-host.sh` locks `state.json` and verifies its stops.
+  - **Verified.** Linux container: appliance suite 459/459, Standby suite
+    119/119 with real restic, rest-server and Postgres, `tsc` clean.
+  - **Not verified.** No fresh Ubuntu host, no two-box run, no real B2 or
+    Cloudflare. Seven tests fail on Windows only (file modes, hard links).
+  - **Added after the owner's second round of answers (Q45-Q51).** A boot
+    hold for paired primaries (`infra/standby-boot-hold-install.sh`, systemd
+    units, the "boot hold" section of `lib/standby-host.sh`); a new standby
+    removes its own Cloudflare tunnel at pairing when the primary reports a
+    different one; `docs/STANDBY_TWO_BOX_TEST.md`. Linux container: appliance
+    suite 470/470, Standby suite 126/126, units pass `systemd-analyze verify`.
+    Not run under real systemd or against Cloudflare.
+- 2026-12-06: Vibe Connect and Vibe Practice Management (`vibe-time-billing`) removed; Vibe Notes first sign-in corrected.
+  - **Removed.** Manifests, compose overlays, env templates, setup guides and
+    emergency ports (5178/5179, 5181/5182). Connect's manifest was the only
+    declaration of the appliance-wide Email & SMS settings and
+    `BACKUP_DESTINATION_TYPE`; they now live in `console/manifests/_appliance.json`.
+  - **Boxes that had them enabled.** `lib/retired-apps.txt` lists retired
+    slugs. Bootstrap's `phase_apps` marks such an app disabled before the
+    re-enable (also on a Vibe Standby promote, which runs bootstrap), and the
+    orphan sweep removes its containers, its slug leaves
+    `CLOUDFLARE_TUNNEL_PUBLISH`, and its Vibe Auth registration is dropped.
+    Data folder, env file and database are kept. The self-update rollback
+    command re-enables retired apps after the older bootstrap runs.
+  - **Vibe Notes.** First sign-in is the `vibe-breakglass` account at
+    `/login/local` (a Vibe Auth sign-in never creates a Notes account). Same
+    change still needed upstream in `KisaesDevLab/Vibe-Notes` `appliance/`.
+  - **Verified.** Linux container: appliance suite 511/511; rollback command checked against a fake state.json.
+  - **Not verified.** No fresh Ubuntu host; the retire step was tested with
+    the real bootstrap functions against a fixture state.json only.
+- 2026-12-07: Caddy logs no longer record credentials carried in URLs.
+  - **Change.** Every site block the renderer emits (app, console,
+    single-host, extra-subdomain, infra and apex vhosts) logs through one
+    helper, `access_log_lines`, with a `format filter` that replaces the
+    query and fragment of `request>uri`, `request>headers>Referer` and
+    `resp_headers>Location` with `[REDACTED]`. The template's global log
+    is rendered by the same helper (with every enabled app's
+    `logRedact.headers`), because Caddy's handler error lines (a 502, say)
+    go there with the request URI and headers. Same approach as
+    Vibe-Payroll-Time 808218fc. Cookie, Set-Cookie and Authorization are
+    redacted by Caddy itself (no `log_credentials` is emitted).
+  - **`routing.logRedact`.** `headers` still emits deletes, now on the
+    app's extra subdomains, the shared single-host vhost and the global
+    log too. `vibe-payroll` now declares its kiosk credential headers
+    (`X-Kiosk-Device-Token`, `X-Kiosk-Employee-Session`). `query`
+    is accepted and ignored: Caddy takes one filter per field, and the
+    whole query is already gone. Schema left unchanged (the Sentinel
+    installer CI-checks it against `main`).
+  - **Verified.** `tests/routing/log-redact.test.js` renders the real
+    template and manifests in LAN, single-host and subdomain-per-app.
+    `caddy validate` on `caddy:2-alpine` (v2.11.9) passes for all three.
+    A live caddy:2-alpine container served `?code=`, `?token=`, a redirect
+    to `/#sso_token=`, a logout redirect with `id_token_hint`, a 502 with
+    `?code=`, Cookie / Authorization / Referer / Set-Cookie; `docker logs`
+    held no secret.
+  - **Not verified.** No fresh Ubuntu host. Lines logged before the update
+    stay in Docker's log for `vibe-caddy` (TROUBLESHOOTING.md, "Logs").
+- **2026-12-24 — Optional restricted database role (feat).** For Vibe QMS,
+  whose signed records must be append-only for its own server.
+  - Manifest `database.appUser` makes enable create a second login role that
+    owns nothing, and `@APP_DATABASE_URL@` puts its address in the env file.
+    See `docs/MANIFEST_SCHEMA.md`. An app without the field is unchanged.
+  - **Verified.** Enable and manifest tests in node:24-bookworm: 101 pass.
+    Against postgres:16-alpine the role could not update, delete, truncate,
+    drop or disable a trigger, or become the owner; a second run undid a
+    hand-made owner membership and replaced the password.
+    Full console suite: 798 pass, 1 skipped.
+  - **Rollback.** After `update.sh --rollback --with-db`, the role's limits
+    hold, because the dump carries the table grants.
+  - **Found, fixed separately** (`fix/restore-db-owner`). That restore recreates the database without an
+    owner and without the PUBLIC revoke, for every app. Until the next enable
+    the app's own role cannot create tables, so an update whose migrations do
+    fails, and other apps' roles can connect.
+  - **Not verified.** A real enable on an Ubuntu host, and a restore through
+    Vibe Backup or Standby.
+  - **Follow-up.** Re-vendor `console/manifest.schema.json` in
+    `vibe-sentinel-installer`, whose CI fails on a schema that differs.
+- **2026-12-07 — Tailscale serve port follows the mode (fix).** In LAN
+  and domain mode Caddy publishes `0.0.0.0:443`, and the kernel refuses
+  that bind while tailscaled holds 443 on the tailnet address. Serving
+  the tailnet address on 443 in every mode (bootstrap's `--tailscale`,
+  the console's Connect, the settings-page instructions) left Caddy
+  unable to start after its next restart; one LAN-mode host had Caddy
+  down for six days.
+  - **Rule.** Tailscale mode serves on 443. LAN and domain mode serve on
+    8443 (`https://<host>.<tailnet>.ts.net:8443`). One helper per
+    language: `lib/tailscale-serve.sh` and `console/lib/tailscale-serve.js`.
+  - **Existing hosts.** Bootstrap moves the appliance's own rule (the one
+    that proxies to `http://127.0.0.1:80`) to the mode's port before
+    pre-flight. Self-update runs bootstrap, so it gets the same move.
+    Other serve rules, including Cockpit's :9090, are left alone. The
+    console's mode switch moves the rule too: before recreating Caddy
+    when leaving tailscale mode, and after recreating it when entering.
+  - **Also.** Connect no longer runs `tailscale serve reset`, which had
+    been dropping the Cockpit :9090 rule. The console builds the tailnet
+    URL from the port the Caddy rule actually uses, and a lone :9090 rule
+    no longer counts as "serve configured". Doctor fails when the port
+    doesn't match the mode.
+  - **Failure handling.** If adding the 8443 rule fails outside tailscale
+    mode, the :443 rule is still removed. Caddy starting matters more than
+    the tailnet HTTPS address. Standby promote runs bootstrap before it
+    brings Caddy up, so it gets the move.
+  - **Verified.** `tests/bootstrap/tailscale-serve-port.test.js` and
+    `preflight-tailscale-serve.test.js` pass in `node:24-bookworm`,
+    using a stand-in `tailscale` CLI.
+  - **Not verified.** Not yet run on a real host. The
+    `tailscale serve status --json` shape is assumed, not checked against
+    a live daemon. Sign-in through `https://…ts.net:8443/<app>/` is
+    untested. A grep found no ts.net origin in LAN-mode app env
+    rendering, so this fix should not change it either way.
+- **2026-12-07 — Text menu, second set of screens (feat).** `vibe menu`
+  gains:
+  - **Core services.** The list comes from `docker-compose.yml`, plus the
+    tunnel add-on once it is set up. Each shows its state and Docker's
+    reason when it is down, with an option to restart or start it again.
+    The main screen warns when one is down; one host's Caddy was down for
+    six days unnoticed.
+  - **App screens.** Restart, check health, watch the log live, and
+    update every app that has an update.
+  - **Network diagnosis** (`vibe netcheck`). Compares download speed from
+    this server with speed inside Docker, and checks DNS, the registries,
+    MTU, a Tailscale exit node and the firewall, then names the likely
+    cause.
+  - **Disk.** Disk space, and removing images no app uses.
+  - **Appliance section.** Update, last update and how to undo it,
+    Standby status, Tunnel status, and the session cookie switch.
+
+  Every action is a `vibe` command: `services`, `restart`, `health`,
+  `netcheck`, `disk`. The refusals live in `lib/app-ops.sh`, not in the
+  menu. An app restart is refused on a standby, during a boot hold, when
+  the app is off, or while it is busy, and it restarts only running
+  containers.
+  - **Fix found along the way.** `prune-images.sh` (also the console's
+    button) ran `docker image prune -a`, which deleted the
+    `vibe-rollback-<slug>` images, so "Undo the last update" then failed.
+    It now removes unused images one by one and keeps rollback images.
+  - **Standby-aware.** On a standby or during a boot hold, Redis and the
+    tunnel connector are stopped on purpose (everything outside
+    `lib/standby-host.sh`'s CORE_SERVICES, read from there). They show as
+    "standby-stopped", raise no warning, and `vibe restart` refuses them.
+  - **Verified.** `tests/menu/menu-expand.test.js` and `app-ops.test.js`
+    pass with the rest of `tests/menu` (44 tests) in `node:24-bookworm`, using stand-in whiptail,
+    docker, curl and tailscale.
+  - **Not verified.** Not run on a real host. The `netcheck` thresholds
+    (1 MB/s; containers 4x slower than the host) are a first guess.
+- **2026-12-10 — Sentinel setup hardening (fix).** A novice's first Sentinel
+  install from the console stalled at every prerequisite. Changes:
+  - **Manifest.** `hostPorts[].when` (schema shared byte for byte with
+    vibe-sentinel-installer); Vaultwarden's :443 counts only in mesh_only.
+  - **Catalog.** Before Sentinel is installed its cards offer no Enable; the
+    section has one Set up Sentinel button.
+  - **Prerequisites panel** before the setup form: Vibe Auth checked live
+    (this appliance's, or another host's), auditd reported, the Cloudflare
+    permissions read from the installer's own list (new read-only host
+    action `sentinel-prereqs`), SMTP. Continue waits for Vibe Auth and both
+    boxes.
+  - **Form.** Vibe Auth URL and optional Authentik API token (the config's
+    `identity` section); subnets and compensating controls checked with the
+    installer's rules (`console/lib/sentinel-setup.js`), on the page and the
+    server.
+  - **Failure summary.** `lib/ha-summary.py` picks the FAIL / "Do this:"
+    lines; the runner stores them in the result and its JSONL log; the card
+    shows them with Copy details.
+  - **Vibe Auth routes.** After enabling a unit that provides "identity",
+    and in doctor: Caddy routes `/auth/` and `/vibe-auth/` and both answer
+    (`lib/identity-check.sh`).
+  - **Caddy.** `caddy fmt --overwrite` before `caddy validate`.
+  - **sudo docker** in every printed hint; INSTALL.md says never to join the
+    docker group, and walks through Sentinel on a fresh server (§7a).
+  - Decisions and open items: `docs/QUESTIONS.md` (Q-A1 to Q-A5).
+  - **Found in review.** "Installed" also comes from the host
+    (`host_services.sentinel`, from `/etc/vibe-sentinel/compose.yml`), so a
+    terminal install or one whose follow-on enable failed is not offered a
+    second install. Copy details never copies an install transcript (it can
+    hold the one-time credential). Vibe Auth is judged by the installer's
+    rule everywhere (Authentik 2xx, broker exactly 200, no redirects). The
+    installer checkout now fast-forwards to origin/main; before, a host kept
+    the installer it first cloned.
+  - **Verified.** The console suite (663 tests, new ones in
+    `tests/sentinel/` and `tests/bootstrap/identity-check.test.js`) passes in
+    `node:24-bookworm`. The identity check runs on the real Caddy render in
+    three modes, also after `caddy fmt`. No new shellcheck warnings; with
+    `-x`, host-runner.sh gains SC2031 info notes from its sourcing subshells. The new endpoints and the install refusals were
+    exercised against a running console. `caddy fmt` + validate ran on
+    caddy:2-alpine.
+  - **Not verified.** No fresh-host run; the panel has not been looked at in a
+    browser; the `sentinel-prereqs` host action and the identity check have
+    not run on a real host.
+- **2026-12-10 — Single sign-on for Vibe Sentinel (Q-A2).**
+  - **Manifest.** `console/manifests/sentinel-core.json` re-synced from the
+    installer: `requires: ["identity"]`, the `sso` block, no `identity` in
+    `ownsInfra`.
+  - **identity.sh.** A `runtime: "sentinel"` unit's env file is
+    `/etc/vibe-sentinel/.env` (only `VIBE_AUTH_MODE` and `VIBE_OIDC_*` may be
+    written there), its base URL is `VIBE_OIDC_PUBLIC_URL`, it is applied by
+    the installer's `modules/core/apply-identity.sh` (re-merge, recreate
+    `sentinel-api`, check the values reached it) and its break-glass runs in
+    that container. These verbs refuse in the console container. New verb
+    `report-host` records the status as `host_services["sso:<slug>"]`.
+  - **Console.** Register, rotate, disable, mode and break-glass for Sentinel
+    run as the `sentinel-identity` host action (fixed verb list; stdout to a
+    600-mode `done/<id>.out` the console reads once and deletes, never the
+    transcript). "Who may sign in" stays in the container. The status row is
+    the host's report; doctor refreshes it.
+  - **Docs.** INSTALL §7a step 8; QUESTIONS Q-A6 (slug), Q-A7 (back-channel
+    logout), Q-A8 (different servers); `docs/NOVICE_ACCEPTANCE.md`, the
+    fresh-host test for a first-time contractor.
+  - **Not verified.** No real Sentinel image or real broker: stand-ins only.
+    Sentinel's break-glass command has never run in a built image.
+- **2026-12-16 — Ask Claude sends filtered logs; enable and disable get their
+  own log files (fix).**
+  - **The problem.** "Ask Claude" on the Logs page sent the raw log tail.
+    When an app fails, the scripts copy its last 50 container log lines into
+    the same file, so client data and any secret an app printed could reach
+    Anthropic.
+  - **Filter.** New `console/lib/redact.js`. Only lines the appliance wrote
+    itself are sent. Secrets are removed by value (every env file plus the
+    console's environment) and by pattern. If the env files cannot be read,
+    nothing is sent.
+  - **Review.** The Logs page says how many lines were held back, shows them
+    with secrets removed, and sends them only when the admin presses **Send
+    these lines too**. The button carries a digest, so lines that arrived
+    after the review are never included. The audit row records the count and
+    whether they were shared.
+  - **Log files.** `enable-app.sh` and `disable-app.sh`, run as scripts, now
+    write `enable-app.log` and `disable-app.log`. Both names were on the Logs
+    page list, but the entries went to `bootstrap.log`. Under bootstrap they
+    still go to `bootstrap.log`.
+  - The filter is shared with the planned admin chat.
+  - **Verified.** Console suite in node:24-bookworm: 720 pass, 0 fail, 1
+    skipped. Not run on a real host or against the live Anthropic API.
+- **2026-12-24 — A database rollback keeps the database's owner (fix).**
+  `update.sh`, both for `--rollback --with-db` and the automatic rollback of
+  a failed update, recreated the database owned by the superuser and open to
+  every role. Until the next enable the app's own role could not create a
+  table, so the next update failed if its migrations did, and other apps'
+  roles could connect (they still could not read the tables). It now sets the
+  owner and the right to connect as `lib/db-bootstrap.sh` does.
+  - **Verified.** `tests/enable/restore-owner.test.js`; full console suite in
+    node:24-bookworm: 791 pass, 1 skipped; the dump and restore functions
+    against postgres:16-alpine, with and without the change.
+  - **Not verified.** A rollback on an Ubuntu host.
+- **2026-12-23 — Vibe MyBooks keeps an adopted encryption key, runs its
+  worker and knows its public URL; two console faults on the Network page
+  (fix).** Found moving a standalone production MyBooks into an appliance on
+  the same host.
+  - **Encryption key.** The env template set `PLAID_ENCRYPTION_KEY` from the
+    shared `ENCRYPTION_KEY` on every render. MyBooks wraps Plaid tokens,
+    two-factor secrets and OAuth refresh tokens with it. A firm that set the
+    key an existing database was written with had it replaced by the next
+    enable, bootstrap or routing change. It is now `generated:hex32`: created
+    once, then read back from the env file. An existing install keeps the
+    value its file already holds.
+  - **Worker.** The overlay ran api and web only, with `EXPECT_WORKER=false`
+    so `/health` stayed green. Statement parsing, report packs, Plaid sync
+    and reminder email were queued and never run. `vibe-mybooks-worker` is
+    added (same image as the api, started after a healthy api) and
+    `EXPECT_WORKER` is `true`. The web tier depends on it, which is what puts
+    it in the set `compose up` starts.
+  - **/data.** `/data` itself is mounted, not only `uploads` and `backups`.
+    The recovery-key file, `.sentinel` and `.host-id` live at its root and
+    were lost on every recreate.
+  - **PUBLIC_URL.** Never rendered, so it defaulted to
+    `http://localhost:5173`. Now `@STAFF_APP_URL@` (origin plus path prefix).
+    On an existing install the refresh cookie's Path changes from `/` to
+    `/mybooks`, so staff sign in once more after the update. A `PUBLIC_URL`
+    an operator added by hand is replaced by the rendered one.
+  - **Console: override ignored.** Save on the Network page recreated Caddy
+    with a bare `-f docker-compose.yml`, dropping
+    `docker-compose.override.yml`. A host that pinned Caddy's ports there had
+    80/443 republished on every interface, also by a save that changed
+    nothing. The call now uses `coreComposeFileArgs`, the twin of
+    `lib/compose-files.sh`.
+  - **Console: lock left behind.** The same save recreates the proxy its own
+    request came through, so the connection drops mid-handler. `globalOp`
+    released on `finish` or on a `close` after headers; this case is neither,
+    and every app action was refused for 45 minutes with nothing running. The
+    lock is now also released when the handler ends its response after an
+    early close.
+  - **Verified.** Console suite on Node 24: 737 pass, 0 fail, 1 skipped; the
+    new tests fail on the previous code. The MyBooks env was rendered for
+    real in domain (both routing layouts) and LAN mode. Not yet run as a
+    full enable on a host: the worker has not been started from this overlay.
+- **2026-12-18 — Ask Claude answers were cut off or garbled (fix).**
+  - **Cut off.** Replies were capped at 1,024 tokens. Opus 5.5, Sonnet 5.5 and
+    Haiku 5.5 think first, and thinking counts toward that cap, so answers
+    stopped part-way or never arrived ("the response had no text content").
+    The cap is now 8,000. The time limit is 90 seconds, under the 100
+    seconds Cloudflare allows, and a timeout has its own message. A reply that still runs
+    out of room says so, and a refusal gets its own message.
+  - **Garbled.** The fetch helper replaced every non-ASCII character with `?`,
+    so dashes, arrows and quotes in answers showed as `?`. It now replaces
+    only control characters.
+  - **Verified.** `tests/console/analyze-log.test.js` with a stand-in for
+    Anthropic. Not verified against the real API.
+- **2026-12-16 — Phase 10A: read-only admin chat (feat).** Design:
+  `docs/addenda/admin-chat.md`.
+  - **What it does.** A **Support chat** drawer on the admin page. Claude reads
+    status, the app list, doctor, filtered logs, network status and recent
+    setting changes, then explains the fault. No tool changes anything.
+  - **Code.** `console/lib/admin-chat.js` (loop, limits, errors),
+    `admin-chat-tools.js` (six read-only tools), `ui/static/admin-chat.js`
+    (drawer). The reply renderer moved to `ui/static/safe-markdown.js`, shared
+    with the Logs page. New dependency: `@anthropic-ai/sdk`.
+  - **What leaves the box.** Everything goes through `console/lib/redact.js`.
+    Held-back lines are sent only from a review card. The first use shows a
+    notice, and the server refuses questions until it is accepted.
+  - **Setting.** `ADMIN_CHAT_MODEL`, default Opus 5.5. `ANTHROPIC_MODEL` is
+    unchanged because `vibe-tx-converter` inherits it.
+  - **Doctor.** Runs from the page and the chat now share one run in progress.
+  - **Next.** 10B, proposed actions, starts only after the criteria in
+    addendum §10 pass on a fresh host with a real key.
+  - **Verified.** Console suite in node:24-bookworm: 740 pass, 0 fail, 1
+    skipped. The built console image was driven in a browser against a fake
+    Anthropic server and live Docker data: notice, answer, review and share,
+    reload, rejected key, phone width, model setting saved from the API.
+  - **Not verified.** A real Anthropic key and a fresh Ubuntu host. Addendum
+    §10 needs both before 10A is closed.
+- **2026-12-16 — Phase 10B: proposed actions in the admin chat (feat).**
+  Built before 10A was tested on a real host, at the owner's choice.
+  - **What it does.** Claude can put a card in the chat to turn an app on or
+    off, or to check for updates. Nothing runs until the admin presses its
+    button. The browser then calls the same endpoint as the normal button, so
+    the locks, rate limit and standby refusal apply.
+  - **Code.** `console/lib/admin-chat-actions.js`. The server words the card
+    and reads the outcome from `state.json`, then sends it to Claude.
+  - **Limits.** Cards work once and expire after 10 minutes. Sentinel modules
+    cannot be proposed.
+  - **Verified.** Console suite in node:24-bookworm: 754 pass, 0 fail, 1
+    skipped. Cards driven in a browser: on, off with a reload midway, a
+    failure, a busy lock, dismiss. No endpoint was called before a click.
+  - **Not verified.** The browser run used stand-ins for the enable, disable
+    and update scripts and for Anthropic. `docs/ADMIN_CHAT_TEST.md` covers the
+    real ones, for 10A and 10B.
+- **2026-12-16 — Admin chat: image cleanup, backup and standby status (feat).**
+  Added to Phase 10B at the owner's request.
+  - **Card.** Delete unused Docker images, through the same endpoint as the
+    button under Configuration. The space freed is read from
+    `prune-images.log`.
+  - **Read tools.** `get_backup_status` (Vibe Backup and Duplicati) and
+    `get_standby_status`. Error text is held back for review, because it can
+    quote client data.
+  - **Verified.** Driven in a browser against the published Vibe Backup image,
+    the Standby service from this repo and the real `prune-images.sh` with a
+    stub `docker`. Both services were freshly installed and not set up.
+  - **Not verified.** A configured backup, a paired standby, or a Duplicati
+    with jobs.
+- **2026-12-10 — Sentinel follows Vibe Auth address changes (Q-A9).**
+  - In the console container, `identity.sh register-all` and `rebase` queue
+    a `sentinel-identity register` host action per installed Sentinel unit
+    (`rebase` only for one the host reports registered). From a host shell
+    they include Sentinel directly. `sync-idp-name` skips Sentinel (its
+    compose does not pass the label).
+  - The break-glass banner names Sentinel's sign-in address
+    (`<public URL>/api/auth/break-glass`), not "/login/local".
+  - Q-A6 (keep `sentinel-core`) and Q-A7 (accept the logout gap) decided.
+  - **Not verified.** Stand-ins only, as for Q-A2.

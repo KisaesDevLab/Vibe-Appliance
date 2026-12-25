@@ -2,18 +2,48 @@
   "schemaVersion": 1,
   "slug": "sentinel-core",
   "displayName": "Sentinel Core",
-  "description": "Detection and compliance control plane: Sentinel API/web/worker, Wazuh, Authentik, ntfy.",
+  "description": "Detection and compliance control plane: Sentinel API/web/worker, Wazuh, ntfy. Signs in through the firm's Vibe Auth (Decision 27).",
   "runtime": "sentinel",
   "userFacing": false,
-  "_doc": "Required; every other module depends on it. vm.max_map_count is not advisory - OpenSearch will not start below it. NOT CUSTOMER-FACING: userFacing is false because the ONLY manifest-level gate on the public landing page and on the Settings > Customer landing tab is `userFacing !== false`. Without it an operator could toggle Wazuh, CrowdSec or Vaultwarden onto a firm's client-facing page - and the URL the console would print for it 404s anyway, since this appliance renders no route for a foreign runtime. These are staff and infrastructure surfaces reached through Sentinel's own ingress.",
+  "_doc": "Required; every other module depends on it. vm.max_map_count is not advisory - OpenSearch will not start below it. NOT CUSTOMER-FACING: userFacing is false because the ONLY manifest-level gate on the public landing page and on the Settings > Customer landing tab is `userFacing !== false`. Without it an operator could toggle Wazuh, CrowdSec or Vaultwarden onto a firm's client-facing page - and the URL the console would print for it 404s anyway, since this appliance renders no route for a foreign runtime. These are staff and infrastructure surfaces reached through Sentinel's own ingress. IDENTITY: this module deploys NO identity provider (Decision 27). The firm's one Authentik is deployed and owned by Vibe Auth, installed before Sentinel; preflight/identity.sh gates on its reachability. `requires: [\"identity\"]` orders boot after the provider and the `sso` block lets the console register Sentinel with the broker (identity.sh register writes VIBE_OIDC_* into /etc/vibe-sentinel/.env and recreates sentinel-api). Wazuh and Uptime Kuma keep their own admin logins.",
   "bootOrder": 10,
   "ownsInfra": [
     "postgres",
     "redis",
     "ingress",
-    "identity",
     "backup"
   ],
+  "requires": [
+    "identity"
+  ],
+  "sso": {
+    "capable": true,
+    "redirectPaths": [
+      "/auth/oidc/callback"
+    ],
+    "logoutPaths": [
+      "/auth/oidc/backchannel"
+    ],
+    "publicPaths": [
+      "/api/healthz",
+      "/api/readyz",
+      "/api/ingest/*",
+      "/api/auth/break-glass"
+    ],
+    "edgeGate": false,
+    "internalUrl": "http://sentinel-api:4600",
+    "breakglassService": "sentinel-api",
+    "breakglassCommand": [
+      "node_modules/.bin/tsx",
+      "apps/api/node_modules/@kisaesdevlab/vibe-auth/dist/cli.js",
+      "breakglass",
+      "ensure",
+      "--json"
+    ],
+    "recreate": [
+      "sentinel-api"
+    ]
+  },
   "hostPorts": [
     {
       "port": 1514,

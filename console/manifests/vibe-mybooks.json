@@ -25,8 +25,27 @@
   "routing": {
     "default_upstream": "vibe-mybooks-web:5173",
     "matchers": [
-      { "name": "api", "path": "/api/*", "upstream": "vibe-mybooks-api:3001" }
+      { "name": "api",         "path": "/api/*",       "upstream": "vibe-mybooks-api:3001" },
+      { "name": "auth_oidc",   "path": "/auth/oidc/*", "upstream": "vibe-mybooks-api:3001" },
+      { "name": "auth_status", "path": "/auth/status", "upstream": "vibe-mybooks-api:3001" },
+      { "name": "auth_me",     "path": "/auth/me",     "upstream": "vibe-mybooks-api:3001" },
+      { "name": "auth_settings",     "path": "/auth/settings",   "upstream": "vibe-mybooks-api:3001" },
+      { "name": "auth_settings_sub", "path": "/auth/settings/*", "upstream": "vibe-mybooks-api:3001" }
     ]
+  },
+
+  "requires": ["identity"],
+  "sso": {
+    "capable": true,
+    "redirectPaths": ["/auth/oidc/callback"],
+    "logoutPaths": ["/auth/oidc/backchannel"],
+    "publicPaths": [],
+    "edgeGate": false,
+    "internalUrl": "http://vibe-mybooks-api:3001",
+    "breakglassProvided": false,
+    "breakglassService": "vibe-mybooks-api",
+    "breakglassCommand": ["node", "packages/sso/bin/breakglass.mjs", "breakglass", "ensure", "--json"],
+    "recreate": ["vibe-mybooks-api"]
   },
 
   "depends": ["postgres", "redis"],
@@ -38,7 +57,13 @@
       { "name": "ALLOWED_ORIGIN",  "from": "subdomain-url" },
       { "name": "DATABASE_URL",    "from": "database-url" },
       { "name": "REDIS_URL",       "from": "redis-url" },
-      { "name": "MIGRATIONS_AUTO", "from": "static:true" }
+      { "name": "MIGRATIONS_AUTO", "from": "static:true" },
+      {
+        "name":   "PLAID_ENCRYPTION_KEY",
+        "from":   "generated:hex32",
+        "secret": true,
+        "doc":    "64 hex chars. Wraps everything MyBooks stores encrypted: Plaid access tokens, two-factor secrets, OAuth refresh tokens, saved SMTP passwords, signature images. NOT ROTATABLE IN PLACE - a different value makes every one of those unreadable. Generated once on first enable and preserved on every re-render. An install that predates this entry keeps the value already in its env file (the shared ENCRYPTION_KEY, which the template used to copy in on every render). To adopt a standalone MyBooks install, put its PLAID_ENCRYPTION_KEY in /opt/vibe/env/vibe-mybooks.env BEFORE the first enable."
+      }
     ],
     "optional": [
       {
@@ -122,6 +147,7 @@
   },
 
   "health": "/health",
+  "health_timeout_s": 300,
 
   "migrations": {
     "command":    ["npx", "tsx", "packages/api/src/migrate.ts"],

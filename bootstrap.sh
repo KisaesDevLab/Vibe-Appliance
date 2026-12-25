@@ -74,6 +74,15 @@ CONFIG_TUNNEL_SUBDOMAIN_EXPLICIT="false"
 # that downgraded POST→GET (RFC 7231 §6.4.3). See commits 3a6ffee /
 # 4907588 for the history.
 CONFIG_TUNNEL_SUBDOMAIN="vibe"
+# Hostname tag and apex ownership — for running more than one appliance
+# under one domain. Both live in /opt/vibe/env/appliance.env (HOST_TAG,
+# APEX_DOMAIN_OWNED) so the console's Network settings edit the same
+# values; a flag here only writes when it is passed, so a bare re-run
+# keeps whatever is already set. See lib/vibe_hosts.py for the naming
+# rules.
+CONFIG_HOST_TAG=""
+CONFIG_HOST_TAG_EXPLICIT="false"
+CONFIG_APEX_OWNED=""
 CONFIG_TAILSCALE="false"
 CONFIG_TAILSCALE_AUTHKEY=""
 # Tracks whether the operator explicitly opted into Tailscale this
@@ -88,6 +97,10 @@ CONFIG_FORCE="false"
 # off via --no-cockpit on hosts that already have their own admin
 # tooling or that don't need a host-OS UI.
 CONFIG_COCKPIT="true"
+# UFW. Tri-state: "" = default (turn it on once, see lib/ufw-rules.sh
+# _ufw_should_turn_on), "off" = --no-firewall (remembered in
+# state.config.firewall), "on" = --firewall (turn it on now regardless).
+CONFIG_FIREWALL=""
 # Cloudflare DNS-01 token — OPT-IN, used only with the custom Caddy
 # build (caddy/Dockerfile.cloudflare). Default install uses HTTP-01 and
 # ignores this. Read from --cloudflare-api-token flag or the
@@ -132,6 +145,15 @@ USAGE
 FLAGS
   --mode {domain,lan,tailscale}   Deployment mode. Default: lan.
   --domain DOMAIN                 Required for --mode domain.
+  --host-tag TAG                  Only for running more than one appliance under
+                                  one domain. Every built-in hostname becomes
+                                  <label>-TAG (vibe-TAG, tb-TAG, cockpit-TAG) so
+                                  the appliances do not collide. Labels you set
+                                  yourself are never tagged. Persisted; pass
+                                  --host-tag '' to clear it.
+  --no-apex | --apex              Whether this appliance serves the bare DOMAIN
+                                  and www.DOMAIN (default: yes). Use --no-apex on
+                                  every appliance after the first under a domain.
   --tunnel-subdomain SUB          Single subdomain label that fronts every app
                                   in --mode domain. Default: vibe. The full
                                   host is ${SUB}.${DOMAIN}; apps live at
@@ -139,6 +161,9 @@ FLAGS
                                   is the app slug with the redundant `vibe-`
                                   stripped (e.g. /tb, /mybooks). Mirrors LAN
                                   routing. Must be a single DNS label.
+                                  A label other than vibe also names the
+                                  admin tools when no --host-tag is set:
+                                  SUB-cockpit, SUB-portainer, SUB-backup.
   --email  EMAIL                  ACME contact email for --mode domain.
   --tailscale                     Also install Tailscale (any mode).
   --tailscale-authkey KEY         Pre-shared authkey for unattended Tailscale up.
@@ -156,10 +181,20 @@ FLAGS
   --no-cockpit                    Skip the host Cockpit install (default is to
                                   install). Useful on hosts that already have
                                   their own admin tooling.
+  --no-firewall                   Do not turn the UFW firewall on. By default
+                                  setup turns it on once: SSH allowed first
+                                  (every port sshd uses, and yours), then 80
+                                  and 443, then the appliance's rules. Use this
+                                  behind a cloud firewall you manage yourself.
+                                  Remembered; it never turns UFW off (that is
+                                  `sudo ufw disable`).
+  --firewall                      Turn UFW on now, even if it was turned off
+                                  after an earlier setup or --no-firewall was
+                                  chosen (installs ufw if missing).
   --with-claude-code              [Phase 8.5] Install Claude Code on the host
                                   for operator-driven troubleshooting (opt-in;
                                   reachable only via SSH or Cockpit Terminal).
-                                  Pulls Node 20 from NodeSource and installs
+                                  Pulls Node 24 (LTS) from NodeSource and installs
                                   @anthropic-ai/claude-code via npm.
   --anthropic-api-key KEY         API key persisted to /opt/vibe/env/appliance.env.
                                   Used by Claude Code (with --with-claude-code)
@@ -195,6 +230,10 @@ parse_flags() {
       --domain=*)        CONFIG_DOMAIN="${1#*=}"; CONFIG_DOMAIN_EXPLICIT="true"; shift ;;
       --tunnel-subdomain)   CONFIG_TUNNEL_SUBDOMAIN="${2:?--tunnel-subdomain requires a value}"; CONFIG_TUNNEL_SUBDOMAIN_EXPLICIT="true"; shift 2 ;;
       --tunnel-subdomain=*) CONFIG_TUNNEL_SUBDOMAIN="${1#*=}"; CONFIG_TUNNEL_SUBDOMAIN_EXPLICIT="true"; shift ;;
+      --host-tag)        CONFIG_HOST_TAG="${2?--host-tag requires a value (use --host-tag '' to clear it)}"; CONFIG_HOST_TAG_EXPLICIT="true"; shift 2 ;;
+      --host-tag=*)      CONFIG_HOST_TAG="${1#*=}"; CONFIG_HOST_TAG_EXPLICIT="true"; shift ;;
+      --no-apex)         CONFIG_APEX_OWNED="false"; shift ;;
+      --apex)            CONFIG_APEX_OWNED="true"; shift ;;
       --email)           CONFIG_EMAIL="${2:?--email requires a value}"; CONFIG_EMAIL_EXPLICIT="true"; shift 2 ;;
       --email=*)         CONFIG_EMAIL="${1#*=}"; CONFIG_EMAIL_EXPLICIT="true"; shift ;;
       --tailscale)       CONFIG_TAILSCALE="true"; CONFIG_TAILSCALE_EXPLICIT="true"; shift ;;
@@ -205,6 +244,8 @@ parse_flags() {
       --reset-env)       CONFIG_RESET_ENV="true"; shift ;;
       --force)           CONFIG_FORCE="true"; shift ;;
       --no-cockpit)      CONFIG_COCKPIT="false"; shift ;;
+      --no-firewall)     CONFIG_FIREWALL="off"; shift ;;
+      --firewall)        CONFIG_FIREWALL="on"; shift ;;
       --with-claude-code) CONFIG_CLAUDE_CODE="true"; shift ;;
       --lan-only-cookies) CONFIG_LAN_ONLY_COOKIES="true"; shift ;;
       --secure-cookies)   CONFIG_LAN_ONLY_COOKIES="false"; shift ;;
@@ -239,6 +280,13 @@ parse_flags() {
   fi
   if ! [[ "$CONFIG_TUNNEL_SUBDOMAIN" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
     _pre_die "--tunnel-subdomain must be a single DNS label (a-z, 0-9, '-' allowed; no dots, no underscores; got '$CONFIG_TUNNEL_SUBDOMAIN')"
+  fi
+
+  # Validate the hostname tag early (the repo may not be cloned yet, so
+  # this is a plain regex; lib/vibe_hosts.py re-checks the full naming
+  # once it is available). Empty is valid: it clears the tag.
+  if [[ -n "$CONFIG_HOST_TAG" ]] && ! [[ "$CONFIG_HOST_TAG" =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ ]]; then
+    _pre_die "--host-tag must be 1-32 characters of a-z, 0-9 and '-', not starting or ending with '-' (got '$CONFIG_HOST_TAG'). Example: --host-tag office2"
   fi
 }
 
@@ -484,7 +532,7 @@ phase_tailscale() {
   if [[ "$needs_tailscale" == "true" ]]; then
     log_step "running infra/tailscale-up.sh"
     export CONFIG_TAILSCALE_AUTHKEY
-    if ! ( cd "$APPLIANCE_DIR" && /bin/bash infra/tailscale-up.sh ); then
+    if ! ( cd "$APPLIANCE_DIR" && CONFIG_MODE="$CONFIG_MODE" /bin/bash infra/tailscale-up.sh ); then
       state_set_phase tailscale failed "tailscale-up failed"
       die "tailscale install/up failed. See $VIBE_LOG_FILE."
     fi
@@ -589,6 +637,12 @@ HELP
     die "Could not render shared.env. See $VIBE_LOG_FILE."
   fi
 
+  # Vibe Standby's control token lives in its own root-only file, not in
+  # shared.env (every container loads that). Also moves it out of the
+  # shared.env of an older install, or of a primary's copy just placed
+  # here by a promote.
+  secrets_standby_token_ensure
+
   # Put the preserved secrets back — secrets_render archived the old file
   # and regenerated every placeholder, these included. Values travel via
   # the environment (never argv, so nothing lands in `ps`), and the write
@@ -646,6 +700,40 @@ PYEOF
         "${APPLIANCE_DIR}/env-templates/appliance.env.tmpl" \
         "$CONFIG_RESET_ENV"; then
     log_warn "could not render appliance.env; continuing without it"
+  fi
+
+  # Hostname tag / apex ownership (--host-tag, --no-apex, --apex). Only
+  # written when the flag was passed; otherwise appliance.env keeps what
+  # a previous run or the console's Network settings put there. The
+  # hostnames then follow in this same run: phase_caddy renders the main
+  # and infra hosts, and phase_apps re-enables every enabled app — on a
+  # naming change INCLUDING those whose last attempt failed (NAMING_CHANGED
+  # below), since their recorded labels would otherwise keep the old names
+  # claimed in Caddy and the tunnel.
+  local _naming_changed="false"
+  if [[ "$CONFIG_HOST_TAG_EXPLICIT" == "true" ]]; then
+    if [[ "$(secrets_get_appliance HOST_TAG 2>/dev/null || true)" != "$CONFIG_HOST_TAG" ]]; then
+      _naming_changed="true"
+    fi
+    secrets_set_kv_appliance HOST_TAG "$CONFIG_HOST_TAG"
+    log_info "hostname tag persisted to appliance.env" host_tag="${CONFIG_HOST_TAG:-<none>}"
+  fi
+  if [[ -n "$CONFIG_APEX_OWNED" ]]; then
+    secrets_set_kv_appliance APEX_DOMAIN_OWNED "$CONFIG_APEX_OWNED"
+    log_info "apex ownership persisted to appliance.env" apex_domain_owned="$CONFIG_APEX_OWNED"
+  fi
+  NAMING_CHANGED="$_naming_changed"
+
+  if [[ "$_naming_changed" == "true" && "$(secrets_get_appliance CLOUDFLARE_TUNNEL_ENABLED 2>/dev/null || true)" == "true" ]]; then
+    log_warn "the hostname tag changed while the Cloudflare Tunnel is on — the tunnel still routes the old names until it is re-provisioned" \
+      "fix:after this run finishes: sudo bash ${APPLIANCE_DIR}/infra/cloudflared-up.sh"
+  fi
+  # Two appliances with Namecheap DDNS would both keep updating the apex.
+  if [[ -n "$(secrets_get_appliance HOST_TAG 2>/dev/null || true)" \
+        && "$(secrets_get_appliance APEX_DOMAIN_OWNED 2>/dev/null || true)" != "false" \
+        && "$CONFIG_MODE" == "domain" ]]; then
+    log_warn "a hostname tag is set but this appliance still claims the bare domain and www — if another appliance under ${CONFIG_DOMAIN} also does, they will fight over those names" \
+      "fix:on every appliance after the first: sudo bash ${APPLIANCE_DIR}/bootstrap.sh --no-apex"
   fi
 
   # Persist CLOUDFLARE_API_TOKEN if provided. Caddy reads it from
@@ -722,24 +810,63 @@ _apply_cookie_policy() {
 #                        into caddy/Dockerfile.cloudflare manually
 #                        (out-of-band; not part of bootstrap).
 #   - BUILD_SERVICES:    built locally from Dockerfiles in this repo
-#                        (console — Node 20 + Express + better-sqlite3).
+#                        (console, and vibe-standby — Node 24 + better-sqlite3).
 phase_pull() {
   log_phase_banner 5 "Pull and build images" "pull"
   state_set_phase pull running
 
-  log_step "pulling registry images (caddy, postgres, redis, duplicati, portainer, emergency-proxy)"
-  if ! ( cd "$APPLIANCE_DIR" && \
-         docker compose pull caddy postgres redis duplicati portainer emergency-proxy ) >>"$VIBE_LOG_FILE" 2>&1; then
-    state_set_phase pull failed "registry pull failed"
-    die "Registry pull failed. See $VIBE_LOG_FILE — common cause is a transient ghcr.io / docker.io rate limit; retry in 60s."
-  fi
+  local out
+  out="$(mktemp)"
 
-  log_step "building console image"
-  if ! ( cd "$APPLIANCE_DIR" && \
-         docker compose build console ) >>"$VIBE_LOG_FILE" 2>&1; then
-    state_set_phase pull failed "console build failed"
-    die "Console image build failed. See $VIBE_LOG_FILE."
+  log_step "pulling registry images (caddy, postgres, redis, duplicati, portainer, emergency-proxy)"
+  # pull_watched (lib/compose-files.sh): a download that stops making
+  # progress is stopped and retried instead of hanging bootstrap forever.
+  _pull_core() {
+    cd "$APPLIANCE_DIR" && \
+      docker compose pull caddy postgres redis duplicati portainer emergency-proxy
+  }
+  local _pull_rc=0
+  pull_watched "$out" _pull_core || _pull_rc=$?
+  if (( _pull_rc != 0 )); then
+    cat "$out" >>"$VIBE_LOG_FILE"
+    state_set_phase pull failed "registry pull failed"
+    log_error "Docker said:"
+    grep -v '^vibe: ' "$out" | uniq | tail -n 12 | sed 's/^/    /' >&2
+    rm -f "$out"
+    if (( _pull_rc == 124 )); then
+      die "Pulling the core images stalled: the download stopped making progress, on every try. Nothing is half-installed; re-running is safe and keeps what already downloaded.
+  Common causes: a flaky connection to the registry (ghcr.io, docker.io); traffic routed through a Tailscale exit node; a network MTU below 1500 (VPN, PPPoE, some hypervisors).
+  Diagnose:      tailscale status --json | jq .ExitNodeStatus ; ip link | grep -o 'mtu [0-9]*' ; curl -o /dev/null --max-time 60 -w '%{speed_download} B/s' https://speed.cloudflare.com/__down?bytes=50000000
+  Fix:           re-run the same install command. Exit node set: sudo tailscale set --exit-node=   Low MTU: put {\"mtu\": 1400} in /etc/docker/daemon.json, then sudo systemctl restart docker
+  Full log:      $VIBE_LOG_FILE"
+    fi
+    die "Pulling the core images failed. Nothing is half-installed; re-running is safe.
+  Common causes: no internet or DNS on this server; a registry rate limit or outage (ghcr.io, docker.io); the disk is full.
+  Diagnose:      df -h / && curl -sSI https://ghcr.io/v2/ | head -1
+  Fix:           wait a minute, then re-run the same install command
+  Full log:      $VIBE_LOG_FILE"
   fi
+  cat "$out" >>"$VIBE_LOG_FILE"
+
+  # Both images are built on this server. The first build takes a few
+  # minutes on a small server (later runs reuse the cached layers), so say
+  # so instead of leaving the screen silent.
+  log_step "building the console and Vibe Standby images (first time: several minutes on a small server)"
+  if ! ( cd "$APPLIANCE_DIR" && \
+         docker compose build console standby ) >"$out" 2>&1; then
+    cat "$out" >>"$VIBE_LOG_FILE"
+    state_set_phase pull failed "image build failed"
+    log_error "Docker said:"
+    tail -n 12 "$out" | sed 's/^/    /' >&2
+    rm -f "$out"
+    die "Building the console or Vibe Standby image failed. Re-running is safe.
+  Common causes: no internet (the build downloads packages); the disk is full; too little memory on a 1 GB server.
+  Diagnose:      df -h / && free -m
+  Fix:           free disk space or memory, then re-run the same install command
+  Full log:      $VIBE_LOG_FILE"
+  fi
+  cat "$out" >>"$VIBE_LOG_FILE"
+  rm -f "$out"
 
   state_set_phase pull ok
   log_ok "core images ready"
@@ -764,9 +891,16 @@ phase_caddy() {
     log_warn "haproxy.cfg render failed; emergency proxy will not be configured. See $VIBE_LOG_FILE."
   fi
 
-  # UFW rules for emergency-access ports + LAN-mode :9090.
-  # Gracefully no-ops when ufw is missing or inactive.
-  apply_ufw_rules || log_warn "ufw rule application returned non-zero; check $VIBE_LOG_FILE"
+  # UFW: turned on once by default (SSH allowed first), then the rules for
+  # emergency-access ports, the standby peer port and Cockpit :9090.
+  # --no-firewall opts out; --firewall forces it on. Never fatal.
+  case "$CONFIG_FIREWALL" in
+    off) state_set_config_kv firewall "off" || true ;;
+    on)  state_set_config_kv firewall "" || true ;;
+  esac
+  local ufw_enable="auto"
+  [[ "$CONFIG_FIREWALL" == "on" ]] && ufw_enable="force"
+  VIBE_UFW_ENABLE="$ufw_enable" apply_ufw_rules || log_warn "ufw rule application returned non-zero; check $VIBE_LOG_FILE"
 
   # Host bind address for Caddy's :80 / :443. Domain + LAN modes bind
   # all interfaces (0.0.0.0) — domain needs :80 reachable from the
@@ -837,6 +971,17 @@ phase_core_up() {
     ( cd "$APPLIANCE_DIR" && docker compose logs --tail=50 ) 2>&1 \
       | tee -a "$VIBE_LOG_FILE" >&2 || true
     die "Failed to bring up core stack. Inspect logs above and re-run."
+  fi
+
+  # `compose up` starts every core service, Redis included. A standby
+  # must not run Redis (queued jobs would run against copied data) or the
+  # tunnel. Stopped here, before the health wait, so that a console that
+  # is slow to come up does not leave them running; `unless-stopped`
+  # then keeps them down.
+  if state_standby_mode; then
+    docker stop -t 10 vibe-redis >>"$VIBE_LOG_FILE" 2>&1 || true
+    docker stop -t 5 vibe-cloudflared >>"$VIBE_LOG_FILE" 2>&1 || true
+    log_info "standby mode: Redis and the tunnel are kept stopped"
   fi
 
   log_step "waiting for console healthcheck (timeout 90s)"
@@ -953,6 +1098,15 @@ phase_infra() {
       "fix:sudo bash /opt/vibe/appliance/infra/host-runner-install.sh"
   fi
 
+  # Vibe Standby boot hold: keeps a paired primary's apps stopped across
+  # a reboot until the role record has been read. Does nothing on a box
+  # that is not a paired primary.
+  log_step "installing the Vibe Standby boot-hold units"
+  if ! ( cd "$APPLIANCE_DIR" && /bin/bash infra/standby-boot-hold-install.sh ); then
+    log_warn "Vibe Standby boot-hold install failed; a replaced primary would start its apps at boot until the Standby service stops them" \
+      "fix:sudo bash /opt/vibe/appliance/infra/standby-boot-hold-install.sh"
+  fi
+
   if [[ "$CONFIG_COCKPIT" != "true" ]]; then
     log_info "skipping cockpit install (--no-cockpit)"
     return 0
@@ -965,6 +1119,11 @@ phase_infra() {
   # (without it, Cockpit's WebSocket upgrade is rejected after TLS
   # handshake completes — operator gets a blank page).
   export COCKPIT_HOST_IP="${_host_ip:-}"
+  # Cockpit's public hostname — cockpit.<domain> unless the operator set
+  # a HOST_TAG, INFRA_SUBDOMAIN_COCKPIT or a main host label of their own
+  # (<label>-cockpit). Empty outside domain mode.
+  COCKPIT_HOST="$(python3 "$APPLIANCE_DIR/lib/vibe_hosts.py" get cockpit-host 2>/dev/null || true)"
+  export COCKPIT_HOST
   if ! ( cd "$APPLIANCE_DIR" && /bin/bash infra/cockpit-install.sh ); then
     log_warn "cockpit install failed; continuing without it"
     return 0
@@ -973,7 +1132,7 @@ phase_infra() {
 }
 
 # --- Phase 7+ — install Claude Code on the host (opt-in) -------------
-# Phase 8.5 Workstream B. Adds Node 20 + @anthropic-ai/claude-code for
+# Phase 8.5 Workstream B. Adds Node 24 (LTS) + @anthropic-ai/claude-code for
 # operator-driven troubleshooting via SSH / Cockpit Terminal. Skipped
 # unless the operator passes --with-claude-code. Failure here is
 # non-fatal — the appliance core works without it.
@@ -1004,8 +1163,168 @@ phase_claude_code() {
 #
 # Failures here do NOT abort bootstrap — the core stack and console
 # admin URL still need to come up so the operator can investigate.
+# Re-enable apps side by side, one dependency level at a time (a promote:
+# the firm is down, and one app's health wait must not hold up the next).
+# Each app still runs in its own subshell with the same failure handling
+# as the one-at-a-time loop. Input: "<level> TAB <slug>" lines, level order.
+_enable_apps_by_level() {
+  # At most this many at once: every app starting together on a small box
+  # can push one past its health timeout, which marks it failed.
+  local lines="$1" lvl slug cur="" pids=() names=() max="${VIBE_PARALLEL_APPS_MAX:-3}"
+  _finish_oldest() {
+    if wait "${pids[0]}"; then
+      log_ok "app re-enabled" slug="${names[0]}"
+    else
+      _state_app_set "${names[0]}" status failed
+      log_warn "app re-enable failed; marked status=failed in state — see ${VIBE_LOG_DIR}/bootstrap.log" slug="${names[0]}"
+    fi
+    pids=("${pids[@]:1}"); names=("${names[@]:1}")
+  }
+  _finish_level() { while (( ${#pids[@]} )); do _finish_oldest; done; }
+  while IFS=$'\t' read -r lvl slug; do
+    [[ -n "$slug" ]] || continue
+    if [[ -n "$cur" && "$lvl" != "$cur" ]]; then _finish_level; fi
+    while (( ${#pids[@]} >= max )); do _finish_oldest; done
+    cur="$lvl"
+    ( enable_app "$slug" </dev/null ) &
+    pids+=("$!"); names+=("$slug")
+  done <<<"$lines"
+  _finish_level
+}
+
+# _retire_removed_apps
+#   An app listed in lib/retired-apps.txt whose manifest is gone, but which
+#   state.json still marks enabled, is marked disabled (enabled=false,
+#   status=stopped, retired=<note>), and its slug is dropped from
+#   CLOUDFLARE_TUNNEL_PUBLISH. Without this, every bootstrap, doctor run and
+#   Standby drill/promote keeps trying to run an app the appliance no longer
+#   ships, and a tunnel re-provision fails on the unknown slug. Its Vibe Auth
+#   registration is dropped later, once Vibe Auth is up
+#   (_retire_unregister_identity). Data, env file and database are kept.
+#   Idempotent: a second run finds nothing enabled to retire.
+#   Reverse: the self-update rollback command (lib/self-update.sh,
+#   rollback_cmd) re-enables every app carrying a "retired" note after the
+#   older release's bootstrap, since that older bootstrap does not have this
+#   step. And if a later release ships the app again, this step re-enables
+#   it (a "retired" note whose manifest exists again). Its tunnel publishing
+#   is not restored: tick it again in the Cloudflare Tunnel wizard.
+_retire_removed_apps() {
+  local list="${APPLIANCE_DIR}/lib/retired-apps.txt"
+  [[ -f "$list" && -f "$VIBE_STATE_FILE" ]] || return 0
+  local out
+  out="$(python3 - "$VIBE_STATE_FILE" "$list" "${APPLIANCE_DIR}/console/manifests" "${VIBE_ENV_APPLIANCE:-${VIBE_DIR:-/opt/vibe}/env/appliance.env}" <<'PYEOF'
+import json, sys, os, datetime, fcntl
+path, list_path, manifests_dir, appliance_env = sys.argv[1:5]
+def shipped(slug):
+    return os.path.exists(os.path.join(manifests_dir, slug + ".json"))
+notes = {}
+with open(list_path) as f:
+    for line in f:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split(None, 1)   # slug, then any whitespace, then the note
+        notes[parts[0]] = (parts[1].strip() if len(parts) > 1 else "") or "removed from the appliance"
+_lk = open(path + ".lock", "w")
+fcntl.flock(_lk.fileno(), fcntl.LOCK_EX)
+try:
+    with open(path) as f:
+        s = json.load(f)
+except ValueError as e:
+    print("state.json is MALFORMED (%s) - not retiring removed apps this run." % e, file=sys.stderr)
+    sys.exit(0)
+apps = s.get("apps") or {}
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+changed = False
+for slug, note in notes.items():
+    e = apps.get(slug)
+    if not isinstance(e, dict) or not e.get("enabled") or shipped(slug):
+        continue  # never retire an app that still has a manifest
+    e.update(enabled=False, status="stopped", retired=note, updatedAt=now)
+    print("retired\x1f" + slug)
+    changed = True
+# Rolled back to a release that ships it again: undo the retire.
+for slug, e in apps.items():
+    if isinstance(e, dict) and e.get("retired") and shipped(slug):
+        e.pop("retired", None)
+        e.update(enabled=True, status="stopped", updatedAt=now)
+        print("restored\x1f" + slug)
+        changed = True
+if changed:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+# The tunnel's publish list must not name an app that is gone.
+try:
+    with open(appliance_env) as f:
+        for line in f:
+            if line.startswith("CLOUDFLARE_TUNNEL_PUBLISH="):
+                cur = line.split("=", 1)[1].strip().strip("'\"")
+                items = [x.strip() for x in cur.split(",") if x.strip()]
+                keep = [x for x in items if not (x in notes and not shipped(x))]
+                if keep != items:
+                    print("publish\x1f" + ",".join(keep) + "\x1f" + ",".join(x for x in items if x not in keep))
+except OSError:
+    pass
+PYEOF
+)" || return 0
+  local kind slug rest
+  # Fields are split on the ASCII unit separator, not TAB: bash merges
+  # consecutive TABs (whitespace IFS), so an empty "keep" list would shift
+  # the removed slugs into `slug`. Same fix as lib/host-runner.sh.
+  while IFS=$'\x1f' read -r kind slug rest; do
+    case "$kind" in
+      retired)
+        RETIRED_SLUGS+=("$slug")
+        log_warn "app $slug is no longer part of the appliance — marked disabled and its containers removed; its data, settings and database are kept" \
+          slug="$slug" \
+          hint="Nothing was deleted: its data in ${VIBE_DIR:-/opt/vibe}/data/apps/${slug}, its settings in ${VIBE_DIR:-/opt/vibe}/env/${slug}.env and its database are kept. Export anything you need from them, or ask your support contact before removing them."
+        ;;
+      restored)
+        log_info "app $slug is shipped again (rollback?) — re-enabling it" slug="$slug"
+        ;;
+      publish)
+        # slug holds the new list here, rest the slugs taken out.
+        secrets_set_kv_appliance CLOUDFLARE_TUNNEL_PUBLISH "$slug" \
+          && log_warn "the Cloudflare Tunnel no longer publishes ${rest} (no longer part of the appliance)" \
+               hint="If no app is left to publish, the next tunnel re-provision stops and asks you to pick apps: Configuration → Network → Cloudflare Tunnel." \
+          || log_warn "could not take ${rest} out of CLOUDFLARE_TUNNEL_PUBLISH; edit ${VIBE_ENV_APPLIANCE:-/opt/vibe/env/appliance.env} by hand"
+        ;;
+    esac
+  done <<<"$out"
+}
+
+# _retire_unregister_identity
+#   Drops the Vibe Auth registration of every app retired this run. Runs
+#   after the re-enable, when Vibe Auth (if enabled) is up. Never fatal.
+_retire_unregister_identity() {
+  local slug
+  [[ -f "${APPLIANCE_DIR}/lib/identity.sh" ]] || return 0
+  for slug in "${RETIRED_SLUGS[@]}"; do
+    bash "${APPLIANCE_DIR}/lib/identity.sh" unregister "$slug" >/dev/null 2>&1 \
+      || log_warn "could not drop the Vibe Auth registration of retired app $slug; it is harmless, or remove it with: sudo vibe identity unregister $slug"
+  done
+}
+
 phase_apps() {
   log_set_phase "apps"
+
+  # A box in standby mode (Vibe Standby) holds a copy of the firm's data
+  # and must not run apps against it. Its state.json may still list apps
+  # as enabled (a former primary that rejoined), so skip the re-enable
+  # entirely rather than trusting that list. Promote clears the mode
+  # before it runs bootstrap.
+  if state_standby_mode; then
+    log_info "this box is a standby — apps are not re-enabled (promote from the Standby panel to make it live)"
+    return 0
+  fi
+
+  # Apps the appliance no longer ships (lib/retired-apps.txt) stop being
+  # "enabled" before the re-enable below, which would otherwise warn about
+  # their missing manifest on every run.
+  RETIRED_SLUGS=()
+  _retire_removed_apps
 
   # Re-enable apps the operator marked enabled. Skip ones with
   # status=failed: those failed before, would fail again on the same
@@ -1021,9 +1340,13 @@ phase_apps() {
   # tiebreak; a manifest cycle falls back to alphabetical rather than
   # hanging).
   local slugs
-  slugs="$(python3 - "$VIBE_STATE_FILE" "${APPLIANCE_DIR}/console/manifests" <<'PYEOF' || true
+  # A promote (VIBE_PARALLEL_APPS=1, set by the standby's place step) gets
+  # "<level> TAB <slug>" lines instead: apps on one level have no dependency
+  # on each other and are re-enabled side by side.
+  slugs="$(python3 - "$VIBE_STATE_FILE" "${APPLIANCE_DIR}/console/manifests" "${NAMING_CHANGED:-false}" "${VIBE_PARALLEL_APPS:-0}" <<'PYEOF' || true
 import json, os, sys
-state_path, manifests_dir = sys.argv[1:3]
+state_path, manifests_dir, naming_changed = sys.argv[1:4]
+with_levels = len(sys.argv) > 4 and sys.argv[4] == "1"
 try:
     with open(state_path) as f:
         s = json.load(f)
@@ -1034,7 +1357,12 @@ for slug, e in (s.get("apps", {}) or {}).items():
     if not e.get("enabled"):
         continue
     # Skip apps whose last attempt failed — operator decides when to retry.
-    if e.get("status") == "failed":
+    # EXCEPT when this run changed the hostname tag or apex ownership: a
+    # failed app is still enabled, so Caddy and the tunnel still serve it
+    # at the labels recorded in state, and only a re-enable re-renders
+    # those. Skipping it would leave the OLD names claimed — the very
+    # collision --host-tag was passed to end.
+    if e.get("status") == "failed" and naming_changed != "true":
         continue
     enabled.append(slug)
 # Units another orchestrator installs share the state.apps namespace
@@ -1087,19 +1415,36 @@ while remaining:
     if not progressed:
         emitted.extend(remaining)  # dependency cycle: alphabetical fallback
         break
+level = {}
 for slug in emitted:
-    print(slug)
+    # A dependency not yet placed (a cycle) puts this app one level after
+    # everything placed so far: such apps run one at a time, as before.
+    if all(d in level for d in deps[slug]):
+        level[slug] = 1 + max([level[d] for d in deps[slug]] or [-1])
+    else:
+        level[slug] = 1 + max(list(level.values()) or [-1])
+for slug in emitted:
+    print("%d\t%s" % (level[slug], slug) if with_levels else slug)
 PYEOF
 )"
 
   if [[ -z "$slugs" ]]; then
     log_info "no apps marked enabled — skipping app re-enable step"
+    # A just-retired app was the last one enabled: its containers still need
+    # the sweep that normally runs after the re-enable below.
+    if (( ${#RETIRED_SLUGS[@]} )); then
+      _retire_unregister_identity
+      prune_orphans || log_warn "orphan sweep failed; run: sudo vibe prune-orphans --dry-run"
+    fi
     return 0
   fi
 
   log_step "re-enabling apps from state.json"
 
   local slug
+  if [[ "${VIBE_PARALLEL_APPS:-0}" == "1" ]]; then
+    _enable_apps_by_level "$slugs"
+  else
   while IFS= read -r slug; do
     [[ -z "$slug" ]] && continue
     # Subshell isolation: `enable_app` calls `die` (which `exit 1`s the
@@ -1121,6 +1466,7 @@ PYEOF
       log_warn "app re-enable failed; marked status=failed in state — see ${VIBE_LOG_DIR}/bootstrap.log" slug="$slug"
     fi
   done <<<"$slugs"
+  fi
 
   # Every app is up: now the leftovers are knowable. Each per-app compose call
   # above saw the other apps as "orphan containers" (all apps share the project
@@ -1128,6 +1474,7 @@ PYEOF
   # project against core + EVERY enabled app, so what it removes is a real
   # leftover: a disabled app whose containers survived, or a service an update
   # renamed or dropped. Never fatal.
+  (( ${#RETIRED_SLUGS[@]} )) && _retire_unregister_identity
   log_step "removing orphan containers left by earlier installs"
   prune_orphans || log_warn "orphan sweep failed; run: sudo vibe prune-orphans --dry-run"
 }
@@ -1232,11 +1579,45 @@ _install_vibe_cli() {
   log_info "installed CLI shim" link="$link" target="$target"
 }
 
+# The text menu (`vibe menu`, lib/menu.sh): whiptail, and a login hook
+# that opens the menu at SSH login only when the operator turned that on
+# (flag file ${VIBE_DIR}/menu-at-login, toggled from the menu itself).
+# Idempotent: apt skips an installed package; the hook is rewritten.
+# Reverse: rm /etc/profile.d/vibe-menu.sh. Never fatal: the menu is a
+# convenience and every action in it has a `vibe` command.
+_install_text_menu() {
+  if ! command -v whiptail >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends whiptail >>"$VIBE_LOG_FILE" 2>&1 \
+      || log_warn "could not install whiptail; 'vibe menu' will not open. Fix: sudo apt-get install -y whiptail"
+  fi
+  [[ -d /etc/profile.d ]] || return 0
+  cat >/etc/profile.d/vibe-menu.sh <<EOF
+# Vibe Appliance: open the text menu at SSH login when an administrator
+# turned that on (vibe menu → Advanced). Interactive SSH sessions only, so
+# scp, rsync and scripted ssh commands never see it. Written by bootstrap.sh.
+if [ -n "\${SSH_TTY:-}" ] && [ -t 0 ] && [ -t 1 ] && [ -z "\${VIBE_MENU_SHOWN:-}" ] \\
+   && [ -f "${VIBE_DIR}/menu-at-login" ] && command -v vibe >/dev/null 2>&1; then
+  if [ "\$(id -u)" -eq 0 ] || id -nG 2>/dev/null | grep -qw -e sudo -e admin; then
+    export VIBE_MENU_SHOWN=1
+    vibe menu
+  fi
+fi
+EOF
+  chmod 644 /etc/profile.d/vibe-menu.sh
+}
+
 # Best-effort public-URL detection. Used only for the printed banner;
 # nothing in the appliance itself depends on the result.
 _resolve_server_url() {
   if [[ "$CONFIG_MODE" == "domain" && -n "$CONFIG_DOMAIN" ]]; then
-    printf 'https://%s.%s' "${CONFIG_TUNNEL_SUBDOMAIN:-vibe}" "$CONFIG_DOMAIN"
+    # The main host as lib/vibe_hosts.py resolves it (HOST_TAG applied).
+    local main_url=""
+    main_url="$(python3 "$APPLIANCE_DIR/lib/vibe_hosts.py" get main-url 2>/dev/null || true)"
+    if [[ -n "$main_url" ]]; then
+      printf '%s' "$main_url"
+    else
+      printf 'https://%s.%s' "${CONFIG_TUNNEL_SUBDOMAIN:-vibe}" "$CONFIG_DOMAIN"
+    fi
     return 0
   fi
 
@@ -1307,6 +1688,14 @@ main() {
     # shellcheck source=/dev/null
     . "${lib}/${f}"
   done
+  # Python helpers the sourced scripts call (not sourced themselves). A
+  # partial checkout without them fails deep inside phase_caddy with a
+  # hint about manifests and state.json — the wrong trail entirely.
+  for f in vibe_hosts.py cf_guard.py ghcr_access.py; do
+    if [[ ! -f "${lib}/${f}" ]]; then
+      _pre_die "missing ${lib}/${f}. Is this a complete clone of the Vibe-Appliance repo?"
+    fi
+  done
 
   # Set up log + state. Initialise both before phase 1 so even pre-flight
   # failures land in the JSONL log.
@@ -1331,6 +1720,7 @@ main() {
   # this every bootstrap run keeps the symlink fresh if APPLIANCE_DIR
   # ever moves, and it's cheap.
   _install_vibe_cli
+  _install_text_menu
 
   # A bare re-run inherits the persisted network identity. Every error
   # message in this repo says "re-run bootstrap"; if that re-run reset
@@ -1351,6 +1741,15 @@ main() {
     _prev="$(state_get_config_kv email)"
     [[ -n "$_prev" ]] && CONFIG_EMAIL="$_prev"
   fi
+  # A main host label that is being chosen or changed now also names the
+  # admin tools (<label>-cockpit ...; lib/vibe_hosts.py). An appliance
+  # that already had this label keeps the names it has, so re-running
+  # bootstrap with the same --tunnel-subdomain renames nothing.
+  local _label_changed="false"
+  if [[ "$CONFIG_TUNNEL_SUBDOMAIN_EXPLICIT" == "true" \
+        && "$(state_get_config_kv tunnel_subdomain)" != "$CONFIG_TUNNEL_SUBDOMAIN" ]]; then
+    _label_changed="true"
+  fi
   if [[ "$CONFIG_TUNNEL_SUBDOMAIN_EXPLICIT" != "true" ]]; then
     _prev="$(state_get_config_kv tunnel_subdomain)"
     [[ -n "$_prev" ]] && CONFIG_TUNNEL_SUBDOMAIN="$_prev"
@@ -1366,14 +1765,53 @@ main() {
   if [[ "$CONFIG_MODE" == "domain" && ( -z "$CONFIG_DOMAIN" || -z "$CONFIG_EMAIL" ) ]]; then
     die "mode is 'domain' but domain or ACME email is missing (from both flags and state.json)." "Re-run with the full identity: sudo bash bootstrap.sh --mode domain --domain YOUR.DOMAIN --email YOU@EXAMPLE.COM"
   fi
+  # DNS names are case-insensitive and every registrar API returns them
+  # lowercased; the resolver, the Cloudflare guards and the CNAME
+  # comparisons all expect one spelling.
+  CONFIG_DOMAIN="${CONFIG_DOMAIN,,}"
   if ! [[ "$CONFIG_TUNNEL_SUBDOMAIN" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
     die "effective tunnel subdomain '$CONFIG_TUNNEL_SUBDOMAIN' is not a valid DNS label." "Fix state.json's config.tunnel_subdomain, or pass --tunnel-subdomain."
+  fi
+
+  # Pre-flight the hostnames this run would produce, BEFORE anything is
+  # written: state.json below, and HOST_TAG / APEX_DOMAIN_OWNED in
+  # phase_secrets. A label that is malformed, reserved, too long once
+  # tagged, or shared by two hosts would otherwise be persisted first and
+  # rejected afterwards, leaving the bad value on disk for the next
+  # enable-app or settings save to render from. The candidate values are
+  # passed with --set; nothing on disk is touched until this passes.
+  local -a _naming_sets=(--set "mode=${CONFIG_MODE}" --set "tunnel_subdomain=${CONFIG_TUNNEL_SUBDOMAIN}")
+  if [[ "$CONFIG_HOST_TAG_EXPLICIT" == "true" ]]; then
+    _naming_sets+=(--set "HOST_TAG=${CONFIG_HOST_TAG}")
+  fi
+  if [[ -n "$CONFIG_APEX_OWNED" ]]; then
+    _naming_sets+=(--set "APEX_DOMAIN_OWNED=${CONFIG_APEX_OWNED}")
+  fi
+  local _naming_errors="" _naming_rc=0
+  _naming_errors="$(python3 "${APPLIANCE_DIR}/lib/vibe_hosts.py" validate "${_naming_sets[@]}" 2>&1)" || _naming_rc=$?
+  if (( _naming_rc == 1 )); then
+    die "the appliance's hostnames would not be valid:
+${_naming_errors}
+
+  Common causes: a --host-tag or --tunnel-subdomain that makes two hosts share a name, or a per-app Subdomain setting that collides with another host.
+  Diagnose: python3 ${APPLIANCE_DIR}/lib/vibe_hosts.py list caddy
+  Fix: change the setting named above (flags: --host-tag, --tunnel-subdomain; per-host labels: Configuration → Network, or /opt/vibe/env/appliance.env and /opt/vibe/env/<slug>.env)." \
+      "Then re-run: sudo bash ${APPLIANCE_DIR}/bootstrap.sh. Nothing has been changed."
+  elif (( _naming_rc != 0 )); then
+    # The checker itself could not run (exit 70 = internal error). That
+    # must not block an install: the Caddy renderer still refuses two site
+    # blocks for one hostname.
+    log_warn "could not pre-flight the hostnames (lib/vibe_hosts.py exited ${_naming_rc}); continuing" \
+      "diagnose:python3 ${APPLIANCE_DIR}/lib/vibe_hosts.py validate"
   fi
 
   # Persist user-supplied config so phase 2 (Phase 2 of build) can read it.
   state_set_config_kv mode               "$CONFIG_MODE"
   state_set_config_kv domain             "$CONFIG_DOMAIN"
   state_set_config_kv tunnel_subdomain   "$CONFIG_TUNNEL_SUBDOMAIN"
+  if [[ "$_label_changed" == "true" ]]; then
+    state_set_config_kv infra_follow_main_label "true"
+  fi
   state_set_config_kv email              "$CONFIG_EMAIL"
   # Only persist the Tailscale flag when the operator explicitly
   # passed --tailscale or --tailscale-authkey this run. A bare
@@ -1404,6 +1842,14 @@ main() {
   fi
 
   log_info "bootstrap starting" mode="$CONFIG_MODE" appliance_dir="$APPLIANCE_DIR"
+
+  # Put this appliance's own `tailscale serve` rule on the port that fits
+  # the mode BEFORE pre-flight looks at :443 (lib/tailscale-serve.sh).
+  # Older releases served on :443 in every mode, which in LAN and domain
+  # mode keeps Caddy from binding 0.0.0.0:443. Only our own rule (proxy to
+  # http://127.0.0.1:80) is moved; a failure is left for pre-flight to
+  # report with its fix.
+  ts_serve_converge "$CONFIG_MODE" || true
 
   phase_preflight
   phase_docker

@@ -45,6 +45,15 @@ services:
       # printed kit, but noisy). enable-app.sh chowns this to the image's
       # runtime uid (65532) like every other app data dir.
       - /opt/vibe/data/apps/vibe-backup/state:/var/lib/vibe-backup
+      # The local backup target (USB disk or NAS share), switched on and
+      # off from the Vibe Backup page — no compose override needed. Mount
+      # the disk on the host at /opt/vibe/data/apps/vibe-backup/local
+      # (ext4, or a filesystem mounted with uid=65532,gid=65532); with
+      # nothing mounted there, a local target would sit on the boot disk
+      # and the page warns about that. enable-app.sh creates the folder
+      # and gives it to the image's uid like the state folder. Vibe
+      # Standby does not copy data/apps/vibe-backup (standby/src/paths.ts).
+      - /opt/vibe/data/apps/vibe-backup/local:/var/lib/vibe-backup-local
       # Read-only view of the appliance tree for EXTRA_PATHS capture.
       # A directory mount, never a file mount: state.json is replaced
       # atomically (new inode) on every write, and a file bind-mount

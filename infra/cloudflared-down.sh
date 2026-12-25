@@ -78,16 +78,52 @@ CF_TUNNEL_API_TOKEN="$(_get_env_value CLOUDFLARE_TUNNEL_API_TOKEN)"
 CF_ACCOUNT_ID="$(_get_env_value CLOUDFLARE_ACCOUNT_ID)"
 CF_ZONE_ID="$(_get_env_value CLOUDFLARE_ZONE_ID)"
 CF_TUNNEL_NAME="$(_get_env_value CLOUDFLARE_TUNNEL_NAME)"
+# Same fallback cloudflared-up.sh uses. Only matters for the by-name
+# lookup in step 2; an appliance that has provisioned a tunnel finds it by
+# its recorded id.
 CF_TUNNEL_NAME="${CF_TUNNEL_NAME:-vibe-appliance}"
 
+# This appliance's tunnel id, recorded by cloudflared-up.sh in
+# state.config.cloudflare_tunnel_id (or, for installs provisioned before
+# that key existed, embedded in the connector token). Read NOW: step 5
+# strips the token. Teardown deletes THIS tunnel, never "whichever tunnel
+# has our name" — Cloudflare allows duplicate names, and a second
+# appliance in the account may be using the same one.
+# shellcheck source=/dev/null
+. "$APPLIANCE_DIR/lib/state.sh"
+CF_GUARD=(python3 "$APPLIANCE_DIR/lib/cf_guard.py")
+RECORDED_TUNNEL_ID="$(state_get_config_kv cloudflare_tunnel_id 2>/dev/null || true)"
+if [[ -z "$RECORDED_TUNNEL_ID" ]]; then
+  RECORDED_TUNNEL_ID="$("${CF_GUARD[@]}" token-tunnel-id "$VIBE_ENV_SHARED" 2>/dev/null || true)"
+fi
+TUNNEL_ALREADY_GONE=0
+
 CF_API="https://api.cloudflare.com/client/v4"
+
+# Step 2 could not confirm which tunnel is ours (API down, token broken).
+# Deleting anything at Cloudflare would then be a guess, so steps 3/4 are
+# skipped — but the connector is already gone (step 1), so steps 5/6 MUST
+# still run or Caddy stays in tunnel mode (tls internal, auto_https off)
+# with nothing behind it. The recorded tunnel id is kept so the next run
+# finds the tunnel by id. The script exits 1 at the end with this message.
+CF_SIDE_SKIPPED=0
+CF_SIDE_SKIPPED_MSG=""
+_cf_side_skipped() {
+  CF_SIDE_SKIPPED=1
+  CF_SIDE_SKIPPED_MSG="$1"
+  log_error "$1"
+}
+
 cf_api() {
   local method="$1" path="$2"
   # `|| true` so a transport failure yields an empty body for the
   # caller's own success check, rather than aborting under `set -e`
   # with no diagnosis — teardown must always reach step 5/6 so the
-  # local state gets cleaned up even when Cloudflare is unreachable.
-  curl -sS -X "$method" \
+  # local state gets cleaned up even when Cloudflare is unreachable
+  # (see _cf_side_skipped above for how a failed lookup gets there).
+  # Bounded, like cloudflared-up.sh: a stalled connection must not hang
+  # teardown (and the console's lock) forever.
+  curl -sS -X "$method" --connect-timeout 10 --max-time 60 \
     -H "Authorization: Bearer $CF_TUNNEL_API_TOKEN" \
     -H "Content-Type: application/json" \
     "$CF_API$path" || true
@@ -116,9 +152,49 @@ elif [[ -z "$CF_TUNNEL_API_TOKEN" || -z "$CF_ACCOUNT_ID" || -z "$CF_ZONE_ID" ]];
   exit 0
 fi
 
-# --- 2. Look up tunnel ID by name --------------------------------------
+# --- 2. Look up the tunnel: by recorded id, else by name ----------------
 
-if (( LOCAL_ONLY == 0 )); then
+TUNNEL_ID=""
+if (( LOCAL_ONLY == 0 )) && [[ -n "$RECORDED_TUNNEL_ID" ]]; then
+  log_step "looking up this appliance's tunnel by id" id="$RECORDED_TUNNEL_ID"
+  _own_resp="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$RECORDED_TUNNEL_ID")"
+  _own_state=""; _own_name=""
+  read -r _own_state _own_name <<<"$(printf '%s' "$_own_resp" | "${CF_GUARD[@]}" tunnel-state 2>/dev/null || echo unknown)" || true
+  case "$_own_state" in
+    live)
+      TUNNEL_ID="$RECORDED_TUNNEL_ID"
+      [[ -n "$_own_name" ]] && CF_TUNNEL_NAME="$_own_name"
+      log_info "tunnel found" id="$TUNNEL_ID" name="$CF_TUNNEL_NAME"
+      ;;
+    gone)
+      # Already deleted at Cloudflare: still remove the CNAMEs that
+      # point at it (they answer error 1016), skip the tunnel delete.
+      TUNNEL_ID="$RECORDED_TUNNEL_ID"
+      TUNNEL_ALREADY_GONE=1
+      log_info "this appliance's tunnel is already deleted at Cloudflare; cleaning up its DNS records" id="$TUNNEL_ID"
+      ;;
+    *)
+      _cf_side_skipped "could not confirm this appliance's tunnel ($RECORDED_TUNNEL_ID) at Cloudflare, so nothing on the Cloudflare side was verified or deleted. The connector container is stopped and the host side is cleaned up below; DNS records and the tunnel object remain, and the tunnel id stays recorded so the next Tear down (or re-provision) finds it.
+
+  Refusing to fall back to a lookup by name: it could delete another appliance's tunnel that happens to share it.
+
+  Common causes: expired/rotated API token, wrong CLOUDFLARE_ACCOUNT_ID, no network path to api.cloudflare.com.
+
+  Diagnose:
+    sudo grep '^CLOUDFLARE_' $VIBE_ENV_APPLIANCE
+    curl -sS -H 'Authorization: Bearer <token>' ${CF_API}/accounts/${CF_ACCOUNT_ID}/cfd_tunnel/${RECORDED_TUNNEL_ID}
+  Fix:
+    Restore a working token via Configuration → Network → Cloudflare
+    Tunnel → Rotate token, then click Tear down again (idempotent).
+    SSH equivalent: sudo bash $APPLIANCE_DIR/infra/cloudflared-down.sh
+  If the token is gone for good (account closed, token unrecoverable),
+  handle Cloudflare in the dashboard: delete the CNAMEs pointing at
+  ${RECORDED_TUNNEL_ID}.cfargotunnel.com, then the tunnel under Zero Trust → Networks → Tunnels."
+      ;;
+  esac
+fi
+
+if (( LOCAL_ONLY == 0 )) && [[ -z "$RECORDED_TUNNEL_ID" ]]; then
 log_step "looking up tunnel '$CF_TUNNEL_NAME'"
 search="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel?name=$CF_TUNNEL_NAME&is_deleted=false")"
 # Distinguish "API answered success with an empty result" (genuinely no
@@ -139,7 +215,8 @@ print(res[0].get('id', '') if res else '')
 " "$search" 2>/dev/null || echo LOOKUP_ERROR)"
 
 if [[ "$TUNNEL_ID" == "LOOKUP_ERROR" ]]; then
-  die "could not look up tunnel '$CF_TUNNEL_NAME' at Cloudflare — the API call failed or returned an error, so nothing on the Cloudflare side was verified or deleted. The connector container is stopped; DNS records and the tunnel object remain.
+  TUNNEL_ID=""
+  _cf_side_skipped "could not look up tunnel '$CF_TUNNEL_NAME' at Cloudflare — the API call failed or returned an error, so nothing on the Cloudflare side was verified or deleted. The connector container is stopped and the host side is cleaned up below; DNS records and the tunnel object remain.
 
   Common causes: expired/rotated API token, wrong CLOUDFLARE_ACCOUNT_ID, no network path to api.cloudflare.com.
 
@@ -151,16 +228,18 @@ if [[ "$TUNNEL_ID" == "LOOKUP_ERROR" ]]; then
     Tunnel → Rotate token, then click Tear down again (idempotent).
     SSH equivalent: sudo bash $APPLIANCE_DIR/infra/cloudflared-down.sh
   If the token is gone for good (account closed, token unrecoverable),
-  clean up only the host side and handle Cloudflare in the dashboard:
-    sudo bash $APPLIANCE_DIR/infra/cloudflared-down.sh --local-only"
+  handle Cloudflare in the dashboard: delete the CNAMEs pointing at
+  *.cfargotunnel.com for this appliance, then the tunnel under Zero Trust → Networks → Tunnels."
 fi
 
-if [[ -z "$TUNNEL_ID" ]]; then
+if (( CF_SIDE_SKIPPED == 1 )); then
+  :  # lookup failed: steps 3/4 are skipped, 5/6 below still run
+elif [[ -z "$TUNNEL_ID" ]]; then
   log_info "no tunnel named '$CF_TUNNEL_NAME' found at Cloudflare; nothing to delete on that side"
 else
   log_info "tunnel found" id="$TUNNEL_ID"
 fi
-fi  # LOCAL_ONLY == 0
+fi  # by-name fallback (no recorded tunnel id)
 
 # --- 3. Delete CNAMEs that point at this tunnel ------------------------
 
@@ -278,7 +357,7 @@ fi
 
 # --- 4. Delete the tunnel object --------------------------------------
 
-if [[ -n "$TUNNEL_ID" ]]; then
+if [[ -n "$TUNNEL_ID" ]] && (( TUNNEL_ALREADY_GONE == 0 )); then
   log_step "deleting tunnel object"
   # Cloudflare requires the tunnel to be fully cleaned (no active
   # connections) before delete; the connector container is gone by
@@ -316,6 +395,19 @@ if [[ -f "$VIBE_ENV_SHARED" ]] && grep -q '^TUNNEL_TOKEN=' "$VIBE_ENV_SHARED"; t
   fi
 fi
 
+# --- 5b. Forget the recorded tunnel id ---------------------------------
+# The token is gone, so is the tunnel (or, with --local-only, the operator
+# is cleaning Cloudflare up by hand). The next cloudflared-up.sh starts
+# from a clean slate instead of insisting on a tunnel that no longer
+# exists. Empty value deletes the key. NOT when the Cloudflare side was
+# skipped: the tunnel is still there, and its id is the only thing that
+# lets the next Tear down delete it (or the next provision reuse it).
+if (( CF_SIDE_SKIPPED == 0 )); then
+  state_set_config_kv cloudflare_tunnel_id "" \
+    || log_warn "could not clear config.cloudflare_tunnel_id in $VIBE_STATE_FILE" \
+         "fix:remove the cloudflare_tunnel_id line from $VIBE_STATE_FILE (config section) as root"
+fi
+
 # --- 6. Clear CLOUDFLARE_TUNNEL_ENABLED + reload Caddy ---------------
 # render-caddyfile.sh switches every site block to `tls internal`
 # and disables auto_https when CLOUDFLARE_TUNNEL_ENABLED=true. Once
@@ -344,6 +436,12 @@ else
   log_warn "Caddyfile re-render or reload failed; Caddy may still be in tunnel-mode config" \
     "diagnose:sudo docker logs vibe-caddy --tail 30" \
     "fix:sudo bash $APPLIANCE_DIR/bootstrap.sh    # idempotent re-render path"
+fi
+
+if (( CF_SIDE_SKIPPED == 1 )); then
+  # Host side is clean; Cloudflare side is not. Exit non-zero so the
+  # console's Tear down button reports it, with the full message last.
+  die "the host side is torn down (connector removed, token stripped, Caddy back to direct mode), but the Cloudflare side was NOT: $CF_SIDE_SKIPPED_MSG"
 fi
 
 log_ok "Cloudflare Tunnel torn down. Re-run infra/cloudflared-up.sh to bring it back up."

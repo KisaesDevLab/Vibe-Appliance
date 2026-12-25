@@ -53,6 +53,10 @@ VIBE_DISK_HISTORY="${VIBE_DISK_HISTORY:-${VIBE_DIR}/data/.disk-history}"
 . "${APPLIANCE_DIR}/lib/preflight.sh"
 # shellcheck source=/dev/null
 . "${APPLIANCE_DIR}/lib/health-probe.sh"
+# shellcheck source=/dev/null
+. "${APPLIANCE_DIR}/lib/identity-check.sh"
+# shellcheck source=/dev/null
+. "${APPLIANCE_DIR}/lib/tailscale-serve.sh"
 log_init
 
 DOCTOR_JSON=0
@@ -272,11 +276,133 @@ check_host_outbound() {
   code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 https://ghcr.io/ 2>/dev/null)"
   [[ -z "$code" ]] && code="000"
   if [[ "$code" == "000" ]]; then
+    GHCR_REACHABLE=0
     _check_fail "ghcr.io is unreachable" \
       "Diagnose: curl -v https://ghcr.io 2>&1 | head
 Fix:      open egress 443 in your cloud firewall"
   else
+    GHCR_REACHABLE=1
     _check_pass "ghcr.io reachable (HTTP $code)"
+  fi
+}
+# Set by check_host_outbound; check_github_access skips its sweep when 0
+# (every probe would only re-time-out against the same dead route).
+GHCR_REACHABLE=1
+
+# Private app images: is the saved GitHub token accepted, and can every
+# ENABLED app's images be pulled? lib/ghcr_access.py does the checking;
+# the token is read from the Docker config file and never printed.
+check_github_access() {
+  _check_begin "GitHub access (app images)"
+  # No route to GHCR: every probe would time out (10 s each, 8 at a time)
+  # to re-learn what the Outbound HTTPS check just reported.
+  if (( GHCR_REACHABLE == 0 )); then
+    _check_warn "skipped: ghcr.io is unreachable (see Outbound HTTPS above); image access cannot be verified" \
+      "Fix:      restore outbound HTTPS, then re-run: sudo vibe doctor"
+    return
+  fi
+  # The token file is root-only (0600 in a 0700 dir). Unreadable here, the
+  # checker would report 'no token saved' and FAIL every private app.
+  local cfg="${VIBE_DIR}/docker/config.json"
+  if [[ -e "$cfg" && ! -r "$cfg" ]]; then
+    _check_warn "a GitHub token is saved but not readable by this user; run doctor as root to check it" \
+      "Fix:      sudo vibe doctor"
+    return
+  fi
+  # Only the ENABLED apps' images: a disabled app's private image is not
+  # a problem today, and probing it is the dominant cost on a slow link.
+  local enabled_refs
+  enabled_refs="$(python3 - "$VIBE_STATE_FILE" "${APPLIANCE_DIR}/console/manifests" <<'PYEOF' 2>/dev/null || true
+import json, os, sys
+try:
+    apps = (json.load(open(sys.argv[1])).get("apps") or {})
+except Exception:
+    apps = {}
+refs = set()
+for slug, e in apps.items():
+    if not (e or {}).get("enabled"):
+        continue
+    try:
+        m = json.load(open(os.path.join(sys.argv[2], slug + ".json")))
+    except Exception:
+        continue
+    if m.get("runtime", "appliance") != "appliance":
+        continue
+    i = m.get("image") or {}
+    for r in [i.get("server"), i.get("client")] + [(x or {}).get("image") for x in (i.get("extras") or []) if isinstance(x, dict)]:
+        if isinstance(r, str) and r.startswith("ghcr.io/"):
+            refs.add(r)
+print(",".join(sorted(refs)))
+PYEOF
+)"
+  local -a _only=()
+  [[ -n "$enabled_refs" ]] && _only=(--only "$enabled_refs")
+  local -a _timeout=()
+  command -v timeout >/dev/null 2>&1 && _timeout=(timeout 120)
+  local report
+  report="$("${_timeout[@]}" python3 "${APPLIANCE_DIR}/lib/ghcr_access.py" check \
+      --manifests "${APPLIANCE_DIR}/console/manifests" \
+      --docker-config "${VIBE_DIR}/docker" "${_only[@]}" 2>/dev/null)" || report=""
+  if [[ -z "$report" ]]; then
+    _check_warn "could not check image access" \
+      "Diagnose: python3 ${APPLIANCE_DIR}/lib/ghcr_access.py check"
+    return
+  fi
+  local verdict
+  verdict="$(python3 - "$report" "$VIBE_STATE_FILE" "${APPLIANCE_DIR}/console/manifests" <<'PYEOF'
+import json, os, sys
+report = json.loads(sys.argv[1])
+try:
+    apps = (json.load(open(sys.argv[2])).get("apps") or {})
+except Exception:
+    apps = {}
+cred = (report.get("credential") or {}).get("status")
+images = report.get("images") or {}
+blocked, unknown = [], []
+for slug, e in apps.items():
+    if not (e or {}).get("enabled"):
+        continue
+    try:
+        m = json.load(open(os.path.join(sys.argv[3], slug + ".json")))
+    except Exception:
+        continue
+    i = m.get("image") or {}
+    refs = [i.get("server"), i.get("client")] + [(x or {}).get("image") for x in (i.get("extras") or []) if isinstance(x, dict)]
+    states = [images[r].get("access") for r in refs if r in images]
+    if any(s in ("needs-token", "no-access") for s in states):
+        blocked.append(slug)
+    elif any(s == "unknown" for s in states):
+        unknown.append(slug)
+private = sum(1 for v in images.values() if v.get("access") == "private-ok")
+print("%s|%s|%d|%s" % (cred, ",".join(sorted(set(blocked))), private, ",".join(sorted(set(unknown)))))
+PYEOF
+)" || verdict="unknown||0|"
+  local cred blocked private unknown
+  IFS='|' read -r cred blocked private unknown <<<"$verdict"
+  local fix="Fix:      Configuration → System → GitHub access (Save & verify, or Test)"
+  if [[ "$cred" == "rejected" ]]; then
+    _check_fail "GitHub rejects the saved token (revoked or expired)${blocked:+ — affects: ${blocked}}" \
+      "Running apps keep running; installs and updates of private apps will fail.
+${fix}"
+  elif [[ "$cred" == "missing-scope" ]]; then
+    _check_fail "the saved GitHub token cannot read packages (needs read:packages)" "$fix"
+  elif [[ -n "$blocked" ]]; then
+    _check_fail "enabled app(s) whose images cannot be pulled: ${blocked}" \
+      "Their next update will fail; the running versions are unaffected.
+${fix}"
+  elif [[ -n "$unknown" ]]; then
+    # GHCR answered oddly or not at all for these: nothing was verified,
+    # so this is not a pass.
+    _check_warn "could not verify image access for enabled app(s): ${unknown}" \
+      "Diagnose: python3 ${APPLIANCE_DIR}/lib/ghcr_access.py check --only ${enabled_refs}
+Fix:      retry in a minute (GHCR outage or rate limit), or check outbound HTTPS"
+  elif [[ "$cred" == "not-set" ]]; then
+    _check_pass "no GitHub token saved; every enabled app's images are public"
+  elif [[ "$cred" == "ok" ]]; then
+    _check_pass "GitHub token works (${private} private image(s) pullable)"
+  else
+    _check_warn "could not reach GitHub to check the saved token" \
+      "Diagnose: python3 ${APPLIANCE_DIR}/lib/ghcr_access.py check"
   fi
 }
 
@@ -287,7 +413,7 @@ check_core_container() {
   s="$(_container_state "$name")"
   if [[ -z "$s" ]]; then
     _check_fail "$name not found" \
-      "Diagnose: docker ps -a --filter name=^${name}\$
+      "Diagnose: sudo docker ps -a --filter name=^${name}\$
 Fix:      cd /opt/vibe/appliance && sudo docker compose up -d"
     return
   fi
@@ -295,7 +421,7 @@ Fix:      cd /opt/vibe/appliance && sudo docker compose up -d"
     running/healthy)        _check_pass "running, healthy" ;;
     running/starting)       _check_warn "running, healthcheck still starting up" ;;
     running/unhealthy)      _check_fail "running but UNHEALTHY" \
-                              "Diagnose: docker logs $name --tail 50" ;;
+                              "Diagnose: sudo docker logs $name --tail 50" ;;
     running)                _check_pass "running (no healthcheck declared)" ;;
     exited*|dead*|created*) _check_fail "container is $s" \
                               "Fix: cd /opt/vibe/appliance && sudo docker compose up -d $name" ;;
@@ -309,7 +435,7 @@ check_postgres_connectivity() {
     _check_pass "pg_isready returns ready"
   else
     _check_fail "pg_isready failed" \
-      "Diagnose: docker exec vibe-postgres pg_isready -U postgres; docker logs vibe-postgres --tail 40
+      "Diagnose: sudo docker exec vibe-postgres pg_isready -U postgres; sudo docker logs vibe-postgres --tail 40
 Fix:      sudo docker compose -f /opt/vibe/appliance/docker-compose.yml restart postgres"
   fi
 }
@@ -382,7 +508,7 @@ check_redis_connectivity() {
     _check_pass "redis-cli ping returns PONG"
   else
     _check_fail "redis ping failed" \
-      "Diagnose: docker logs vibe-redis --tail 40
+      "Diagnose: sudo docker logs vibe-redis --tail 40
 Fix:      sudo docker compose -f /opt/vibe/appliance/docker-compose.yml restart redis"
   fi
 }
@@ -424,12 +550,33 @@ check_console_health() {
     _check_pass "200 via Caddy ($target)"
   elif [[ "$code" == "000" ]]; then
     _check_fail "Caddy didn't answer on :80 ($target)" \
-      "Diagnose: docker ps --filter name=^vibe-caddy\$
+      "Diagnose: sudo docker ps --filter name=^vibe-caddy\$
 Fix:      sudo docker compose -f /opt/vibe/appliance/docker-compose.yml restart caddy"
   else
     _check_fail "Caddy returned HTTP $code (expected 200) for $target" \
-      "Diagnose: docker logs vibe-console --tail 40"
+      "Diagnose: sudo docker logs vibe-console --tail 40"
   fi
+}
+
+# The identity provider as other products reach it: Caddy routes /auth/
+# (Authentik) and /vibe-auth/ (the broker), and both answer
+# (lib/identity-check.sh). Vibe Sentinel's install fails without them.
+check_identity_routes() {
+  local manifest
+  while IFS= read -r manifest; do
+    [[ -n "$manifest" ]] || continue
+    local slug; slug="$(basename "$manifest" .json)"
+    grep -qx "$slug" <<<"$(_enabled_slugs)" || continue
+    _check_begin "Identity routes · $slug"
+    local problems
+    problems="$(identity_routes_problems "$manifest" "${VIBE_CADDYFILE:-/opt/vibe/data/caddy/Caddyfile}")"
+    if [[ -z "$problems" ]]; then
+      _check_pass "/auth/ and /vibe-auth/ are routed and answer"
+    else
+      _check_fail "$(paste -sd ';' <<<"$problems")" "Diagnose: sudo grep -n 'auth' /opt/vibe/data/caddy/Caddyfile; sudo docker logs --tail 40 ${slug}
+Fix:      sudo bash /opt/vibe/appliance/bootstrap.sh (re-renders Caddy); if the broker is down, Disable then Enable ${slug} in the Apps tab"
+    fi
+  done < <(identity_provider_manifests "${APPLIANCE_DIR}/console/manifests")
 }
 
 check_app_health() {
@@ -484,7 +631,7 @@ Fix:      that installer owns this module; its output names the failing service"
     _check_pass "$upstream$health responds 200"
   elif [[ -z "$code" ]]; then
     _check_warn "probe unavailable — vibe-console is not running, so $upstream$health cannot be checked from here" \
-      "Diagnose: docker ps --filter name=^vibe-console\$"
+      "Diagnose: sudo docker ps --filter name=^vibe-console\$"
   else
     # `docker compose ... logs` walks every container declared in the
     # overlay, so it works for every app topology (single-container,
@@ -493,8 +640,8 @@ Fix:      that installer owns this module; its output names the failing service"
     # vibe-tax-research-api, vibe-glm-ocr (single), and vibe-tx-converter
     # (single).
     _check_fail "$upstream$health returned HTTP ${code:-000} (expected 200)" \
-      "Diagnose: docker compose -f /opt/vibe/appliance/docker-compose.yml -f /opt/vibe/appliance/apps/${slug}.yml logs --tail 40
-          (if vibe-console itself is down, this probe cannot run: docker ps --filter name=^vibe-console\$)
+      "Diagnose: sudo docker compose -f /opt/vibe/appliance/docker-compose.yml -f /opt/vibe/appliance/apps/${slug}.yml logs --tail 40
+          (if vibe-console itself is down, this probe cannot run: sudo docker ps --filter name=^vibe-console\$)
 Fix:      restart the app via the admin Apps tab (Disable, then Enable)"
   fi
 
@@ -521,67 +668,19 @@ Fix:      restart the app via the admin Apps tab (Disable, then Enable)"
       # Empty means the probe itself couldn't run (vibe-console down) —
       # a very different situation from the app answering 000.
       _check_warn "probe unavailable — vibe-console is not running, so $x_upstream$x_path cannot be checked from here" \
-        "Diagnose: docker ps --filter name=^vibe-console\$"
+        "Diagnose: sudo docker ps --filter name=^vibe-console\$"
     elif [[ "$x_kind" == "advisory" ]]; then
       # The app runs degraded without an advisory tier: worth a warning,
       # not a red doctor run.
       _check_warn "$x_upstream$x_path returned HTTP ${x_code} (expected 200); $slug runs without this tier until it recovers" \
-        "Diagnose: docker logs --tail 40 ${x_upstream%:*}
+        "Diagnose: sudo docker logs --tail 40 ${x_upstream%:*}
 Fix:      restart the app via the admin Apps tab (Disable, then Enable)"
     else
       _check_fail "$x_upstream$x_path returned HTTP ${x_code} (expected 200)" \
-        "Diagnose: docker logs --tail 40 ${x_upstream%:*}
+        "Diagnose: sudo docker logs --tail 40 ${x_upstream%:*}
 Fix:      restart the app via the admin Apps tab (Disable, then Enable)"
     fi
   done <<< "$extra"
-}
-
-# Read a key from /opt/vibe/env/appliance.env. Empty when the file or
-# key is absent. Used to learn DOMAIN_ROUTING_MODE, which decides which
-# public hostnames actually exist — see the domain-mode block in main.
-_appliance_env_get() {
-  local key="$1" file="${VIBE_DIR}/env/appliance.env"
-  [[ -r "$file" ]] || return 0
-  awk -F= -v k="$key" '
-    $0 ~ /^[[:space:]]*#/ { next }
-    NF < 2 { next }
-    $1 == k { sub(/^[^=]+=/, "", $0); print $0; exit }
-  ' "$file"
-}
-
-# Extra public hostnames from an app's manifest `subdomains[]`: entries
-# that aren't the primary and aren't `internal: true`. These get their
-# own Caddy vhost + tunnel CNAME in BOTH routing modes. Mirrors the
-# gates in lib/render-caddyfile.sh::render_extra_subdomain_vhosts and
-# infra/cloudflared-up.sh. One bare label per line.
-_extra_public_subdomains() {
-  local manifest="$1"
-  [[ -f "$manifest" ]] || return 0
-  python3 - "$manifest" <<'PYEOF' 2>/dev/null
-import json, sys
-try:
-    m = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-subs = m.get("subdomains") or []
-# `userFacing: false` blocks EVERY secondary subdomain, unconditionally.
-# render_extra_subdomain_vhosts emits no vhost for such an app, and
-# cloudflared-up.sh creates no CNAME, so checking DNS + cert for those
-# hostnames would report two hard failures per app for hosts that are
-# not supposed to exist. The gate here previously read
-# `userFacing is False and not subs`, which only skipped an app that
-# declared no subdomains at all.
-if m.get("userFacing") is False:
-    sys.exit(0)
-primary = m.get("subdomain", "")
-for s in subs:
-    name = s.get("name")
-    if not name or name == primary:
-        continue
-    if s.get("internal") is True:
-        continue
-    print(name)
-PYEOF
 }
 
 check_dns_host() {
@@ -612,7 +711,7 @@ check_cert_expiry() {
   if [[ -z "$end_date" ]]; then
     _check_fail "could not retrieve TLS cert for $host" \
       "Diagnose: openssl s_client -connect ${host}:443 -servername ${host} </dev/null
-Fix:      check Caddy logs (docker logs vibe-caddy) for ACME failures"
+Fix:      check Caddy logs (sudo docker logs vibe-caddy) for ACME failures"
     return
   fi
   local end_epoch now_epoch
@@ -625,10 +724,10 @@ Fix:      check Caddy logs (docker logs vibe-caddy) for ACME failures"
   days_left=$(( (end_epoch - now_epoch) / 86400 ))
   if (( days_left <= 3 )); then
     _check_fail "cert expires in $days_left day(s)" \
-      "Fix: docker exec vibe-caddy caddy reload --config /etc/caddy/Caddyfile  # forces reissue"
+      "Fix: sudo docker exec vibe-caddy caddy reload --config /etc/caddy/Caddyfile  # forces reissue"
   elif (( days_left <= 14 )); then
     _check_warn "cert expires in $days_left days — Caddy auto-renews at 30 days" \
-      "If renewal isn't happening, check 'docker logs vibe-caddy' for ACME errors."
+      "If renewal isn't happening, check 'sudo docker logs vibe-caddy' for ACME errors."
   else
     _check_pass "cert valid for $days_left more days"
   fi
@@ -670,11 +769,20 @@ print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || echo 
 check_tailscale_serve() {
   _check_begin "Tailscale serve config"
   command -v tailscale >/dev/null 2>&1 || { _check_warn "tailscale not installed; skipping"; return; }
-  if tailscale serve status 2>/dev/null | grep -q '127.0.0.1:80'; then
-    _check_pass "tailscale serve → 127.0.0.1:80 configured"
-  else
+  # Port by mode (lib/tailscale-serve.sh): 443 in tailscale mode, 8443
+  # otherwise — in LAN/domain mode Caddy needs 0.0.0.0:443 itself.
+  local want ports
+  want="$(ts_serve_port_for_mode "$(_state_get config.mode)")"
+  ports="$(ts_serve_caddy_ports | tr '\n' ' ')"
+  ports="${ports% }"
+  if [[ -z "$ports" ]]; then
     _check_fail "no tailscale serve route to local Caddy" \
-      "Fix: sudo tailscale serve --bg --https=443 http://127.0.0.1:80"
+      "Fix: sudo tailscale serve --bg --https=${want} http://127.0.0.1:80"
+  elif [[ "$ports" != "$want" ]]; then
+    _check_fail "tailscale serve fronts Caddy on port(s) ${ports}; this mode needs ${want} only" \
+      "Fix: sudo bash ${APPLIANCE_DIR}/bootstrap.sh (it moves the rule). By hand: sudo tailscale serve --bg --https=${want} http://127.0.0.1:80, then sudo tailscale serve --https=<old-port> off"
+  else
+    _check_pass "tailscale serve :${want} → 127.0.0.1:80 configured"
   fi
 }
 
@@ -749,6 +857,39 @@ check_system_updates() {
     *)
       _check_warn "unexpected status: $s" ;;
   esac
+}
+
+check_standby_boot_hold() {
+  _check_begin "Vibe Standby boot hold"
+  # Keeps a paired primary's apps stopped across a reboot until the role
+  # record has been read (infra/standby-boot-hold-install.sh). Does
+  # nothing on a box that is not paired, so a missing unit only matters
+  # once Standby is in use.
+  if state_in_container; then
+    case "$(state_get_host_service standby-boot-hold status)" in
+      active)   _check_pass "armed (per state.host_services)" ;;
+      inactive) _check_warn "not armed — a primary replaced while it was off would start its apps at boot until the Standby service stops them" \
+                  "Fix: sudo bash /opt/vibe/appliance/infra/standby-boot-hold-install.sh" ;;
+      *)        _check_warn "no host_services entry — this install predates the boot hold; re-run bootstrap" \
+                  "Fix: sudo bash /opt/vibe/appliance/infra/standby-boot-hold-install.sh" ;;
+    esac
+    return
+  fi
+  if systemctl is-enabled vibe-standby-boot-hold.service >/dev/null 2>&1 \
+     && systemctl is-active vibe-standby-boot-release.timer >/dev/null 2>&1; then
+    _check_pass "vibe-standby-boot-hold.service enabled, safety timer active"
+  else
+    _check_warn "the boot-hold units are not enabled — a primary replaced while it was off would start its apps at boot until the Standby service stops them" \
+      "Fix: sudo bash /opt/vibe/appliance/infra/standby-boot-hold-install.sh"
+  fi
+  if grep -q '"decision": *"held"' "${VIBE_DIR}/standby/boot-held.json" 2>/dev/null; then
+    _check_warn "this box is held: the other box was promoted while this one was off, so its apps stay stopped until an admin decides" \
+      "Open Standby in the console and choose Rejoin as standby, or Start anyway"
+  elif [[ -f "${VIBE_DIR}/standby/boot-held.json" ]]; then
+    _check_warn "apps are being held since boot (${VIBE_DIR}/standby/boot-held.json exists). The Standby service releases them after the role check, the host after 10 minutes." \
+      "Diagnose: sudo docker logs vibe-standby --tail 50; cat ${VIBE_DIR}/standby/boot-held.json" \
+      "Fix (starts everything): sudo bash /opt/vibe/appliance/bootstrap.sh"
+  fi
 }
 
 check_host_runner() {
@@ -984,6 +1125,65 @@ Then:     sudo vibe disable <slug> && sudo vibe enable <slug>   (re-render env)
 Note:     apps already running keep the weakened cookie until re-enabled."
 }
 
+# "Require Vibe Auth for the client portal" (LANDING_REQUIRE_VIBE_AUTH).
+# The property that matters: while the setting is on, an anonymous visitor
+# must NOT get the portal. So beyond the broker's view (lib/identity.sh
+# portal-gate status) this asks Caddy for / without a session and fails on
+# a 200. A 302 to sign-in is the healthy answer; a 503 from the console
+# means closed-but-broken, which the status problems explain.
+check_landing_gate() {
+  _check_begin "Client portal sign-in (Vibe Auth)"
+  local env="${VIBE_DIR}/env/appliance.env" required
+  required="$(sed -n 's/^LANDING_REQUIRE_VIBE_AUTH=//p' "$env" 2>/dev/null | tail -n1 | tr -d "\"' \r" | tr 'A-Z' 'a-z')"
+  if [[ "$required" != "true" ]]; then
+    _check_pass "not required: the client portal at / is open (Settings → Landing page)"
+    return
+  fi
+
+  local js state problems base
+  js="$(bash "${APPLIANCE_DIR}/lib/identity.sh" portal-gate status 2>/dev/null | tail -n1)"
+  state="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("state",""))' "$js" 2>/dev/null || true)"
+  problems="$(python3 -c 'import json,sys; print("\n".join(json.loads(sys.argv[1]).get("problems") or []))' "$js" 2>/dev/null || true)"
+  base="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("expectedBaseUrl") or "")' "$js" 2>/dev/null || true)"
+  if [[ -z "$state" ]]; then
+    _check_warn "required, but the sign-in gate's status could not be read" \
+      "Diagnose: sudo vibe identity portal-gate status"
+    return
+  fi
+
+  # Anonymous GET / through Caddy, addressed to the portal's own host.
+  local code="" target port host
+  if [[ -n "$base" ]]; then
+    host="${base#*://}"; host="${host%%/*}"
+    case "$base" in https://*) port=443 ;; *) port=80 ;; esac
+    if state_in_container 2>/dev/null; then target="vibe-caddy"; else target="127.0.0.1"; fi
+    code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 \
+      --connect-to "${host}:${port}:${target}:${port}" "${base}/" 2>/dev/null || true)"
+  fi
+  if [[ "$code" == "200" ]]; then
+    _check_fail "the client portal requires Vibe Auth, but ${base}/ is served WITHOUT sign-in" \
+      "Common causes: the Caddyfile was not re-rendered after the setting changed.
+Diagnose: grep -n landing_gated ${VIBE_DIR}/data/caddy/Caddyfile ; sudo vibe identity portal-gate status
+Fix:      sudo bash ${APPLIANCE_DIR}/bootstrap.sh   (re-renders and reloads Caddy)"
+    return
+  fi
+
+  if [[ "$state" != "on" ]]; then
+    _check_fail "the client portal requires Vibe Auth but nobody can sign in: the portal is closed" \
+      "${problems:-unknown cause}
+Diagnose: sudo vibe identity portal-gate status
+Fix:      the line above, or turn 'Require Vibe Auth for the client portal' off in Settings → Landing page to reopen it"
+    return
+  fi
+  case "$code" in
+    30[1278]) _check_pass "the client portal requires Vibe Auth: ${base}/ sends anonymous visitors to sign in" ;;
+    "")       _check_warn "the gate is registered, but ${base:-the portal}/ could not be probed through Caddy" \
+                "Diagnose: curl -skI ${base:-https://<host>}/   (expect a 302 to /auth/…)" ;;
+    *)        _check_warn "the gate is registered, but an anonymous ${base}/ answered HTTP ${code} instead of a redirect to sign-in" \
+                "Diagnose: curl -skI ${base}/ ; sudo docker logs vibe-auth-authentik-server --tail 50" ;;
+  esac
+}
+
 check_settings_audit_db() {
   _check_begin "Settings audit DB"
   local db="${VIBE_DIR}/data/console/console.sqlite"
@@ -1023,7 +1223,7 @@ check_emergency_proxy() {
     running/none|running/starting) _check_pass "vibe-emergency-proxy running" ;;
     running/unhealthy)
       _check_fail "vibe-emergency-proxy is UNHEALTHY" \
-        "Diagnose: docker logs vibe-emergency-proxy --tail 50; docker exec vibe-emergency-proxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg" ;;
+        "Diagnose: sudo docker logs vibe-emergency-proxy --tail 50; sudo docker exec vibe-emergency-proxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg" ;;
     missing|exited*|created*|dead*)
       _check_warn "vibe-emergency-proxy is $s" \
         "Fix: cd /opt/vibe/appliance && sudo docker compose up -d emergency-proxy" ;;
@@ -1057,7 +1257,7 @@ check_ufw_rules() {
   # Host path — direct ufw probes work.
   if ! command -v ufw >/dev/null 2>&1; then
     _check_warn "ufw not installed; emergency ports are not firewalled" \
-      "Fix: sudo apt-get install -y ufw && sudo ufw enable && sudo bash /opt/vibe/appliance/lib/ufw-rules.sh"
+      "Fix: sudo bash /opt/vibe/appliance/lib/ufw-rules.sh --enable   (installs ufw, allows SSH first, then turns it on)"
     return
   fi
   # Anchored match: "Status: active" only — `grep -q active` would
@@ -1067,7 +1267,7 @@ check_ufw_rules() {
   ufw_status="$(ufw status 2>/dev/null | awk '/^Status:/ {print $2; exit}')"
   if [[ "$ufw_status" != "active" ]]; then
     _check_warn "ufw is installed but inactive (status: ${ufw_status:-unknown})" \
-      "Fix: sudo ufw enable && sudo bash /opt/vibe/appliance/lib/ufw-rules.sh"
+      "Fix: sudo bash /opt/vibe/appliance/lib/ufw-rules.sh --enable   (allows SSH first, then turns it on)"
     return
   fi
   if ufw status 2>/dev/null | grep -q '5171:5198'; then
@@ -1108,6 +1308,7 @@ check_host_os
 check_host_disk
 check_host_dns
 check_host_outbound
+check_github_access
 
 check_core_container vibe-caddy    "Caddy"
 check_core_container vibe-postgres "Postgres"
@@ -1125,8 +1326,10 @@ check_emergency_proxy           # Workstream D
 check_ufw_rules                 # Workstream D
 check_system_updates            # host OS update picture (attestation)
 check_host_runner               # console → host bridge for Sentinel actions
+check_standby_boot_hold         # paired primary held at boot until the role check
 check_settings_audit_db         # Workstream C
 check_cookie_policy             # security-gate drift
+check_landing_gate              # client portal requires Vibe Auth (when on)
 check_claude_code               # Workstream B
 
 # Mode-specific checks. We read state.config to know which mode this
@@ -1148,82 +1351,48 @@ while IFS= read -r slug; do
   [[ -z "$slug" ]] && continue
   check_app_health "$slug"
 done < <(_enabled_slugs)
+check_identity_routes
 
 # --- domain-mode public hostname checks -------------------------------
 #
-# WHICH hostnames actually exist depends on DOMAIN_ROUTING_MODE, so this
-# has to mirror lib/render-caddyfile.sh's branch exactly. Checking every
-# app's <subdomain>.<domain> unconditionally — as doctor did before —
-# produced two guaranteed FAILs per enabled app on a healthy single-host
-# install (the default), because in that mode no per-app subdomain vhost
-# is rendered and cloudflared provisions no CNAME for one. On an 8-app
-# install that was 16 false failures and a `doctor` exit code of 1.
+# WHICH hostnames actually exist depends on DOMAIN_ROUTING_MODE, on the
+# operator's host labels (appliance HOST_TAG, per-host overrides) and on
+# each app's manifest gates. lib/vibe_hosts.py is the single resolver
+# Caddy and the tunnel build from, so doctor asks it rather than keeping
+# its own copy of the rule. Its own copy is how doctor once reported two
+# guaranteed FAILs per enabled app on a healthy single-host install (16
+# false failures on an 8-app box, and a `doctor` exit code of 1).
 #
-#   single-host (default): one public host, ${tunnel_subdomain}.${domain},
-#     serving every app under a path prefix. Only that host — plus any
-#     manifest subdomains[] extras — has DNS and a cert.
+#   single-host (default): one public host, the main host, serving every
+#     app under a path prefix — plus rootServedOnly apps and subdomains[]
+#     extras (e.g. vibe-connect's client portal), which get their own
+#     vhost + CNAME in BOTH modes.
 #   subdomain-per-app: each enabled app is served at the root of its own
-#     effective subdomain (state.apps.<slug>.subdomain override, else
-#     manifest.subdomain), and the console keeps the tunnel host.
+#     host, and the console keeps the main host.
 #
-# subdomains[] extras (e.g. vibe-connect's client portal) get their own
-# vhost + CNAME in BOTH modes, so they're checked either way.
+# Not checked: the apex/www and infra hosts (never tunnelled), and
+# hostnames another orchestrator provisions — a Sentinel module's CNAME
+# points at ITS tunnel, not at this host, and its own preflight/dns.sh
+# owns those records.
 if [[ "$mode" == "domain" && -n "$domain" ]]; then
-  tunnel_subdomain="$(_state_get config.tunnel_subdomain)"
-  [[ -z "$tunnel_subdomain" ]] && tunnel_subdomain="vibe"
+  _vibe_hosts=(python3 "${APPLIANCE_DIR}/lib/vibe_hosts.py"
+               --state "$VIBE_STATE_FILE" --env-dir "${VIBE_DIR}/env"
+               --manifests "${APPLIANCE_DIR}/console/manifests")
+  routing_mode="$("${_vibe_hosts[@]}" get routing-mode 2>/dev/null || true)"
+  _human_out "$(printf '\n%sDomain routing mode: %s%s\n' "${_C_DIM:-}" "${routing_mode:-single-host}" "${_C_RESET:-}")"
 
-  routing_mode="$(_appliance_env_get DOMAIN_ROUTING_MODE)"
-  routing_mode="${routing_mode//\"/}"
-  case "$routing_mode" in
-    subdomain-per-app|single-host) ;;
-    *) routing_mode="single-host" ;;   # matches the renderer's fallback
-  esac
-  _human_out "$(printf '\n%sDomain routing mode: %s%s\n' "${_C_DIM:-}" "$routing_mode" "${_C_RESET:-}")"
-
-  # The console host is public in both modes (apex redirects to it).
-  check_dns_host    "${tunnel_subdomain}.${domain}" "$server_ip"
-  check_cert_expiry "${tunnel_subdomain}.${domain}"
-
-  while IFS= read -r slug; do
-    [[ -z "$slug" ]] && continue
-    manifest="${APPLIANCE_DIR}/console/manifests/${slug}.json"
-
-    # Hostnames another orchestrator provisions are not ours to verify. A
-    # Sentinel module's CNAME points at ITS tunnel, not at this host, so
-    # check_dns_host would compare against the wrong address and fail every
-    # one of them. Its own preflight/dns.sh owns those records.
-    _runtime="appliance"
-    [[ -f "$manifest" ]] && _runtime="$(_manifest_field "$manifest" 'data.get("runtime","appliance")')"
-    if [[ "$_runtime" != "appliance" ]]; then
-      continue
-    fi
-
-    # rootServedOnly apps get a per-app hostname in single-host mode too
-    # (render_root_served_vhosts) — check theirs in both modes, or the
-    # one host the operator actually visits goes unverified.
-    _root_served=""
-    [[ -f "$manifest" ]] && _root_served="$(_manifest_field "$manifest" '"yes" if data.get("rootServedOnly") is True else ""')"
-
-    if [[ "$routing_mode" == "subdomain-per-app" || "$_root_served" == "yes" ]]; then
-      subdomain=""
-      [[ -f "$manifest" ]] && subdomain="$(_manifest_field "$manifest" 'data["subdomain"]')"
-      # Operator's per-app override wins — written to
-      # state.apps.<slug>.subdomain from VIBE_APP_SUBDOMAIN by
-      # enable-app.sh, and it's what Caddy and the tunnel actually serve.
-      _sub_override="$(_state_get "apps.${slug}.subdomain")"
-      [[ -n "$_sub_override" ]] && subdomain="$_sub_override"
-      if [[ -n "$subdomain" ]]; then
-        check_dns_host    "${subdomain}.${domain}" "$server_ip"
-        check_cert_expiry "${subdomain}.${domain}"
-      fi
-    fi
-
-    while IFS= read -r extra_sub; do
-      [[ -z "$extra_sub" ]] && continue
-      check_dns_host    "${extra_sub}.${domain}" "$server_ip"
-      check_cert_expiry "${extra_sub}.${domain}"
-    done < <(_extra_public_subdomains "$manifest")
-  done < <(_enabled_slugs)
+  _doctor_hosts="$("${_vibe_hosts[@]}" list doctor 2>/dev/null || true)"
+  if [[ -z "$_doctor_hosts" ]]; then
+    _check_begin "Public hostnames"
+    _check_fail "could not resolve this appliance's public hostnames" \
+      "Diagnose: python3 ${APPLIANCE_DIR}/lib/vibe_hosts.py list doctor
+Fix:      sudo bash ${APPLIANCE_DIR}/bootstrap.sh   # restores a partial checkout"
+  fi
+  while IFS= read -r _host; do
+    [[ -z "$_host" ]] && continue
+    check_dns_host    "$_host" "$server_ip"
+    check_cert_expiry "$_host"
+  done <<< "$_doctor_hosts"
 fi
 
 check_recent_errors

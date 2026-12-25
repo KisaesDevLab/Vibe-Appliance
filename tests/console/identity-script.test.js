@@ -368,6 +368,98 @@ id_disable_all 2>/dev/null`);
   assert.match(out, /disabled good/);
 });
 
+// ----- sync-idp-name: the firm name on every product's sign-in button ------
+//
+// `vibe enable vibe-auth` registers every product before the setup wizard
+// has run, so VIBE_OIDC_IDP_NAME was the broker default ("Vibe Auth") and
+// MyBooks's button read "Sign in with Vibe Auth" until a manual re-register.
+const SYNC_SETUP = POLICY_SETUP + `
+cat > "$VIBE_ENV_DIR/own.json" <<'J'
+{"slug":"own","routing":{"default_upstream":"own-api:80"},"sso":{"capable":true},
+ "env":{"optional":[{"name":"VIBE_OIDC_IDP_NAME","ui":{"tier":1,"category":"Application","input":"text","appliance":"per-app"}}]}}
+J
+printf 'VIBE_OIDC_CLIENT_ID=own-client\\nVIBE_OIDC_IDP_NAME=Our Sign-in\\n' > "$VIBE_ENV_DIR/own.env"
+printf 'VIBE_OIDC_CLIENT_ID=same-client\\nVIBE_OIDC_IDP_NAME=Smith & Co CPAs\\n' > "$VIBE_ENV_DIR/same.env"
+printf 'VIBE_OIDC_CLIENT_ID=stale-client\\nVIBE_OIDC_IDP_NAME=Vibe Auth\\n' > "$VIBE_ENV_DIR/stale.env"
+printf 'VIBE_OIDC_CLIENT_ID=bad-client\\n' > "$VIBE_ENV_DIR/bad.env"
+printf 'ALLOWED_ORIGIN=http://10.0.0.5\\n' > "$VIBE_ENV_DIR/unreg.env"
+_id_va_enabled() { return 0; }
+_id_va_healthy() { return 0; }
+_id_recreate() { echo "$1" >> "$VIBE_ENV_DIR/recreated"; }
+reg() { printf '{"registration":{"slug":"%s","clientId":"%s"},"env":{"VIBE_OIDC_CLIENT_ID":"%s","VIBE_OIDC_IDP_NAME":"Smith & Co CPAs"}}' "$1" "$2" "$2"; }
+_id_api() {
+  echo "$1 $2" >> "$VIBE_ENV_DIR/api-calls"
+  case "$2" in
+    /registrations/pol)   reg pol pol-client ;;
+    /registrations/own)   reg own own-client ;;
+    /registrations/same)  reg same same-client ;;
+    /registrations/stale) reg stale another-client ;;
+    *) return 1 ;;
+  esac
+}
+log_warn() { :; }
+`;
+
+test('sync-idp-name writes the firm name and recreates only the products whose label differs', () => {
+  const out = run(ENV_SUBPATH, SYNC_SETUP + `
+_id_enabled_sso_slugs() { printf 'pol\\nsame\\nunreg\\n'; }
+id_sync_idp_name
+echo "---"; cat "$VIBE_ENV_DIR/pol.env"; echo "---"; cat "$VIBE_ENV_DIR/recreated"; echo "---"; cat "$VIBE_ENV_DIR/api-calls"`);
+  const [json, polEnv, recreated, calls] = out.split('---\n');
+  const r = JSON.parse(json);
+  assert.equal(r.ready, true);
+  assert.deepEqual(r.updated, ['pol']);
+  assert.deepEqual(r.unchanged, ['same']);
+  assert.deepEqual(r.failed, []);
+  assert.match(polEnv, /^VIBE_OIDC_IDP_NAME=Smith & Co CPAs$/m);
+  assert.match(polEnv, /^VIBE_OIDC_CLIENT_ID=pol-client$/m, 'the rest of the block is untouched');
+  assert.match(polEnv, /^VIBE_OIDC_CLIENT_SECRET=pol-secret$/m);
+  assert.equal(recreated.trim(), 'pol', 'an unchanged product is not recreated');
+  assert.doesNotMatch(calls, /unreg/, 'a product with no client id is not asked about');
+  assert.doesNotMatch(calls, /reveal/, 'the secret is never requested');
+});
+
+test('sync-idp-name leaves an operator-owned label and a mismatched registration alone', () => {
+  const out = run(ENV_SUBPATH, SYNC_SETUP + `
+_id_enabled_sso_slugs() { printf 'own\\nstale\\n'; }
+id_sync_idp_name
+echo "---"; cat "$VIBE_ENV_DIR/own.env" "$VIBE_ENV_DIR/stale.env"; test -f "$VIBE_ENV_DIR/recreated" && echo RECREATED || echo none`);
+  const [json, rest] = out.split('---\n');
+  const r = JSON.parse(json);
+  assert.deepEqual(r.skipped, ['own', 'stale']);
+  assert.deepEqual(r.updated, []);
+  assert.match(rest, /^VIBE_OIDC_IDP_NAME=Our Sign-in$/m, 'the operator set it on the Settings page');
+  assert.match(rest, /^VIBE_OIDC_IDP_NAME=Vibe Auth$/m, 'a broker client that is not ours needs a register, not this');
+  assert.match(rest, /none$/);
+});
+
+test('sync-idp-name goes on after one product fails, and reports it with exit 1', () => {
+  const out = run(ENV_SUBPATH, SYNC_SETUP + `
+_id_enabled_sso_slugs() { printf 'bad\\npol\\n'; }
+id_sync_idp_name || echo "rc=$?"`);
+  const r = JSON.parse(out.split('\n')[0]);
+  assert.deepEqual(r.failed, ['bad']);
+  assert.deepEqual(r.updated, ['pol']);
+  assert.match(out, /rc=1/);
+});
+
+test('sync-idp-name does nothing until vibe-auth is up: a starting broker still has the default name', () => {
+  const out = run(ENV_SUBPATH, SYNC_SETUP + `
+_id_va_healthy() { return 1; }
+_id_enabled_sso_slugs() { printf 'pol\\n'; }
+id_sync_idp_name
+test -f "$VIBE_ENV_DIR/api-calls" && echo CALLED || echo quiet`);
+  const r = JSON.parse(out.split('\n')[0]);
+  assert.equal(r.ready, false);
+  assert.match(out, /quiet$/);
+});
+
+test('sync-idp-name is reachable from the CLI dispatch', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  assert.match(src, /^\s+sync-idp-name\)\s+id_sync_idp_name ;;$/m);
+  assert.match(fs.readFileSync(path.join(REPO, 'bin', 'vibe'), 'utf8'), /sync-idp-name/);
+});
+
 test('mode both/oidc_only is refused when the broker holds no registration; local never asks', () => {
   const setup = POLICY_SETUP + ACTION_STUBS + `_id_api() { return 1; }\n`;
   const refused = run(ENV_SUBPATH, setup + `( id_mode pol oidc_only ) 2>&1 || true; grep '^VIBE_AUTH_MODE=' "$VIBE_ENV_DIR/pol.env"`);

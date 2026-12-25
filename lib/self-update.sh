@@ -20,9 +20,10 @@
 # MUST RUN ON THE HOST, DETACHED. bootstrap.sh recreates the console
 # container, which is what serves the admin UI — so anything running
 # inside that container gets SIGTERMed halfway through its own update.
-# The console launches this via `setsid` through a privileged nsenter
-# pod (see runOnHost + POST /api/v1/admin/self-update); the process
-# reparents to init and survives the restart. Progress is published to
+# The console launches this as a transient systemd unit (`systemd-run`)
+# through a privileged nsenter pod (see selfUpdateLaunchCommand +
+# runOnHost in console/server.js). Not `setsid`: nsenter leaves the
+# process in the pod's cgroup, which systemd kills when the pod exits. Progress is published to
 # a status file rather than a response body for the same reason: by the
 # time there's an answer, the socket that asked the question is gone.
 #
@@ -48,6 +49,29 @@ STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 FROM_SHA=""
 TO_SHA=""
 
+# _tunnel_enabled — true when appliance.env turns the Cloudflare Tunnel on.
+_tunnel_enabled() {
+  local v
+  v="$(grep -m1 '^CLOUDFLARE_TUNNEL_ENABLED=' "${VIBE_DIR}/env/appliance.env" 2>/dev/null | cut -d= -f2- || true)"
+  v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
+  [[ "$v" == "true" ]]
+}
+
+# _retired_slugs — one slug per line for every app state.json marks
+# retired (disabled by bootstrap's _retire_removed_apps). Empty on any error.
+_retired_slugs() {
+  python3 - "${VIBE_DIR}/state.json" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    apps = json.load(open(sys.argv[1])).get("apps") or {}
+except Exception:
+    sys.exit(0)
+for slug, e in sorted(apps.items()):
+    if isinstance(e, dict) and e.get("retired") and not e.get("enabled"):
+        print(slug)
+PYEOF
+}
+
 # write_status <state> <phase> <message> [error]
 #
 # Atomic (tmp + mv) because the console polls this file every couple of
@@ -60,6 +84,24 @@ write_status() {
   local rollback=""
   if [[ -n "$FROM_SHA" ]]; then
     rollback="cd ${APPLIANCE_DIR} && sudo git reset --hard ${FROM_SHA} && sudo bash ${APPLIANCE_DIR}/bootstrap.sh"
+    # Apps retired by bootstrap's _retire_removed_apps (disabled with a
+    # "retired" note). The older release's bootstrap does not know to bring
+    # them back, so the rollback names their re-enable too — but only for an
+    # app the version being rolled back to still ships. The note stays in
+    # state.json for good, so without that check a later update's rollback
+    # would try to enable an app its target never had and end in an error.
+    local slug
+    while IFS= read -r slug; do
+      [[ "$slug" =~ ^[a-z0-9-]+$ ]] || continue
+      git -C "$APPLIANCE_DIR" cat-file -e "${FROM_SHA}:console/manifests/${slug}.json" 2>/dev/null || continue
+      rollback+=" && sudo bash ${APPLIANCE_DIR}/lib/enable-app.sh ${slug}"
+    done < <(_retired_slugs)
+    # Releases before v0.5.0 have an orphan sweep that removes the
+    # Cloudflare Tunnel connector (vibe-cloudflared) during bootstrap. On a
+    # tunnel box, bring it back after the older bootstrap; it is idempotent.
+    if _tunnel_enabled; then
+      rollback+=" && sudo bash ${APPLIANCE_DIR}/infra/cloudflared-up.sh"
+    fi
   fi
   local tmp="${STATUS_FILE}.tmp.$$"
   RUN_ID="$RUN_ID" STATE="$state" PHASE="$phase" MSG="$message" ERR="$error" \
@@ -167,10 +209,24 @@ cd "$APPLIANCE_DIR" || { write_status failed preflight "Cannot enter ${APPLIANCE
 # untracked override files (docker-compose.override.yml,
 # apps/<slug>.override.yml) — see docs/LOCAL_OVERRIDES.md — which keep
 # the tree clean and survive every update.
-if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
-  log "working tree dirty; refusing"
+#
+# Only changes to TRACKED files block. An extra file nobody tracks (a
+# `prune-orphans.sh.bak-20260928` an operator left beside the original)
+# is not overwritten by the update, so it is logged and left alone; it
+# used to block every update with a bare "working tree dirty" line that
+# named nothing. If upstream later adds a file at that very path, the
+# rebase below refuses and fails recoverably, as for any conflict.
+_dirty="$(git status --porcelain --untracked-files=no 2>/dev/null)"
+_extra="$(git status --porcelain --untracked-files=normal 2>/dev/null | sed -n 's/^?? //p')"
+if [[ -n "$_extra" ]]; then
+  log "extra files not tracked by git (left as they are): $(printf '%s' "$_extra" | tr '\n' ' ')"
+fi
+if [[ -n "$_dirty" ]]; then
+  _files="$(printf '%s\n' "$_dirty" | cut -c4- | head -10 | tr '\n' ' ')"
+  log "refusing: these appliance files were edited locally: ${_files}"
+  log "fix: move the edit into an override file (docs/LOCAL_OVERRIDES.md), or if it is disposable: cd ${APPLIANCE_DIR} && sudo git checkout -- <file>; then run the update again"
   write_status failed preflight "The appliance has local file changes." \
-    "Someone edited files under ${APPLIANCE_DIR} directly. Updating would overwrite them. Review with: cd ${APPLIANCE_DIR} && sudo git status. Move host-specific changes into an untracked override file (see docs/LOCAL_OVERRIDES.md) so they survive updates, then try again. Only if you are certain the edits are disposable: sudo git checkout -- ."
+    "These files under ${APPLIANCE_DIR} were edited directly, and updating would overwrite them: ${_files}. Review with: cd ${APPLIANCE_DIR} && sudo git status. Move host-specific changes into an untracked override file (see docs/LOCAL_OVERRIDES.md) so they survive updates, then try again. Only if you are certain the edits are disposable: sudo git checkout -- <file>"
   exit 1
 fi
 

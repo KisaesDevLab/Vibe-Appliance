@@ -42,6 +42,23 @@ const manifests = files.map((f) => ({
 const runtimeOf = (m) => m.runtime || 'appliance';
 const applianceManifests = () => manifests.filter(({ data }) => runtimeOf(data) === 'appliance');
 
+test('database roles: appUser differs from user, no role is shared, and the template carries its URL', () => {
+  const TMPL = path.join(__dirname, '..', '..', 'env-templates', 'per-app');
+  const seen = new Map();
+  for (const { file, data } of applianceManifests()) {
+    const db = data.database;
+    if (!db) continue;
+    for (const role of [db.user, db.appUser].filter(Boolean)) {
+      assert.ok(!seen.has(role), `${file}: database role "${role}" is already used by ${seen.get(role)}`);
+      seen.set(role, file);
+    }
+    if (db.appUser) {
+      const tmpl = fs.readFileSync(path.join(TMPL, `${data.slug}.env.tmpl`), 'utf8');
+      assert.match(tmpl, /^APP_DATABASE_URL=@APP_DATABASE_URL@$/m, `${file}: appUser needs APP_DATABASE_URL in its env template`);
+    }
+  }
+});
+
 test('there is at least one app manifest to check', () => {
   assert.ok(manifests.length > 0, 'no manifests found in ' + MANIFESTS_DIR);
 });
@@ -245,12 +262,29 @@ test('a rootServedOnly app declares a subdomain and an emergency port', () => {
   // a per-app hostname in domain mode, and the emergency port everywhere
   // else. A manifest missing either one describes an app the operator
   // simply cannot open in one of the appliance's modes.
+  //
+  // The one exception is an app that declares routing.clientIpHeader: it
+  // must have NO emergency port (next test), so it is domain-mode only.
   for (const { file, data } of applianceManifests()) {
     if (data.rootServedOnly !== true) continue;
     assert.ok(data.subdomain, `${file}: rootServedOnly needs a subdomain to be served at`);
+    if ((data.routing || {}).clientIpHeader) continue;
     const ports = [data.emergencyPort, ...(data.subdomains || []).map((s) => s && s.emergencyPort)];
     assert.ok(ports.some(Number.isInteger),
       `${file}: rootServedOnly with no emergencyPort is unreachable in LAN/Tailscale mode`);
+  }
+});
+
+test('an app that trusts routing.clientIpHeader declares no emergency port', () => {
+  // Caddy sets that header itself on the app's vhost; HAProxy's emergency
+  // frontend proxies straight to the app and would pass a client's own value
+  // through, letting it dodge the app's per-address sign-in limits
+  // (vibe-files-portal: CF-Connecting-IP).
+  for (const { file, data } of applianceManifests()) {
+    if (!(data.routing || {}).clientIpHeader) continue;
+    const ports = [data.emergencyPort, ...(data.subdomains || []).map((s) => s && s.emergencyPort)];
+    assert.ok(!ports.some(Number.isInteger),
+      `${file}: routing.clientIpHeader with an emergencyPort lets a LAN client forge ${data.routing.clientIpHeader}`);
   }
 });
 
@@ -294,12 +328,88 @@ test('health_extra entries are well-formed and name a service the overlay declar
   }
 });
 
+// Seconds in a compose duration ("30s", "2m", "500ms"); NaN when unparsable.
+function composeSeconds(v) {
+  const m = /^(\d+)(ms|s|m|h)?$/.exec(String(v).trim());
+  if (!m) return NaN;
+  return Number(m[1]) * { ms: 0.001, s: 1, m: 60, h: 3600 }[m[2] || 's'];
+}
+
+// The text of one service block in an overlay (2-space-indented key), or null.
+function overlayService(overlay, name) {
+  const m = new RegExp(`^  ${name.replace(/\./g, '\\.')}:\\s*$`, 'm').exec(overlay);
+  if (!m) return null;
+  const rest = overlay.slice(m.index + m[0].length);
+  const end = rest.search(/^ {0,2}[a-z0-9][a-z0-9_.-]*:\s*$/m);
+  return end < 0 ? rest : rest.slice(0, end);
+}
+
+test('a health upstream another service waits on stays "starting" for the whole manifest wait', () => {
+  // `compose up -d` blocks on depends_on: service_healthy and FAILS once
+  // docker marks the dependency unhealthy (start_period + retries x
+  // interval). When that is shorter than health_timeout_s, the enable dies
+  // in compose before the manifest wait has had its time: Vibe MyBooks's
+  // api, migrating on a loaded box, was marked unhealthy at 150 s and the
+  // enable failed although /health answered shortly after.
+  const root = path.join(__dirname, '..', '..');
+  for (const { file, data } of applianceManifests()) {
+    const r = data.routing || {};
+    const up = ((r.matchers && r.matchers[0]) ? r.matchers[0].upstream : r.default_upstream || '').split(':')[0];
+    const overlayPath = path.join(root, 'apps', `${data.slug}.yml`);
+    if (!up || !fs.existsSync(overlayPath)) continue;
+    const overlay = fs.readFileSync(overlayPath, 'utf8');
+    if (!new RegExp(`^\\s+${up.replace(/\./g, '\\.')}:\\s*\\n\\s+condition:\\s*service_healthy`, 'm').test(overlay)) continue;
+    const body = overlayService(overlay, up);
+    assert.ok(body, `${file}: health upstream ${up} is not a service of apps/${data.slug}.yml`);
+    const hc = /^ {4}healthcheck:\s*\n((?: {6,}.*\n?)+)/m.exec(body);
+    if (!hc) continue; // no healthcheck: healthy as soon as it runs
+    const get = (k, def) => { const m = new RegExp(`^\\s+${k}:\\s*(\\S+)`, 'm').exec(hc[1]); return m ? m[1] : def; };
+    const windowS = composeSeconds(get('start_period', '0s')) + composeSeconds(get('interval', '30s')) * Number(get('retries', '3'));
+    const waitS = data.health_timeout_s || 120;
+    assert.ok(windowS >= waitS,
+      `${file}: ${up}'s healthcheck gives up after ${windowS}s (start_period + retries x interval) but the manifest waits ${waitS}s; raise start_period/retries in apps/${data.slug}.yml`);
+  }
+});
+
+test('Vibe MyBooks waits long enough for a first boot that runs its migrations', () => {
+  const m = manifests.find((x) => x.data.slug === 'vibe-mybooks');
+  assert.ok(m, 'vibe-mybooks manifest present');
+  assert.ok(m.data.health_timeout_s >= 300, 'health_timeout_s >= 300');
+});
+
+test('the identity recreate waits with the manifest health_timeout_s, like enable', () => {
+  // `vibe identity register|mode|rotate|disable` recreate the product and
+  // then wait for /health; a shorter wait than enable's died on a product
+  // still migrating and skipped the break-glass step after it.
+  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'identity.sh'), 'utf8');
+  const body = src.slice(src.indexOf('_id_recreate() {'), src.indexOf('\n}\n', src.indexOf('_id_recreate() {')));
+  assert.match(body, /m="\$\(_id_manifest "\$slug"\)"/);
+  assert.match(body, /_wait_for_app_health "\$slug" "\$m"/);
+  const en = fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'enable-app.sh'), 'utf8');
+  assert.match(en, /timeout_s="\$\(_manifest_field "\$manifest" 'data\.get\("health_timeout_s", 120\)'\)"/);
+});
+
+// Does a routing matcher path (Caddy syntax, as the renderers read it: an
+// exact path, or a `/prefix/*` wildcard) route request path `p`?
+function matcherCovers(matcherPath, p) {
+  if (matcherPath === p) return true;
+  return matcherPath.endsWith('/*') && p.startsWith(matcherPath.slice(0, -1));
+}
+
 test('an sso-capable manifest carries everything lib/identity.sh needs', () => {
   // lib/identity.sh registers the product from this block: for a product whose
-  // SPA is a separate container, the /auth/* matcher is what lets the broker's
+  // SPA is a separate container, the auth matchers are what let the broker's
   // back-channel logout and the browser's OIDC callback reach the API tier
   // (render-caddyfile.sh builds routes ONLY from routing.matchers — nothing is
-  // derived from sso.redirectPaths), and
+  // derived from sso.redirectPaths).
+  //
+  // Most such products route `/auth/*` wholesale. That is not required, and one
+  // product cannot: vibe-payroll's SPA owns /auth/magic and /auth/reset
+  // (emailed login-link and password-reset landing pages), so it routes the
+  // engine's paths one by one. What IS required is asserted below — every
+  // path the broker registers is routed, all to ONE tier, and that tier is
+  // the one lib/identity.sh will pick (its first matcher under /auth).
+  //
   // breakglassCommand is docker-exec'd in breakglassService with the image's
   // own WORKDIR and no shell, so it must be an argv array whose "ensure"
   // element identity.sh can swap for "rotate". A product that declares
@@ -313,33 +423,58 @@ test('an sso-capable manifest carries everything lib/identity.sh needs', () => {
       `${file}: sso.capable requires "identity" in requires[]`);
     const routing = data.routing || {};
     const matchers = routing.matchers || [];
-    const auth = matchers.find((m) => m.path === '/auth/*');
+    // The matchers under /auth (the path itself or a sub-path — /authors/*
+    // is not one). lib/identity.sh resolves the auth tier from
+    // sso.internalUrl first and only then from the first of these, so
+    // matcher ORDER is not load-bearing; what is asserted below is that
+    // every /auth matcher names ONE tier and it is the internalUrl tier.
+    const underAuth = (p) => p === '/auth' || p.startsWith('/auth/');
+    const authMatchers = matchers.filter((m) => underAuth(String(m.path || '')));
+    const auth = authMatchers[0];
+    for (const m of authMatchers) {
+      assert.strictEqual(m.upstream, auth.upstream,
+        `${file}: /auth matcher "${m.path}" routes to ${m.upstream} but "${auth.path}" routes to ${auth.upstream}; every engine route must reach the same tier`);
+    }
     if (sso.internalUrl !== undefined) {
       assert.match(sso.internalUrl, /^https?:\/\/[a-z0-9.-]+:\d+$/,
         `${file}: sso.internalUrl "${sso.internalUrl}" is not http://<service>:<port>`);
     }
-    // The matcher only matters when /auth/* would otherwise land somewhere else:
-    // a product with a separate SPA container (vibe-1099, vibe-tb) routes by
-    // default to the web tier, so /auth/* needs its own route to the API tier.
-    // A single-service product (vibe-1040) already has the default route
-    // pointing at the tier that serves /auth/*, and needs no matcher. Nor does
-    // a product whose own web tier proxies the engine routes to its api in the
-    // image (vibe-time-billing): it declares sso.authViaDefaultUpstream, and a
-    // blanket /auth/* matcher would in fact break the SPA pages it serves at
-    // /auth/login and /auth/verify.
+    // The matchers only matter when /auth/* would otherwise land somewhere else:
+    // a product with a separate SPA container (vibe-1099, vibe-tb, vibe-payroll)
+    // routes by default to the web tier, so the engine's paths need their own
+    // route to the API tier. A single-service product (vibe-1040) already has
+    // the default route pointing at the tier that serves /auth/*, and needs no
+    // matcher. Nor does a product whose own web tier proxies the engine routes
+    // to its api in the image (vibe-time-billing): it declares
+    // sso.authViaDefaultUpstream, and a blanket /auth/* matcher would in fact
+    // break the SPA pages it serves at /auth/login and /auth/verify.
     const apiTier = sso.internalUrl ? sso.internalUrl.replace(/^https?:\/\//, '') : null;
     const needsMatcher = !!apiTier && apiTier !== routing.default_upstream && sso.authViaDefaultUpstream !== true;
     if (sso.authViaDefaultUpstream === true) {
       assert.ok(apiTier && apiTier !== routing.default_upstream,
         `${file}: sso.authViaDefaultUpstream only means something when the api tier differs from routing.default_upstream`);
-      assert.ok(!auth, `${file}: sso.authViaDefaultUpstream says the web tier proxies /auth/*, so drop the /auth/* matcher`);
+      assert.ok(!auth, `${file}: sso.authViaDefaultUpstream says the web tier proxies /auth/*, so drop the /auth matchers`);
     }
     if (needsMatcher) {
-      assert.ok(auth, `${file}: sso.capable with an API tier (${apiTier}) behind a different default upstream (${routing.default_upstream}) needs a routing matcher for /auth/*`);
+      assert.ok(auth, `${file}: sso.capable with an API tier (${apiTier}) behind a different default upstream (${routing.default_upstream}) needs routing matchers under /auth`);
+      const registered = [...(sso.redirectPaths || []), ...(sso.logoutPaths || [])];
+      assert.ok(registered.length > 0, `${file}: sso.capable needs redirectPaths / logoutPaths`);
+      // The engine's FIXED routes (docs/MANIFEST_SCHEMA.md, sso section)
+      // must reach the API tier too: lib/identity.sh probes /auth/status
+      // to detect SSO support, and the SPA's SSO button reads it. A
+      // product that routes /auth one path at a time can drop one of
+      // these and still pass every other assertion here.
+      const engineRoutes = ['/auth/status', '/auth/me', '/auth/settings', '/auth/settings/test'];
+      for (const p of [...registered, ...engineRoutes]) {
+        const hit = matchers.find((m) => matcherCovers(String(m.path || ''), p));
+        assert.ok(hit, `${file}: sso path "${p}" is not routed by any routing matcher — it would land on the default upstream (the SPA)`);
+        assert.strictEqual(hit.upstream, auth.upstream,
+          `${file}: sso path "${p}" routes to ${hit.upstream}, but lib/identity.sh resolves the auth tier as ${auth.upstream}`);
+      }
     }
     if (auth && apiTier) {
       assert.strictEqual(apiTier, auth.upstream,
-        `${file}: sso.internalUrl must name the same upstream as the /auth/* matcher`);
+        `${file}: sso.internalUrl must name the same upstream as the auth matcher`);
     }
     const overlay = fs.readFileSync(path.join(root, 'apps', `${data.slug}.yml`), 'utf8');
     const service = sso.breakglassService || `${data.slug}-server`;
@@ -588,6 +723,36 @@ test('hostPorts are well-formed and globally unique across every manifest', () =
   }
 });
 
+test('a hostPort `when` names a config path and a plain value', () => {
+  // `when` makes a publish conditional on the owning installer's config
+  // (vibe-sentinel-installer reads it against /etc/vibe-sentinel/config.json;
+  // a missing value means "not published"). A malformed one would make that
+  // check silently treat the port as never published.
+  const PATH_RE = /^(\.[A-Za-z_][A-Za-z0-9_]*)+$/;
+  for (const { file, data } of manifests) {
+    for (const p of data.hostPorts || []) {
+      if (p.when === undefined) continue;
+      assert.deepStrictEqual(Object.keys(p.when).sort(), ['config', 'equals'],
+        `${file}: hostPorts ${p.port} when must have exactly config and equals`);
+      assert.match(p.when.config, PATH_RE,
+        `${file}: hostPorts ${p.port} when.config is not a dot path`);
+      assert.ok(['string', 'boolean', 'number'].includes(typeof p.when.equals),
+        `${file}: hostPorts ${p.port} when.equals must be a string, boolean or number`);
+    }
+  }
+});
+
+test('Vaultwarden\'s :443 is published only in mesh_only mode', () => {
+  // In tunnel mode (the default beside this appliance) nothing binds :443
+  // but the appliance's Caddy; the installer's port check skips the entry.
+  const keys = manifests.find(({ data }) => data.slug === 'sentinel-keys');
+  assert.ok(keys, 'sentinel-keys manifest missing');
+  const p443 = (keys.data.hostPorts || []).find((p) => p.port === 443);
+  assert.ok(p443, 'sentinel-keys declares no :443');
+  assert.deepStrictEqual(p443.when,
+    { config: '.modules.keys.vaultwarden_mode', equals: 'mesh_only' });
+});
+
 test('a hostPort never lands in the emergency proxy\'s reserved range', () => {
   // 5171-5198 belongs to lib/render-haproxy.sh, which publishes them from
   // docker-compose.yml unconditionally. A unit binding one of them directly
@@ -675,15 +840,83 @@ test('bootOrder does not contradict requiredApps', () => {
   }
 });
 
+// A small JSON Schema (draft 2020-12 subset) walker: the keywords
+// console/manifest.schema.json actually uses \u2014 type, enum, const, pattern,
+// min/maxLength, minimum/maximum, minItems, uniqueItems, items, required,
+// properties, additionalProperties, anyOf, allOf/if/then, $ref into $defs.
+// Dependency-free on purpose (see the header): ajv would be more faithful
+// but the console image deliberately ships no extra packages. Returns a
+// list of "<path>: <problem>" strings.
+function schemaErrors(schema, value, root, at = '$') {
+  const errs = [];
+  const typeOf = (v) => Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v;
+  const isType = (v, t) => t === 'integer' ? Number.isInteger(v) : t === 'number' ? typeof v === 'number' : typeOf(v) === t;
+  const resolve = (s) => (s && s.$ref) ? resolve(s.$ref.replace(/^#\//, '').split('/').reduce((o, k) => (o || {})[k], root)) : s;
+  const s = resolve(schema);
+  if (!s || typeof s !== 'object') return errs;
+  if (s.type !== undefined) {
+    const types = Array.isArray(s.type) ? s.type : [s.type];
+    if (!types.some((t) => isType(value, t))) { errs.push(`${at}: expected ${types.join('|')}, got ${typeOf(value)}`); return errs; }
+  }
+  if (s.enum !== undefined && !s.enum.some((e) => JSON.stringify(e) === JSON.stringify(value))) errs.push(`${at}: not one of ${JSON.stringify(s.enum)}`);
+  if (s.const !== undefined && JSON.stringify(s.const) !== JSON.stringify(value)) errs.push(`${at}: must be ${JSON.stringify(s.const)}`);
+  if (typeof value === 'string') {
+    if (s.pattern && !new RegExp(s.pattern).test(value)) errs.push(`${at}: "${value}" does not match ${s.pattern}`);
+    if (s.minLength !== undefined && value.length < s.minLength) errs.push(`${at}: shorter than ${s.minLength}`);
+    if (s.maxLength !== undefined && value.length > s.maxLength) errs.push(`${at}: longer than ${s.maxLength}`);
+  }
+  if (typeof value === 'number') {
+    if (s.minimum !== undefined && value < s.minimum) errs.push(`${at}: ${value} < ${s.minimum}`);
+    if (s.maximum !== undefined && value > s.maximum) errs.push(`${at}: ${value} > ${s.maximum}`);
+  }
+  if (Array.isArray(value)) {
+    if (s.minItems !== undefined && value.length < s.minItems) errs.push(`${at}: fewer than ${s.minItems} items`);
+    if (s.uniqueItems && new Set(value.map((v) => JSON.stringify(v))).size !== value.length) errs.push(`${at}: items are not unique`);
+    if (s.items) value.forEach((v, i) => errs.push(...schemaErrors(s.items, v, root, `${at}[${i}]`)));
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const k of (s.required || [])) if (!(k in value)) errs.push(`${at}: missing required "${k}"`);
+    const props = s.properties || {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k in props) errs.push(...schemaErrors(props[k], v, root, `${at}.${k}`));
+      else if (s.additionalProperties === false) errs.push(`${at}: additional property "${k}" is not allowed`);
+      else if (s.additionalProperties && typeof s.additionalProperties === 'object') errs.push(...schemaErrors(s.additionalProperties, v, root, `${at}.${k}`));
+    }
+  }
+  if (s.anyOf && !s.anyOf.some((alt) => schemaErrors(alt, value, root, at).length === 0)) errs.push(`${at}: matches none of the anyOf alternatives`);
+  for (const sub of (s.allOf || [])) {
+    if (sub.if) {
+      if (schemaErrors(sub.if, value, root, at).length === 0) { if (sub.then) errs.push(...schemaErrors(sub.then, value, root, at)); }
+      else if (sub.else) errs.push(...schemaErrors(sub.else, value, root, at));
+    } else {
+      errs.push(...schemaErrors(sub, value, root, at));
+    }
+  }
+  return errs;
+}
+
 test('every manifest validates against the published JSON Schema', () => {
-  // The other guards in this file cover the constraints that bite at runtime.
-  // This one is the backstop for everything else the schema declares \u2014 and
-  // it is the same file vibe-sentinel-installer vendors and CI-checks, so a
-  // change here is a change to a contract two repos depend on.
+  // The backstop for everything the schema declares beyond the runtime
+  // guards above \u2014 and the same check tests/federation/e2e-verify.sh runs
+  // with python-jsonschema on Linux. A nested "_doc" under routing or sso
+  // (additionalProperties: false) is the kind of drift this catches; the
+  // schema is the contract vibe-sentinel-installer vendors, so the fix is
+  // always in the manifest, never a wider schema.
+  for (const { file, data } of manifests) {
+    const errs = schemaErrors(schema, data, schema);
+    assert.deepStrictEqual(errs, [], `${file} does not validate against console/manifest.schema.json:\n  ${errs.join('\n  ')}`);
+  }
+  // The walker must actually reject things, or the loop above proves nothing.
+  const bad = JSON.parse(JSON.stringify(manifests[0].data));
+  bad.routing = { ...(bad.routing || {}), _doc: 'x' };
+  assert.ok(schemaErrors(schema, bad, schema).some((e) => /routing: additional property "_doc"/.test(e)),
+    'the schema walker must reject an unknown key under routing');
+});
+
+test('the published JSON Schema keeps the runtime-conditional required branch', () => {
+  // vibe-sentinel-installer relies on the exact shape of this branch.
   const schemaPath = path.join(__dirname, '..', '..', 'console', 'manifest.schema.json');
   const raw = JSON.parse(fs.readFileSync(schemaPath, 'utf8'));
-  // Dependency-free: assert the conditional-required branch is present and
-  // shaped the way both installers rely on, rather than pulling in ajv.
   assert.ok(Array.isArray(raw.allOf) && raw.allOf.length > 0,
     'schema must carry the runtime-conditional required branch');
   const branch = raw.allOf.find((b) => b.if && b.if.properties && b.if.properties.runtime);
@@ -881,5 +1114,88 @@ test('a foreign-runtime unit is never offered to the customer landing page', () 
     assert.strictEqual(data.userFacing, false,
       `${file}: a ${runtimeOf(data)} unit must set userFacing:false, or it can be ` +
       'toggled onto the public customer landing page');
+  }
+});
+
+// ---- Internal app-to-app ports -------------------------------------------
+//
+// Some apps listen on a second port that only another container may call, over
+// vibe_net, with a key. Nothing may take one to the host, the LAN, Caddy or the
+// Cloudflare Tunnel. Vibe Portal's 3103 is where Vibe 1099 sends payer copies,
+// which carry full TINs (Vibe-Portal ADDENDUM-06 section 8).
+const INTERNAL_PORTS = {
+  'vibe-files-portal': [3102 /* Vibe Notes */, 3103 /* Vibe 1099 */],
+  'vibe-notes':        [3111 /* other apps' messages to staff */],
+};
+const REPO = path.join(__dirname, '..', '..');
+const readRepo = (...p) => fs.readFileSync(path.join(REPO, ...p), 'utf8');
+
+// What a manifest says to people or hands to a container, not what it routes.
+// Another app's env may well name such a port: calling it is what it is for.
+const NOT_ROUTING = new Set(['env', '_doc', 'doc', 'description', 'note', 'helpText']);
+
+/** Every number and string in a manifest that could route, with where it is. */
+function routingValues(node, at = '') {
+  if (node === null || typeof node !== 'object') return [{ at, value: String(node) }];
+  return Object.entries(node)
+    .filter(([key]) => !NOT_ROUTING.has(key))
+    .flatMap(([key, child]) => routingValues(child, at ? `${at}.${key}` : key));
+}
+
+test('no manifest routes an internal app-to-app port', () => {
+  for (const [slug, ports] of Object.entries(INTERNAL_PORTS)) {
+    const own = manifests.find(({ data }) => data.slug === slug);
+    assert.ok(own, `${slug} has no manifest: rename it in INTERNAL_PORTS, or this checks nothing`);
+    for (const port of ports) {
+      // In its own manifest the number alone routes it (ports, emergencyPort).
+      const alone = new RegExp(`(^|\\D)${port}(\\D|$)`);
+      for (const { at, value } of routingValues(own.data)) {
+        assert.ok(!alone.test(value),
+          `${own.file}: ${at} names ${port}, an internal port of ${slug} that must never be routed`);
+      }
+      // In any other, only with this app's name.
+      const named = new RegExp(`${slug}:${port}(\\D|$)`);
+      for (const { file, data } of manifests) {
+        for (const { at, value } of routingValues(data)) {
+          assert.ok(!named.test(value),
+            `${file}: ${at} routes to ${slug}:${port}, an internal port that must never be routed`);
+        }
+      }
+    }
+  }
+});
+
+test('an app with an internal port publishes nothing to the host', () => {
+  // No `ports:` at all, rather than none naming the port: a range would hide it,
+  // and these apps are reached through Caddy on vibe_net. Host networking would
+  // open every port the app listens on.
+  for (const slug of Object.keys(INTERNAL_PORTS)) {
+    const compose = readRepo('apps', `${slug}.yml`).replace(/^\s*#.*$/gm, '');
+    assert.match(compose, new RegExp(`container_name:\\s*${slug}\\b`),
+      `apps/${slug}.yml: the container is not called ${slug}, so this checks the wrong thing`);
+    assert.doesNotMatch(compose, /^\s*["']?ports["']?\s*:/m,
+      `apps/${slug}.yml: publishes a port to the host; reach it through Caddy instead`);
+    assert.doesNotMatch(compose, /network_mode["']?\s*:\s*["']?host/,
+      `apps/${slug}.yml: host networking would open its internal ports`);
+  }
+});
+
+test('no proxy or tunnel file names an internal app-to-app port', () => {
+  const proxies = [
+    ['caddy', 'Caddyfile.tmpl'],
+    ...fs.readdirSync(path.join(REPO, 'caddy', 'snippets')).map((f) => ['caddy', 'snippets', f]),
+    ['lib', 'render-caddyfile.sh'],
+    ['lib', 'render-haproxy.sh'],
+    ['infra', 'cloudflared.yml'],
+    ['infra', 'cloudflared-up.sh'],
+    ['docker-compose.yml'],
+  ];
+  for (const [slug, ports] of Object.entries(INTERNAL_PORTS)) {
+    for (const port of ports) {
+      for (const p of proxies) {
+        assert.doesNotMatch(readRepo(...p), new RegExp(`(^|\\D)${port}(\\D|$)`, 'm'),
+          `${p.join('/')}: names ${port}, an internal port of ${slug} that must never be routed`);
+      }
+    }
   }
 });

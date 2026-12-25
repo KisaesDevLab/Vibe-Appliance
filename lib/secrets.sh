@@ -391,7 +391,9 @@ secrets_seed_portainer_password() {
 }
 
 # Resolve a server URL from /opt/vibe/state.json. Domain mode →
-# https://<tunnel_subdomain>.<domain>; otherwise → http://<host_ip>
+# https://<main host>, as resolved by lib/vibe_hosts.py (the main host
+# label is state.config.tunnel_subdomain, default 'vibe', with the
+# appliance HOST_TAG on the default); otherwise → http://<host_ip>
 # (which bootstrap's phase_state_finalize sets to the LAN IP). Falls
 # back to the placeholder when state is unreadable or empty.
 #
@@ -401,6 +403,17 @@ secrets_seed_portainer_password() {
 _server_url_from_state() {
   local state_file="${VIBE_STATE_FILE:-${VIBE_DIR}/state.json}"
   [[ -f "$state_file" ]] || { printf 'http://<your-server-ip>'; return 0; }
+  # main-url is empty outside domain mode (and if the resolver can't run).
+  local main_url=""
+  if [[ -n "${APPLIANCE_DIR:-}" && -f "${APPLIANCE_DIR}/lib/vibe_hosts.py" ]]; then
+    main_url="$(python3 "${APPLIANCE_DIR}/lib/vibe_hosts.py" \
+        --state "$state_file" --env-dir "${VIBE_ENV_DIR:-${VIBE_DIR}/env}" \
+        get main-url 2>/dev/null || true)"
+  fi
+  if [[ -n "$main_url" ]]; then
+    printf '%s\n' "$main_url"
+    return 0
+  fi
   python3 - "$state_file" <<'PYEOF'
 import json, sys
 try:
@@ -409,12 +422,6 @@ except Exception:
     print("http://<your-server-ip>")
     sys.exit(0)
 cfg = s.get("config") or {}
-mode = cfg.get("mode", "")
-domain = cfg.get("domain", "")
-if mode == "domain" and domain:
-    sub = (cfg.get("tunnel_subdomain") or "vibe").strip()
-    print(f"https://{sub}.{domain}")
-    sys.exit(0)
 ip = cfg.get("host_ip", "")
 if ip:
     print(f"http://{ip}")
@@ -628,8 +635,13 @@ for raw in open(sys.argv[1]):
         if v:
             slug = k[len("VIBE_BREAKGLASS_PASSWORD_"):].lower().replace("_", "-")
             rows.append((slug, v))
+def display(slug):
+    try:
+        return json.load(open(os.path.join(mdir, slug + ".json"))).get("displayName") or slug
+    except Exception:
+        return slug
 for slug, pw in rows:
-    print(f"  {slug}")
+    print(f"  {display(slug)} ({slug})")
     print(f"    Sign in as: {identifier(slug)}   (at the app's /login/local page)")
     print(f"    Password:   {pw}")
     print(f"    Check it:   sudo vibe identity breakglass-status {slug}")
@@ -772,4 +784,47 @@ EOF
   chmod 600 "$VIBE_CREDS_FILE"
 
   log_info "credentials file written" path="$VIBE_CREDS_FILE"
+}
+
+# secrets_standby_token_ensure
+#   Vibe Standby's control token: what the `standby` container presents to
+#   the console's /api/v1/standby-control routes. Whoever holds it can stop
+#   every app, start the tunnel and queue root host actions, so it must
+#   not sit in shared.env, which every container loads as its environment.
+#   It is kept in ${VIBE_DIR}/standby/local/control.token (0600, root):
+#   the console and the standby service run as root and read the file; no
+#   app container mounts that directory. `local/` is never captured or
+#   restored, so each box keeps its own token through a promote.
+#
+#   Idempotent. An install made before this moved carries the token in
+#   shared.env: that value is moved into the file (so the running pair of
+#   services keeps agreeing) and the line is removed.
+#   Reverse: delete the file; the next bootstrap generates a new one.
+secrets_standby_token_ensure() {
+  local dir="${VIBE_DIR}/standby/local" file old=""
+  file="${dir}/control.token"
+  mkdir -p "${VIBE_DIR}/standby"
+  install -d -m 700 "$dir"
+  if [[ -f "$VIBE_ENV_SHARED" ]]; then
+    old="$(grep -m1 '^STANDBY_CONTROL_TOKEN=' "$VIBE_ENV_SHARED" 2>/dev/null | cut -d= -f2- || true)"
+    old="${old#\"}"; old="${old%\"}"; old="${old#\'}"; old="${old%\'}"
+  fi
+  if [[ ! -s "$file" ]]; then
+    local value="$old"
+    if [[ ! "$value" =~ ^[A-Za-z0-9]{32,}$ ]]; then
+      value="$(openssl rand -hex 32)" || die "could not generate the Vibe Standby control token (openssl failed)." \
+        "Check openssl is installed: openssl version — then re-run: sudo bash ${APPLIANCE_DIR}/bootstrap.sh"
+    fi
+    ( umask 077; printf '%s\n' "$value" > "${file}.tmp" ) && mv -f "${file}.tmp" "$file" \
+      || die "could not write $file." "Check free disk and permissions: df -h ${VIBE_DIR}; ls -ld $dir — then re-run bootstrap."
+  fi
+  chmod 600 "$file"
+  if [[ -n "$old" || "$(grep -c '^STANDBY_CONTROL_TOKEN=' "$VIBE_ENV_SHARED" 2>/dev/null || true)" != "0" ]] && [[ -f "$VIBE_ENV_SHARED" ]]; then
+    # Temp file + rename: this file holds every core secret.
+    local tmp="${VIBE_ENV_SHARED}.standby-token.$$"
+    ( umask 077; grep -v '^STANDBY_CONTROL_TOKEN=' "$VIBE_ENV_SHARED" > "$tmp" || true ) \
+      && chmod --reference="$VIBE_ENV_SHARED" "$tmp" 2>/dev/null; mv -f "$tmp" "$VIBE_ENV_SHARED" \
+      || log_warn "could not remove STANDBY_CONTROL_TOKEN from shared.env; it is no longer used, but every container can still read it" \
+           "fix:sudo sed -i '/^STANDBY_CONTROL_TOKEN=/d' $VIBE_ENV_SHARED && sudo bash ${APPLIANCE_DIR}/bootstrap.sh"
+  fi
 }

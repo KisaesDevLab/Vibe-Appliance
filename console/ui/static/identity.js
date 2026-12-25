@@ -33,6 +33,13 @@
   const _bg        = new Map(); // slug -> break-glass verification from the product ({loading} | {error} | status)
   const _access    = new Map(); // slug -> {restricted} from the broker ({loading} | {error})
   let _data = null;
+  // The client portal's sign-in gate (GET /api/v1/identity/portal-gate):
+  // null while loading, {error} when the status could not be read.
+  let _portal = null;
+  // Key for the portal's in-flight action and output in _inflight/_lastOut.
+  const PORTAL_KEY = 'vibe-portal';
+  // Dropdowns whose unapplied choice a background reload must not reset.
+  const EDITABLE_SELECTS = 'select[data-mode-select], select[data-portal-access-select]';
 
   function esc(s) {
     return String(s == null ? '' : s)
@@ -129,19 +136,48 @@
     // password still signs in.
     const bg = _bg.get(a.slug);
     let bgPill;
+    const bgNotProvided = a.breakglassProvided === false || (bg && bg.provided === false);
     if (!a.registered) bgPill = '';
-    else if (!bg || bg.loading) bgPill = '<span class="badge badge--muted">break-glass: checking…</span>';
+    else if (bgNotProvided) {
+      bgPill = '<span class="badge badge--muted" title="' + esc((bg && bg.problems && bg.problems[0]) ||
+        'This app has no break-glass account by design: it keeps its own sign-in as the backup to single sign-on, so OIDC-only is not offered.') +
+        '">break-glass: not provided</span>';
+    } else if (!bg || bg.loading) bgPill = '<span class="badge badge--muted">break-glass: checking…</span>';
     else if (bg.error) bgPill = '<span class="badge badge--warn" title="' + esc(bg.error) + '">break-glass: unknown</span>';
-    else if (bg.ok) {
-      bgPill = '<span class="badge badge--good" title="' + esc(bg.passwordChecked
-        ? 'The product confirms the account is an active admin and the stored password signs in.'
-        : 'The product confirms the account is an active admin. This app version cannot verify the stored password; test the sign-in after any database restore.') +
-        '">break-glass verified</span>';
+    else if (bg.ok && bg.passwordChecked) {
+      bgPill = '<span class="badge badge--good" title="The product confirms the account is an active admin and the stored password signs in.">break-glass verified</span>';
+    } else if (bg.ok) {
+      // Ready, but the stored password was not proven: an adapter without
+      // verifyLocalPassword, or the verify command did not answer.
+      bgPill = '<span class="badge badge--warn" title="The product confirms the account is an active admin, but the stored password could not be checked (this app version cannot verify it, or the check did not answer). Test the sign-in at /login/local after any database restore.">break-glass: password unverified</span>';
     } else {
       bgPill = '<span class="badge badge--bad" title="' + esc((bg.problems || []).join(' • ')) + '">break-glass NOT ready</span>';
     }
-    const bgBlocksOidcOnly = !a.breakglass || (bg && !bg.loading && !bg.error && bg.ok === false);
-    const bgProblems = (bg && !bg.loading && !bg.error && bg.ok === false)
+    // Owner 2026-12-06: OIDC-only stays allowed when the password cannot be
+    // tested, but never silently.
+    const bgUnverified = !bgNotProvided && bg && !bg.loading && !bg.error && bg.ok && !bg.passwordChecked;
+    const bgUnverifiedNote = bgUnverified
+      ? '<p class="small" style="margin:0.5rem 0 0;padding:0.4rem 0.6rem;border-left:3px solid #d97706">' +
+          '<strong>Break-glass password not tested.</strong> The account is an active admin, but this version of ' + esc(a.displayName) +
+          ' cannot confirm the stored password still signs in. OIDC-only is allowed; test the password at ' +
+          '<span class="mono">/login/local</span> before relying on it, and after any database restore.</p>'
+      : '';
+    // A re-check after a database restore found this OIDC-only app's
+    // break-glass no longer verified (identity.sh recheck-breakglass). The
+    // mode was not changed; the operator must act.
+    const al = a.breakglassAlert;
+    const alertPill = al ? '<span class="badge badge--bad" title="' + esc((al.problems || []).join(' • ')) + '">break-glass ALERT</span>' : '';
+    const alertBox = al
+      ? '<div class="small" style="margin:0.5rem 0 0;padding:0.5rem 0.6rem;border-left:3px solid #dc2626">' +
+          '<strong>Break-glass failed its re-check after ' + esc(al.reason || 'a restore') + '</strong> (' + esc(al.at || '') + '). ' +
+          esc(a.displayName) + ' is still in OIDC-only: if single sign-on goes down, nobody can get in.' +
+          '<ul style="margin:0.3rem 0 0 1rem;padding:0">' + (al.problems || []).map(p => '<li>' + esc(p) + '</li>').join('') + '</ul>' +
+          '<div class="mono" style="margin-top:0.3rem">' + esc(al.fix || ('sudo vibe identity rotate-breakglass ' + a.slug)) + '</div>' +
+          '<div class="muted" style="margin-top:0.2rem">Clears when “Re-check break-glass” comes back verified, or when the app leaves OIDC-only.</div>' +
+        '</div>'
+      : '';
+    const bgBlocksOidcOnly = bgNotProvided || !a.breakglass || (bg && !bg.loading && !bg.error && bg.ok === false);
+    const bgProblems = (!bgNotProvided && bg && !bg.loading && !bg.error && bg.ok === false)
       ? '<div class="small" style="margin:0.5rem 0 0;padding:0.5rem 0.6rem;border-left:3px solid #dc2626">' +
           '<strong>Break-glass is not ready</strong> — if single sign-on goes down, nobody can get into ' + esc(a.displayName) + ' in OIDC-only mode.' +
           '<ul style="margin:0.3rem 0 0 1rem;padding:0">' + (bg.problems || []).map(p => '<li>' + esc(p) + '</li>').join('') + '</ul>' +
@@ -181,7 +217,7 @@
       '<article class="app-card" id="identity-app-' + esc(a.slug) + '">' +
         '<header class="app-card__head">' +
           '<h3 class="app-card__title">' + esc(a.displayName) + '</h3>' +
-          '<div class="app-card__badges">' + regPill + modePill + bgPill + detectedPill +
+          '<div class="app-card__badges">' + regPill + modePill + alertPill + bgPill + detectedPill +
             (a.edgeGate ? '<span class="badge" title="Caddy gates this app at the edge">edge-gated</span>' : '') +
           '</div>' +
         '</header>' +
@@ -191,7 +227,7 @@
           (a.breakglassService ? '<dt>break-glass in</dt><dd>' + esc(a.breakglassService) + '</dd>' : '') +
           (a.registered ? '<dt>break-glass sign-in</dt><dd><span class="mono">' + esc(a.breakglassIdentifier || 'vibe-breakglass') + '</span> at the app\'s <span class="mono">/login/local</span> page</dd>' : '') +
         '</dl>' +
-        bgProblems +
+        alertBox + bgProblems + bgUnverifiedNote +
         '<label class="muted small" style="display:block;margin:0.6rem 0 0.3rem">Sign-in mode' +
           '<select class="btn btn--ghost" style="display:block;width:100%;margin-top:0.25rem" data-mode-select="' + esc(a.slug) + '"' +
             (disableAll || !a.registered ? ' disabled' : '') +
@@ -216,17 +252,30 @@
               '<button class="btn btn--ghost" type="button" data-id-action="access" data-slug="' + esc(a.slug) + '"' +
                 (disableAll || !brokerReady || !acc || acc.loading || acc.error ? ' disabled' : '') + '>' +
                 (busy === 'access' ? 'Applying…' : 'Apply access') + '</button>' +
-              '<button class="btn btn--ghost" type="button" data-id-action="bgcheck" data-slug="' + esc(a.slug) + '"' +
-                (disableAll ? ' disabled' : '') + ' title="Ask the app again whether its break-glass account is usable">Re-check break-glass</button>' +
-              '<button class="btn btn--ghost" type="button" data-id-action="rotate-breakglass" data-slug="' + esc(a.slug) + '"' +
-                (disableAll ? ' disabled' : '') + '>' +
-                (busy === 'rotate-breakglass' ? 'Working…' : 'New break-glass password') + '</button>' +
+              (bgNotProvided ? '' :
+                '<button class="btn btn--ghost" type="button" data-id-action="bgcheck" data-slug="' + esc(a.slug) + '"' +
+                  (disableAll ? ' disabled' : '') + ' title="Ask the app again whether its break-glass account is usable">Re-check break-glass</button>' +
+                '<button class="btn btn--ghost" type="button" data-id-action="rotate-breakglass" data-slug="' + esc(a.slug) + '"' +
+                  (disableAll ? ' disabled' : '') + '>' +
+                  (busy === 'rotate-breakglass' ? 'Working…' : 'New break-glass password') + '</button>') +
             '</div>'
           : '') +
         (out != null
           ? '<pre class="app-card__output">' + esc(out) + '</pre>'
           : '<pre class="app-card__output" hidden></pre>') +
       '</article>';
+  }
+
+  // Break-glass re-check alerts (after a database restore), across apps.
+  function bgAlertsHtml(apps) {
+    const hit = (apps || []).filter(a => a.breakglassAlert);
+    if (!hit.length) return '';
+    return '<div class="small" role="alert" style="margin:0.6rem 0;padding:0.6rem 0.7rem;border-left:3px solid #dc2626">' +
+      '<strong>Break-glass alert</strong> — after a database restore, these OIDC-only apps no longer have a verified break-glass sign-in. ' +
+      'Their mode was not changed. If single sign-on goes down, nobody can get into them:' +
+      '<ul style="margin:0.3rem 0 0 1rem;padding:0">' + hit.map(a => '<li>' + esc(a.displayName || a.slug) + ' — ' +
+        esc(a.breakglassAlert.state || 'unknown') + ' after ' + esc(a.breakglassAlert.reason || 'a restore') + '</li>').join('') + '</ul>' +
+    '</div>';
   }
 
   // The box's LAN address changed under every rendered URL (DHCP).
@@ -246,6 +295,69 @@
       '</div>';
   }
 
+  // "Require Vibe Auth for the client portal": switched in Settings → Landing
+  // page; shown here with its state and who may sign in. The portal is the
+  // broker's edge-only "vibe-portal" registration (lib/identity.sh portal-gate).
+  function portalHtml(v) {
+    if (!v || !v.installed) return '';
+    const p = _portal;
+    const busy = _inflight.get(PORTAL_KEY);
+    const out = _lastOut.get(PORTAL_KEY);
+    const settingsLink = '<a href="/admin/settings">Settings → Landing page</a>';
+    let pill, body = '';
+    if (!p) {
+      pill = '<span class="badge badge--muted">checking…</span>';
+    } else if (p.error) {
+      pill = '<span class="badge badge--warn" title="' + esc(p.error) + '">status unknown</span>';
+      body = '<p class="muted small" style="margin:0.4rem 0 0">' + esc(p.error) + '</p>';
+    } else if (!p.required) {
+      pill = '<span class="badge badge--muted">open — no sign-in</span>';
+      body = '<p class="muted small" style="margin:0.4rem 0 0">Anyone who can reach the appliance sees the portal at ' +
+        '<span class="mono">/</span>. To require a Vibe Auth sign-in first, turn on “Require Vibe Auth for the client portal” in ' +
+        settingsLink + '. Vibe Auth accounts are firm accounts — your clients do not have one, so this makes the portal staff-only.</p>';
+    } else if (p.state === 'on') {
+      pill = '<span class="badge badge--good">requires Vibe Auth</span>';
+    } else {
+      pill = '<span class="badge badge--bad">closed — sign-in unavailable</span>';
+    }
+    if (p && !p.error && p.required) {
+      if ((p.problems || []).length) {
+        body += '<div class="small" style="margin:0.5rem 0 0;padding:0.5rem 0.6rem;border-left:3px solid #dc2626">' +
+          '<strong>Nobody can open the portal right now.</strong> It requires Vibe Auth, and:' +
+          '<ul style="margin:0.3rem 0 0 1rem;padding:0">' + p.problems.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>' +
+          'To reopen it without sign-in, turn the setting off in ' + settingsLink + '.</div>';
+      } else {
+        body += '<p class="muted small" style="margin:0.4rem 0 0">Visitors to <span class="mono">' + esc(p.baseUrl || '/') +
+          '</span> sign in with Vibe Auth before they see the portal. ' + settingsLink + ' turns this off.</p>';
+      }
+      if (p.registered) {
+        const known = p.restricted === true || p.restricted === false;
+        body += '' +
+          '<label class="muted small" style="display:block;margin:0.6rem 0 0.3rem">Who can open the portal' +
+            '<select class="btn btn--ghost" style="display:block;width:100%;margin-top:0.25rem" data-portal-access-select="1"' +
+              (busy || !known ? ' disabled' : '') + '>' +
+              '<option value="open"' + (p.restricted === false ? ' selected' : '') + '>Everyone in the firm</option>' +
+              '<option value="restricted"' + (p.restricted === true ? ' selected' : '') + '>Only people ticked for “Client portal” in Vibe Auth → Users (and administrators)</option>' +
+            '</select>' +
+          '</label>' +
+          '<div class="app-card__actions">' +
+            '<button class="btn btn--ghost" type="button" data-id-action="portal-access" data-slug="' + PORTAL_KEY + '"' +
+              (busy || !known || !(v.enabled && v.healthy) ? ' disabled' : '') + '>' +
+              (busy ? 'Applying…' : 'Apply access') + '</button>' +
+          '</div>';
+      }
+    }
+    return '' +
+      '<article class="app-card" id="identity-portal" style="margin-top:0.8rem">' +
+        '<header class="app-card__head">' +
+          '<h3 class="app-card__title">Client portal</h3>' +
+          '<div class="app-card__badges">' + pill + '</div>' +
+        '</header>' +
+        body +
+        (out != null ? '<pre class="app-card__output">' + esc(out) + '</pre>' : '') +
+      '</article>';
+  }
+
   function render() {
     const d = _data;
     if (!d) return;
@@ -261,7 +373,7 @@
       : !v.enabled
         ? 'Vibe Auth is not installed. ' + live.length + ' enabled app(s) can use it once it is.' + more
         : reg + ' of ' + live.length + ' enabled SSO-capable app(s) registered with Vibe Auth.' + more;
-    els.broker.innerHTML = brokerHtml(v) + driftHtml(v);
+    els.broker.innerHTML = brokerHtml(v) + bgAlertsHtml(live) + driftHtml(v) + portalHtml(v);
     els.list.innerHTML = live.length || pending.length
       ? live.map(a => appCardHtml(a, v)).join('') +
         (pending.length
@@ -271,7 +383,7 @@
       : '<p class="muted">No app on this appliance supports single sign-on yet. Apps appear here automatically ' +
         'when their manifest declares SSO or their running api answers <span class="mono">/auth/status</span>.</p>';
     els.rebase.disabled = !(v.installed && v.enabled);
-    for (const sel of section.querySelectorAll('select[data-mode-select]')) sel.dataset.rendered = sel.value;
+    for (const sel of section.querySelectorAll(EDITABLE_SELECTS)) sel.dataset.rendered = sel.value;
   }
 
   // ---------- data ----------
@@ -285,10 +397,25 @@
       els.error.textContent = '';
       render();
       void loadDetails();
+      void loadPortal();
     } catch (err) {
       els.error.hidden = false;
       els.error.textContent = 'Could not load SSO status: ' + err.message;
     }
+  }
+
+  // The portal gate's status asks the broker, so it fills in after the list.
+  async function loadPortal() {
+    try {
+      const r = await fetch('/api/v1/identity/portal-gate', { credentials: 'same-origin' });
+      let data = {};
+      try { data = await r.json(); } catch { /* non-JSON */ }
+      if (!r.ok) throw new Error(data.detail || data.error || ('HTTP ' + r.status));
+      _portal = data;
+    } catch (err) {
+      _portal = { error: 'Could not read the client portal’s sign-in status: ' + err.message };
+    }
+    render();
   }
 
   // Break-glass verification and access are asked of the product / broker per
@@ -338,6 +465,26 @@
     return ((data.stderr || '') + '\n' + (data.stdout || '')).trim() || 'done (exit 0)';
   }
 
+  async function pollHostResult(slug, id) {
+    const url = '/api/v1/identity/' + encodeURIComponent(slug) + '/host-result/' + encodeURIComponent(id);
+    const started = Date.now();
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      let r;
+      try {
+        r = await fetch(url, { credentials: 'same-origin' });
+      } catch {
+        continue; // a dropped poll is retried; the result waits on the server
+      }
+      let data = {};
+      try { data = await r.json(); } catch { /* non-JSON */ }
+      if (r.status !== 202) return { r, data };
+      if (Date.now() - started > 30 * 60 * 1000) {
+        return { r: { ok: false, status: 504 }, data: { error: 'still running on the host after 30 minutes (action ' + id + '); see sudo cat /opt/vibe/logs/host-actions/' + id + '.log' } };
+      }
+    }
+  }
+
   async function post(url, body) {
     const r = await fetch(url, {
       method: 'POST',
@@ -361,7 +508,11 @@
         ' is already stored in the firm password manager / Recovery Kit — ' +
         'if Vibe Auth is ever down, that account is the only way in.\n\n' +
         'The switch is refused unless the app itself confirms the break-glass account is usable ' +
-        '(active admin, any required second factor enrolled, stored password still signs in).');
+        '(active admin, any required second factor enrolled, stored password still signs in).' +
+        (_bg.get(a.slug) && _bg.get(a.slug).state === 'unverified'
+          ? '\n\nWARNING: ' + name + ' cannot test the stored break-glass password. The switch is allowed, but nothing ' +
+            'proves that password still signs in. Test it at ' + name + '\'s /login/local page first.'
+          : ''));
     }
     if (action === 'rotate-breakglass') {
       return window.confirm(
@@ -420,6 +571,21 @@
         return;
       }
       body = { restricted: want === 'restricted', seed };
+    } else if (action === 'portal-access') {
+      url = '/api/v1/identity/portal-gate/access';
+      const sel = section.querySelector('select[data-portal-access-select]');
+      const want = sel && sel.value;
+      const cur = _portal || {};
+      if (!want) return;
+      if ((want === 'restricted') === (cur.restricted === true)) { flash(slug, 'access is already ' + (cur.restricted ? 'restricted' : 'open to everyone in the firm')); return; }
+      let seed = 'none';
+      if (want === 'restricted') {
+        if (!window.confirm('Restrict the client portal?\n\nOnly people ticked for “Client portal” in Vibe Auth → Users, and vibe-admin members, will be able to open it. Everyone else sees “Permission denied” after signing in.')) return;
+        seed = window.confirm('Start with everyone who has an active account ticked, then untick people?\n\nOK = start with everyone\nCancel = start with administrators only') ? 'everyone' : 'none';
+      } else if (!window.confirm('Open the client portal to every firm user again?\n\nThe ticked list is kept in case you restrict it later.')) {
+        return;
+      }
+      body = { restricted: want === 'restricted', seed };
     } else if (action === 'rotate-breakglass') {
       if (!confirmFor(action, a)) return;
       body = { confirm: true };
@@ -431,7 +597,12 @@
     _lastOut.delete(slug);
     render();
     try {
-      const { r, data } = await post(url, body);
+      let { r, data } = await post(url, body);
+      if (r.status === 202 && data && data.hostAction) {
+        // Vibe Sentinel: the host does it (Sentinel's API restarts, a few
+        // minutes); ask for the result until it is there.
+        ({ r, data } = await pollHostResult(slug, data.hostAction));
+      }
       _lastOut.set(slug, outputText(r, data));
     } catch (err) {
       _lastOut.set(slug, 'request failed: ' + err.message);
@@ -530,7 +701,7 @@
   // not applied yet. They are skipped while any mode dropdown differs
   // from what it showed at render or has focus, and never overlap.
   function editing() {
-    for (const sel of section.querySelectorAll('select[data-mode-select]')) {
+    for (const sel of section.querySelectorAll(EDITABLE_SELECTS)) {
       if (sel === document.activeElement && document.hasFocus()) return true;
       // Compare with what the dropdown showed right after render, not with
       // the loaded mode: an env value outside the three options (hand edit,

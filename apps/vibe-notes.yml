@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: LicenseRef-VibeMyFirm-Community-1.0
+# Vibe Notes on Vibe Appliance. Goes to apps/vibe-notes.yml there.
+#
+# One container: the API, the admin site and the desktop installer. It updates its own database.
+# Attachments are in the data folder, which Vibe Standby copies and Vibe Backup does not.
+
+name: vibe
+
+services:
+  vibe-notes:
+    image: ghcr.io/kisaesdevlab/vibe-notes:${APP_TAG:-latest}
+    container_name: vibe-notes
+    restart: unless-stopped
+    init: true
+    env_file:
+      # appliance.env has the email and text settings. Not shared.env: it has the database's
+      # superuser password.
+      - /opt/vibe/env/appliance.env
+      - /opt/vibe/env/vibe-notes.env
+    volumes:
+      - /opt/vibe/data/apps/vibe-notes/data:/data/vibe-notes
+    networks:
+      - vibe_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:3110/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s

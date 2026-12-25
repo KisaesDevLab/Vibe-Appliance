@@ -85,9 +85,25 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
   // first's ingress and its teardown deletes the first's tunnel.
   // cloudflared-up.sh refuses that collision server-side; this just
   // stops it from happening in the first place.
-  function defaultTunnelName(domain) {
+  //
+  // `tag` is the appliance's hostname tag (HOST_TAG). Two appliances under
+  // ONE domain share the domain slug, so the tag is what keeps their
+  // tunnel names apart. (infra/cloudflared-up.sh's own fallback stays the
+  // plain 'vibe-appliance'; this wizard is what writes a unique name.)
+  //
+  // An appliance with no tag but its own main host label (vibe2) is told
+  // apart by that label instead: see tunnelNameSuffix().
+  function tunnelNameSuffix(hosts) {
+    if (!hosts) return '';
+    if (hosts.tag) return hosts.tag;
+    return (hosts.main && hosts.main.source === 'override') ? (hosts.main.label || '') : '';
+  }
+
+  function defaultTunnelName(domain, tag) {
     const slug = (domain || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-    return slug ? 'vibe-appliance-' + slug : 'vibe-appliance';
+    const t = (tag || '').toLowerCase().replace(/[^a-z0-9-]+/g, '').replace(/^-+|-+$/g, '');
+    if (!slug) return 'vibe-appliance';
+    return 'vibe-appliance-' + slug + (t ? '-' + t : '');
   }
 
   function escapeHtml(s) {
@@ -176,6 +192,156 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
   // sees it where the rest of the host-level controls already live,
   // not on every settings tab.
   const TAB_FOR_MAINTENANCE = 'System';
+
+  // GitHub access — the read-only token that lets this appliance pull
+  // private app images from ghcr.io. The token is entered here, verified
+  // by the server against GitHub before it is stored, and never shown
+  // again: the panel only reports whose token it is and what it can pull.
+  // Server: /api/v1/admin/github-access (console/server.js).
+  const GH_STATUS_TEXT = {
+    'not-set':       ['No token saved. Public apps install normally; private apps cannot be installed or updated.', ''],
+    'working':       ['Working — every app image can be pulled.', 'var(--good)'],
+    'partial':       ['Working, but this token cannot reach some images (listed below). Ask your vendor to grant access to them.', 'var(--warn)'],
+    'rejected':      ['GitHub rejects the saved token — it was revoked or has expired. Private apps cannot be installed or updated until you save a new one.', 'var(--bad)'],
+    'missing-scope': ['The saved token cannot read packages. Save one with the read:packages permission.', 'var(--bad)'],
+    'unknown':       ['Could not reach GitHub to check the token. Try Test again in a minute.', 'var(--warn)'],
+  };
+  const GH_IMAGE_TEXT = {
+    'public':      ['public', 'var(--text-muted)'],
+    'private-ok':  ['✓ private, pullable with your token', 'var(--good)'],
+    'needs-token': ['needs a GitHub token (private, or not published)', 'var(--warn)'],
+    'no-access':   ['not available to this token (no access, or not published)', 'var(--bad)'],
+    'unknown':     ['could not check', 'var(--text-muted)'],
+  };
+
+  function renderGithubAccessSection(host) {
+    const section = el('section', {
+      class: 'maintenance',
+      'aria-labelledby': 'gh-access-h',
+      'data-gh-access': '1',
+    });
+    section.appendChild(el('h2', { id: 'gh-access-h' }, ['GitHub access (private app images)']));
+    section.appendChild(el('p', { class: 'help' }, [
+      'Some Vibe apps are published as private images. Paste the read-only GitHub token your vendor sent you ',
+      'and click Save & verify. The token is checked with GitHub before it is stored, is never shown again, ',
+      'and is not included in backups — after restoring a backup, paste it again.',
+    ]));
+    const body = el('div', { 'data-gh-body': '1' }, [el('p', { class: 'help' }, ['Loading…'])]);
+    section.appendChild(body);
+    host.appendChild(section);
+    loadGithubAccess(section);
+  }
+
+  async function githubAccessCall(method, url, payload) {
+    const r = await fetch(url, {
+      method, credentials: 'same-origin',
+      headers: payload ? { 'Content-Type': 'application/json' } : {},
+      body: payload ? JSON.stringify(payload) : undefined,
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || data.ok === false) throw new Error(data.error || data.detail || ('HTTP ' + r.status));
+    return data;
+  }
+
+  // `keepToken`: a token the operator pasted whose save just failed for a
+  // transient reason; it is put back into the rebuilt input.
+  async function loadGithubAccess(section, data, notice, keepToken) {
+    const body = section.querySelector('[data-gh-body]');
+    if (!body) return;
+    if (!data) {
+      try { data = await githubAccessCall('GET', '/api/v1/admin/github-access'); }
+      catch (err) {
+        body.innerHTML = '';
+        body.appendChild(el('p', { class: 'help', style: 'color:var(--bad);' }, ['✗ Could not load GitHub access: ' + err.message]));
+        return;
+      }
+    }
+    body.innerHTML = '';
+    if (notice) body.appendChild(el('p', { class: 'help', style: 'color:' + notice[1] + ';font-weight:600;' }, [notice[0]]));
+
+    const [text, color] = GH_STATUS_TEXT[data.status] || GH_STATUS_TEXT.unknown;
+    const status = el('p', { class: 'help', style: color ? 'color:' + color + ';' : '' }, [text]);
+    body.appendChild(status);
+    const facts = [];
+    if (data.login) facts.push('Token belongs to GitHub user ' + data.login);
+    if (data.saved_at) facts.push('saved ' + new Date(data.saved_at).toLocaleString());
+    if (data.checked_at) facts.push('last checked ' + new Date(data.checked_at).toLocaleString());
+    if (facts.length) body.appendChild(el('p', { class: 'help', style: 'color:var(--text-muted);' }, [facts.join(' · ')]));
+    if (data.check_error) body.appendChild(el('p', { class: 'help', style: 'color:var(--warn);' }, ['Last check failed: ' + data.check_error]));
+
+    // Per-image reach — only images that are not simply public, so the
+    // operator sees what matters.
+    const interesting = (data.images || []).filter((i) => i.access !== 'public');
+    if (interesting.length) {
+      const ul = el('ul', { style: 'margin:0.3rem 0 0.5rem;padding-left:1.2rem;' });
+      for (const i of interesting) {
+        const [t, c] = GH_IMAGE_TEXT[i.access] || GH_IMAGE_TEXT.unknown;
+        const apps = (i.apps || []).map((a) => a.displayName).join(', ');
+        ul.appendChild(el('li', { style: 'padding:0.1rem 0;' }, [
+          el('span', { class: 'mono' }, [i.image]),
+          el('span', { class: 'help', style: 'color:' + c + ';' }, [' — ' + t + (apps ? ' (' + apps + ')' : '')]),
+        ]));
+      }
+      body.appendChild(ul);
+    }
+
+    // Entry form.
+    const form = el('div', { style: 'display:grid;gap:0.3rem;max-width:32rem;margin-top:0.4rem;' });
+    form.appendChild(el('label', { for: 'gh-token', style: 'font-weight:600;font-size:0.9em;' },
+      [data.status === 'not-set' ? 'GitHub token' : 'Replace the token']));
+    const input = el('input', {
+      id: 'gh-token', type: 'password', autocomplete: 'off', spellcheck: 'false',
+      placeholder: 'ghp_…',
+      style: 'padding:0.4rem 0.6rem;border:1px solid var(--border);border-radius:4px;background:var(--surface);font:inherit;',
+    });
+    if (keepToken) input.value = keepToken;
+    form.appendChild(input);
+    body.appendChild(form);
+
+    const cta = el('div', { class: 'cta-row', style: 'gap:0.5rem;align-items:center;flex-wrap:wrap;margin-top:0.5rem;' });
+    const busy = (btn, label) => { for (const b of cta.querySelectorAll('button')) b.disabled = true; btn.textContent = label; };
+    const saveBtn = el('button', { type: 'button', class: 'btn' }, ['Save & verify']);
+    saveBtn.addEventListener('click', async () => {
+      const token = input.value.trim();
+      if (!token) { input.focus(); return; }
+      busy(saveBtn, 'Verifying…');
+      try {
+        const d = await githubAccessCall('POST', '/api/v1/admin/github-access', { token });
+        input.value = '';
+        loadGithubAccess(section, d, ['✓ Token verified and saved.', 'var(--good)']);
+      } catch (err) {
+        // Keep the paste: a transient failure (GitHub unreachable, the
+        // check timing out) should cost one more click, not a hunt for
+        // the token. The re-render below rebuilds the input, so the
+        // value is carried over explicitly.
+        loadGithubAccess(section, data, ['✗ ' + err.message, 'var(--bad)'], token);
+      }
+    });
+    cta.appendChild(saveBtn);
+
+    if (data.status !== 'not-set') {
+      const testBtn = el('button', { type: 'button', class: 'btn btn--ghost' }, ['Test']);
+      testBtn.addEventListener('click', async () => {
+        busy(testBtn, 'Testing…');
+        try { loadGithubAccess(section, await githubAccessCall('POST', '/api/v1/admin/github-access/test')); }
+        catch (err) { loadGithubAccess(section, data, ['✗ ' + err.message, 'var(--bad)']); }
+      });
+      cta.appendChild(testBtn);
+
+      const removeBtn = el('button', { type: 'button', class: 'btn btn--ghost' }, ['Remove']);
+      removeBtn.addEventListener('click', async () => {
+        if (!window.confirm('Remove the GitHub token?\n\nApps that are already running keep running. Private apps can no longer be installed or updated until a token is saved again.')) return;
+        busy(removeBtn, 'Removing…');
+        try { loadGithubAccess(section, await githubAccessCall('DELETE', '/api/v1/admin/github-access'), ['Token removed.', 'var(--text-muted)']); }
+        catch (err) { loadGithubAccess(section, data, ['✗ ' + err.message, 'var(--bad)']); }
+      });
+      cta.appendChild(removeBtn);
+    }
+    body.appendChild(cta);
+    body.appendChild(el('p', { class: 'help', style: 'margin-top:0.4rem;' }, [
+      'Removing or revoking the token does not stop apps that are already running; it only matters the next time an app is installed or updated.',
+    ]));
+  }
 
   function renderMaintenanceSection(host) {
     const section = el('section', {
@@ -689,6 +855,12 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
     if (!confirmTest(field)) return;
 
     const payload = collectCategoryValues();
+    // A per-app Test (Apps tab) must be answered from THAT app's saved
+    // secrets (/opt/vibe/env/<slug>.env), not the appliance-wide ones;
+    // withSavedSecrets on the server reads this to know which file.
+    if (state.activeTab === 'Apps' && state.activeAppSlug) {
+      payload._scope = 'app:' + state.activeAppSlug;
+    }
 
     // SMS test needs an explicit recipient that isn't in the form.
     // Prompt the operator for it and add to the payload. Validate E.164
@@ -1064,6 +1236,13 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
       'aria-selected': state.activeTab === 'Customer landing' ? 'true' : 'false',
       onclick: () => selectTab('Customer landing'),
     }, ['Customer landing']));
+    // A link may name the tab in the URL fragment (/admin/settings#System
+    // from an app card's "Open GitHub access").
+    if (!state.activeTab) {
+      let fromHash = '';
+      try { fromHash = decodeURIComponent((window.location.hash || '').slice(1)); } catch { /* malformed */ }
+      if (fromHash && cats.includes(fromHash)) state.activeTab = fromHash;
+    }
     if (!state.activeTab) state.activeTab = cats[0] || 'Apps';
     selectTab(state.activeTab);
   }
@@ -1144,6 +1323,7 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
     // produce a System tab for some reason, the section still renders
     // here so prune isn't unreachable.
     if (cat === TAB_FOR_MAINTENANCE) {
+      renderGithubAccessSection(panelEl);
       renderMaintenanceSection(panelEl);
     }
 
@@ -1162,6 +1342,7 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
     // Tunnel wizard is rendered earlier in this branch (above the
     // form) so it leads the tab; DDNS goes after.
     if (cat === 'Network') {
+      renderHostnamesSection(panelEl);
       renderDdnsSection(panelEl);
       renderTailscaleSection(panelEl);
     }
@@ -1232,6 +1413,98 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
   // per-host result list. The Force-update button calls
   // /api/v1/admin/ddns/update which bypasses the IP-unchanged
   // short-circuit on the server side.
+  // Hostnames this appliance serves — read-only, straight from the
+  // server's resolver (lib/vibe_hosts.py via /api/v1/admin/hostnames), so
+  // the operator sees what the Hostname tag and the per-host labels
+  // actually produce before pointing DNS at them. Each row says where the
+  // name comes from and whether the Cloudflare Tunnel publishes it.
+  function renderHostnamesSection(host) {
+    const section = el('section', {
+      class: 'maintenance',
+      'aria-labelledby': 'hostnames-h',
+      'data-hostnames-section': '1',
+    });
+    section.appendChild(el('h2', { id: 'hostnames-h' }, ['Hostnames this appliance serves']));
+    const row = el('div', { class: 'maintenance__row' });
+    const body = el('div', { 'data-hostnames-body': '1' }, [el('p', { class: 'help' }, ['Loading…'])]);
+    const cta = el('div', { class: 'cta-row', style: 'gap:0.5rem;align-items:center;' });
+    cta.appendChild(el('button', {
+      type: 'button', class: 'btn btn--ghost',
+      onclick: () => loadHostnames(section),
+    }, ['Refresh']));
+    row.appendChild(body);
+    row.appendChild(cta);
+    section.appendChild(row);
+    host.appendChild(section);
+    loadHostnames(section);
+  }
+
+  async function loadHostnames(section) {
+    const body = section.querySelector('[data-hostnames-body]');
+    if (!body) return;
+    let hm;
+    try {
+      const r = await fetch('/api/v1/admin/hostnames', { credentials: 'same-origin' });
+      hm = await r.json();
+      if (!r.ok || !hm.ok) throw new Error((hm && (hm.detail || hm.error)) || ('HTTP ' + r.status));
+    } catch (err) {
+      body.innerHTML = '';
+      body.appendChild(el('p', { class: 'help', style: 'color:var(--bad);' }, [
+        '✗ Could not resolve hostnames: ' + err.message,
+      ]));
+      return;
+    }
+    body.innerHTML = '';
+    if (hm.mode !== 'domain' || !hm.domain) {
+      body.appendChild(el('p', { class: 'help' }, [
+        'Hostnames apply in Public domain mode only. In ' + _modeLabel(hm.mode) +
+        ' mode every app is reached under one address with a path per app.',
+      ]));
+      return;
+    }
+    const summary = [
+      'Routing: ' + (hm.routingMode === 'subdomain-per-app' ? 'subdomain per app' : 'single host, path per app'),
+      'Hostname tag: ' + (hm.tag || 'none'),
+      'Bare domain: ' + (hm.apexOwned ? 'served by this appliance' : 'left to another appliance'),
+    ];
+    body.appendChild(el('p', { class: 'help' }, [summary.join(' · ')]));
+
+    const SOURCE = {
+      default:  'built-in name',
+      tagged:   'built-in name + hostname tag',
+      'main-label': 'main host label + built-in name',
+      override: 'set by you',
+      applied:  'in use by the app',
+    };
+    const KIND = { main: 'Console and path-routed apps', apex: 'Redirects to the main host', infra: 'Admin tool', app: 'App', extra: 'App' };
+    const sourceOf = (h) => {
+      if (h.kind === 'main') return hm.main.source;
+      if (h.kind === 'infra') return (hm.infra[h.key] || {}).source;
+      const app = (hm.apps || {})[h.slug] || {};
+      if (h.kind === 'app') return (app.primary || {}).source;
+      if (h.kind === 'extra') return ((app.extras || []).find((e) => e.name === h.name) || {}).source;
+      return '';
+    };
+    const list = el('ul', { style: 'margin:0.3rem 0 0;padding-left:1.2rem;' });
+    for (const h of (hm.hosts || [])) {
+      const what = h.kind === 'infra' ? KIND.infra + ' (' + h.key + ')'
+        : h.kind === 'app' ? KIND.app + ' (' + h.slug + ')'
+        : h.kind === 'extra' ? KIND.extra + ' (' + h.slug + ', ' + h.name + ')'
+        : KIND[h.kind] || h.kind;
+      const src = SOURCE[sourceOf(h)] || '';
+      const li = el('li', { style: 'padding:0.12rem 0;' });
+      li.appendChild(el('span', { class: 'mono' }, [h.fqdn]));
+      li.appendChild(el('span', { class: 'help', style: 'color:var(--text-muted);' }, [
+        ' — ' + what + (src ? ' · ' + src : '') + (h.tunnel ? ' · published by the tunnel' : ' · LAN/Tailscale only'),
+      ]));
+      list.appendChild(li);
+    }
+    body.appendChild(list);
+    body.appendChild(el('p', { class: 'help', style: 'margin-top:0.4rem;' }, [
+      'An app keeps the name it was last enabled with: after changing the Hostname tag or a subdomain, saving re-enables the affected apps and this list follows.',
+    ]));
+  }
+
   function renderDdnsSection(host) {
     const section = el('section', {
       class: 'maintenance',
@@ -1502,7 +1775,14 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
       style: 'display:grid;gap:0.7rem;margin-top:0.6rem;max-width:42rem;',
     });
 
-    const sel = { mode: currentMode, domain: currentDomain, email: currentEmail };
+    // tunnel_subdomain is the MAIN host label (state.config). 'vibe' is
+    // the built-in default; the hostname tag is applied to it server-side.
+    const currentTunnelSub = (cfg.tunnel_subdomain || 'vibe').trim() || 'vibe';
+    const sel = {
+      mode: currentMode, domain: currentDomain, email: currentEmail,
+      tunnelSub: currentTunnelSub,
+      current: { domain: currentDomain, email: currentEmail, tunnelSub: currentTunnelSub },
+    };
 
     const repaint = () => renderModeOptions(selWrap, sel, currentMode, tsStatus, section, repaint);
     body.appendChild(selWrap);
@@ -1701,12 +1981,21 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
       wrap.appendChild(row);
     }
 
-    if (sel.mode === currentMode) {
+    if (sel.mode === currentMode && currentMode !== 'domain') {
       // No-op — nothing to switch to.
       wrap.appendChild(el('p', { class: 'help', style: 'margin-top:0.3rem;color:var(--text-muted);' }, [
         'Pick a different mode to see the switch dialog.',
       ]));
       return;
+    }
+    // Already in domain mode: the domain, the ACME email and the main host
+    // label are editable in place — "Apply changes" re-renders routing the
+    // same way a mode switch does. (This used to be a dead end: the label
+    // could only be changed by re-running bootstrap.sh.)
+    if (sel.mode === currentMode) {
+      wrap.appendChild(el('p', { class: 'help', style: 'margin-top:0.3rem;color:var(--text-muted);' }, [
+        'Edit the values below and click Apply changes, or pick a different mode.',
+      ]));
     }
 
     // Per-mode prereq UI.
@@ -1728,6 +2017,24 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         oninput: (e) => { sel.email = e.target.value.trim(); _refreshSwitchBtn(wrap, sel, currentMode, tsStatus, section); },
       });
       grid.appendChild(eInput);
+      grid.appendChild(el('label', { style: 'font-weight:600;font-size:0.9em;margin-top:0.2rem;' }, ['Main host label']));
+      const hInput = el('input', {
+        type: 'text', value: sel.tunnelSub || 'vibe',
+        placeholder: 'vibe',
+        style: 'padding:0.4rem 0.6rem;border:1px solid var(--border);border-radius:4px;background:var(--surface);font:inherit;',
+        oninput: (e) => { sel.tunnelSub = e.target.value.trim().toLowerCase(); _refreshSwitchBtn(wrap, sel, currentMode, tsStatus, section); },
+      });
+      grid.appendChild(hInput);
+      grid.appendChild(el('p', { class: 'help', style: 'margin:0;' }, [
+        'The <label> in https://<label>.<domain> that fronts the console and every path-routed app. ',
+        'Leave it as "vibe" for the default; a Hostname tag (below, under Network settings) is added to the default automatically, ',
+        'so a second appliance on the same domain becomes vibe-<tag>. A label you type here is used exactly as written, ',
+        'and when you change it and no Hostname tag is set it also names the admin tools: label "vibe2" gives vibe2-cockpit, vibe2-portainer and vibe2-backup. ',
+        'Those three are never published through the Cloudflare Tunnel, so create a DNS record for each new name, ',
+        'and run "sudo bash /opt/vibe/appliance/bootstrap.sh" on the host so Cockpit accepts its new name. ',
+        'App hosts such as client.<domain> do not change with this label; use the Hostname tag or the Subdomain setting of that app for those. ',
+        'One DNS label: lowercase letters, digits and dashes.',
+      ]));
       wrap.appendChild(grid);
     } else if (sel.mode === 'tailscale') {
       const tsRunning = tsStatus.daemon_state === 'Running';
@@ -1762,6 +2069,12 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         disabled = true; blockReason = 'Enter a valid domain.';
       } else if (!sel.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sel.email)) {
         disabled = true; blockReason = 'Enter a valid ACME contact email.';
+      } else if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(sel.tunnelSub || '')) {
+        disabled = true; blockReason = 'Enter a valid main host label (lowercase letters, digits, dashes).';
+      } else if (sel.mode === currentMode && sel.current
+                 && sel.domain === sel.current.domain && sel.email === sel.current.email
+                 && sel.tunnelSub === sel.current.tunnelSub) {
+        disabled = true; blockReason = 'No changes to apply.';
       }
     } else if (sel.mode === 'tailscale' && tsStatus.daemon_state !== 'Running') {
       disabled = true; blockReason = 'Connect Tailscale first.';
@@ -1770,7 +2083,7 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
     const btn = el('button', {
       type: 'button', class: 'btn',
       onclick: () => doModeSwitch(sel, currentMode, section, tsStatus),
-    }, ['Switch to ' + _modeLabel(sel.mode)]);
+    }, [sel.mode === currentMode ? 'Apply changes' : 'Switch to ' + _modeLabel(sel.mode)]);
     btn.disabled = disabled;
     cta.appendChild(btn);
     if (disabled && blockReason) {
@@ -1782,10 +2095,11 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
   const _MODE_SWITCH_COPY = {
     'lan->domain':       "Apps will become reachable at https://<app>.{domain}. Requires ports 80 + 443 reachable from the public internet for Let's Encrypt cert issuance. Continue?",
     'lan->tailscale':    'Apps will be reachable only via https://<host>.<tailnet>.ts.net/<app>. Clients without Tailscale lose access. The public landing page stays on the LAN. Continue?',
-    'domain->lan':       "Public domain access stops. Apps reachable only on LAN IP. Connect's client portal breaks for non-LAN clients. The Let's Encrypt certs go stale (harmless). Continue?",
-    'domain->tailscale': "Public domain access stops. Apps reachable only via the tailnet. Connect's client portal breaks for non-Tailscale clients. Continue?",
+    'domain->lan':       "Public domain access stops. Apps reachable only on LAN IP. Client-facing app pages stop working for clients outside the LAN. The Let's Encrypt certs go stale (harmless). Continue?",
+    'domain->tailscale': "Public domain access stops. Apps reachable only via the tailnet. Client-facing app pages stop working for clients not on Tailscale. Continue?",
     'tailscale->lan':    'Tailnet URLs continue to work as long as Tailscale stays connected, but Caddy stops listening on :443. Apps reachable on the LAN IP. Continue?',
     'tailscale->domain': "Apps will become reachable at https://<app>.{domain}. Requires ports 80 + 443 reachable for cert issuance. Tailnet URLs continue to work in parallel. Continue?",
+    'domain->domain':    "This changes the appliance's public hostnames (main host: https://{host}.{domain}). Every enabled app is re-rendered and restarted, and the Cloudflare Tunnel is re-provisioned if it is on. Old bookmarks and links stop working. Continue?",
   };
 
   async function doModeSwitch(sel, currentMode, section, tsStatus) {
@@ -1807,7 +2121,8 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
 
     const copyKey = currentMode + '->' + sel.mode;
     const tmpl = _MODE_SWITCH_COPY[copyKey] || 'Switch to ' + _modeLabel(sel.mode) + '?';
-    let msg = tmpl.replace('{domain}', sel.domain || '<domain>');
+    let msg = tmpl.replace(/\{domain\}/g, sel.domain || '<domain>')
+                  .replace(/\{host\}/g, sel.tunnelSub || 'vibe');
     // When Tailscale is running and the transition doesn't already
     // mention it (lan↔domain), reassure the operator that the
     // tailnet URL survives the switch.
@@ -1830,6 +2145,7 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
           mode: sel.mode,
           domain: sel.mode === 'domain' ? sel.domain : undefined,
           email:  sel.mode === 'domain' ? sel.email  : undefined,
+          tunnel_subdomain: sel.mode === 'domain' ? (sel.tunnelSub || undefined) : undefined,
         }),
         // 15 min, not 120s: the switch re-renders every enabled app's
         // env and bounces containers; an early abort shows a false
@@ -1852,7 +2168,7 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
       body.innerHTML = '';
       body.appendChild(el('p', null, [
         el('span', { style: 'color:var(--good);font-weight:600;' }, [
-          '✓ Switched to ' + _modeLabel(data.to),
+          (data.from === data.to ? '✓ Changes applied to ' : '✓ Switched to ') + _modeLabel(data.to),
         ]),
       ]));
       if (data.warnings && data.warnings.length) {
@@ -2038,14 +2354,31 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
       // crashed mid-request) left the wizard stuck on the LOADING
       // screen forever — operator's only escape was a full page reload.
       // 10s is generous; healthy round-trips are <100ms.
-      const [stateCfg, appsResp, statusResp] = await Promise.all([
+      const [stateCfg, appsResp, statusResp, hostsResp] = await Promise.all([
         fetchStateConfig(),
         fetchWithTimeout('/api/v1/apps', { credentials: 'same-origin' }, 10_000).catch(() => null),
         fetchWithTimeout('/api/v1/admin/cloudflare/status', { credentials: 'same-origin' }, 10_000).catch(() => null),
+        fetchWithTimeout('/api/v1/admin/hostnames', { credentials: 'same-origin' }, 10_000).catch(() => null),
       ]);
       wiz.domain           = stateCfg.domain;
       wiz.tunnelSubdomain  = stateCfg.tunnel_subdomain || 'vibe';
       wiz.currentMode      = stateCfg.mode;
+
+      // The server-resolved host map (lib/vibe_hosts.py): the labels this
+      // appliance actually serves, with the hostname tag and any operator
+      // override applied. The wizard prints hostnames from it instead of
+      // assuming vibe / cockpit / portainer / backup. If it can't be
+      // fetched the built-in labels above stay in place.
+      wiz.hosts = null;
+      if (hostsResp && hostsResp.ok) {
+        try {
+          const hm = await hostsResp.json();
+          if (hm && hm.ok && hm.main) {
+            wiz.hosts = hm;
+            wiz.tunnelSubdomain = hm.main.label || wiz.tunnelSubdomain;
+          }
+        } catch { /* keep the fallbacks */ }
+      }
 
       if (appsResp && appsResp.ok) {
         try {
@@ -2115,7 +2448,7 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
           if (data.tunnel_name) {
             wiz.tunnelName = data.tunnel_name;
           } else if (wiz.domain) {
-            wiz.tunnelName = defaultTunnelName(wiz.domain);
+            wiz.tunnelName = defaultTunnelName(wiz.domain, tunnelNameSuffix(wiz.hosts));
           }
 
           // Bootstrap state transitions from default IDLE:
@@ -2556,6 +2889,22 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
     // the tunnel by definition in the single-hostname routing model.
     // To change which apps are public, enable/disable them on the
     // Apps tab.
+    // Hostnames Caddy serves that the tunnel never publishes: the apex +
+    // www (only when this appliance owns the bare domain) and the infra
+    // hosts, under whatever labels the operator gave them.
+    function notTunnelledHosts() {
+      const dom = wiz.domain || '<your-domain>';
+      const hm = wiz.hosts;
+      if (!hm || !hm.infra) {
+        return [dom, 'www.' + dom, 'cockpit.' + dom, 'portainer.' + dom, 'backup.' + dom];
+      }
+      const out = hm.apexOwned === false ? [] : [dom, 'www.' + dom];
+      for (const key of ['cockpit', 'portainer', 'backup']) {
+        if (hm.infra[key] && hm.infra[key].label) out.push(hm.infra[key].label + '.' + dom);
+      }
+      return out;
+    }
+
     function renderReachableList() {
       if (!wiz.enabledApps.length) {
         return el('p', { class: 'help', style: 'color:var(--warn);' }, [
@@ -2576,7 +2925,11 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         const li = el('li', { style: 'padding:0.15rem 0;' });
         li.appendChild(el('span', { style: 'font-weight:600;' }, [a.displayName]));
         li.appendChild(document.createTextNode(' — '));
-        const primaryUrl = a.rootServedOnly
+        // In subdomain-per-app routing EVERY app owns a hostname; this
+        // list used to print the path form regardless of the routing mode.
+        const perApp = !!(wiz.hosts && wiz.hosts.routingMode === 'subdomain-per-app');
+        const ownHost = a.rootServedOnly || perApp;
+        const primaryUrl = ownHost
           ? 'https://' + (a.effectiveSubdomain || a.subdomain) + '.' + dom + '/'
           : 'https://' + host + '/' + pathPrefix(a) + '/';
         li.appendChild(el('span', { class: 'mono' }, [primaryUrl]));
@@ -2604,7 +2957,9 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
             subLi.appendChild(el('span', { style: 'color:var(--text-muted);' }, [' (' + sd.audience + ')']));
           }
           subLi.appendChild(document.createTextNode(' — '));
-          subLi.appendChild(el('span', { class: 'mono' }, ['https://' + sd.name + '.' + dom + '/']));
+          // sd.label is the host label actually served (tag / operator
+          // override applied); sd.name is the manifest's surface name.
+          subLi.appendChild(el('span', { class: 'mono' }, ['https://' + (sd.label || sd.name) + '.' + dom + '/']));
           wrap.appendChild(subLi);
         }
       }
@@ -2782,10 +3137,7 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
       }
       section.appendChild(el('p', { class: 'help', style: 'margin-top:0.2rem;' }, [
         el('strong', null, ['Not exposed via tunnel (LAN/Tailscale-only): ']),
-        wiz.domain || '<your-domain>', ', www.', wiz.domain || '<your-domain>',
-        ', cockpit.', wiz.domain || '<your-domain>',
-        ', portainer.', wiz.domain || '<your-domain>',
-        ', backup.', wiz.domain || '<your-domain>',
+        notTunnelledHosts().join(', '),
       ]));
 
       // Drift warning. Enabling an app that needs its OWN hostname
@@ -3449,8 +3801,9 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         ));
       }
       // Secondary: MagicDNS HTTPS URL — only when Tailscale Serve
-      // has been approved at the tailnet admin AND `tailscale serve
-      // --bg --https=443 http://127.0.0.1:80` is configured.
+      // has been approved at the tailnet admin AND a serve rule proxies
+      // to local Caddy (port 443 in tailscale mode, 8443 otherwise;
+      // magicdns_url carries the port).
       if (data.serve_configured && data.magicdns_url) {
         body.appendChild(_tailscaleUrlRow(
           'Also at: ', data.magicdns_url,
@@ -3479,7 +3832,7 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         ]));
         steps.appendChild(el('li', null, [
           'Run ',
-          el('span', { class: 'mono' }, ['sudo tailscale serve --bg --https=443 http://127.0.0.1:80']),
+          el('span', { class: 'mono' }, [data.serve_command || 'sudo tailscale serve --bg --https=8443 http://127.0.0.1:80']),
           ' on the host. First time only: it returns a URL like ',
           el('span', { class: 'mono' }, ['login.tailscale.com/f/serve?node=...']),
           ' — open it and approve Serve for the tailnet.',
@@ -3852,19 +4205,10 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         const parsed = Date.parse(ts);
         const days = Number.isFinite(parsed) ? Math.floor((Date.now() - parsed) / 86400000) : null;
         const human = Number.isFinite(parsed) ? new Date(parsed).toLocaleString() : ts;
-        let connectGate = '';
-        // Vibe-Connect blocks vault uploads after 30 days without a
-        // backup. Surface the countdown when the data is fresh enough
-        // to compute, so operators see the deadline before it bites.
-        if (days != null && days >= 0) {
-          const remaining = 30 - days;
-          if (remaining <= 0)        connectGate = ' Vibe-Connect vault uploads are now BLOCKED (30-day stale-backup gate tripped).';
-          else if (remaining <= 7)   connectGate = ` ${remaining} day(s) until Vibe-Connect blocks new vault uploads.`;
-        }
         lastLine.style.color = (days != null && days > 30) ? 'var(--bad)'
                              : (days != null && days > 7)  ? 'var(--warn)'
                              : 'var(--text-muted)';
-        lastLine.textContent = `Last backup: ${human} (${data.last_backup.jobs} job(s) configured).${connectGate}`;
+        lastLine.textContent = `Last backup: ${human} (${data.last_backup.jobs} job(s) configured).`;
       } else if (data.probe_error) {
         lastLine.style.color = 'var(--text-muted)';
         lastLine.textContent = 'Last-backup status unavailable (' + data.probe_error + '). Open Duplicati for backup history.';
@@ -4719,6 +5063,145 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
     }
     panelEl.appendChild(form);
     updateConditionals();
+
+    // Manifest-declared actions (manifest.adminActions), loaded after the
+    // form so a slow `docker inspect` never delays the settings.
+    const actionsWrap = el('section', { 'data-admin-actions': slug });
+    panelEl.appendChild(actionsWrap);
+    renderAppActions(slug, actionsWrap);
+  }
+
+  // ---------- app actions (manifest.adminActions) ----------------------
+  // Fixed commands the console runs in the app's own container. A SECRET
+  // result (a setup or reset link) is shown once in this panel with a
+  // Copy button and kept nowhere else: not in state, not in localStorage,
+  // and it is cleared when the operator leaves the tab.
+  async function renderAppActions(slug, wrap) {
+    let data;
+    try {
+      const r = await fetchWithTimeout('/api/v1/apps/' + encodeURIComponent(slug) + '/admin-actions',
+        { credentials: 'same-origin' }, 20000);
+      if (!r.ok) return;
+      data = await r.json();
+    } catch { return; }
+    if (!data || !Array.isArray(data.actions) || !data.actions.length) return;
+    if (state.activeAppSlug !== slug || !wrap.isConnected) return;
+
+    wrap.textContent = '';
+    wrap.appendChild(el('h3', {
+      style: 'margin: 1.6rem 0 0.4rem; font-size: 1rem; color: #6b4423;',
+    }, ['Actions']));
+    for (const a of data.actions) {
+      wrap.appendChild(renderAppAction(slug, a, !!(data.running || {})[a.service],
+        () => renderAppActions(slug, wrap)));
+    }
+  }
+
+  function renderAppAction(slug, action, running, recheck) {
+    const box = el('div', { class: 'settings-field', 'data-action': action.id });
+    box.appendChild(el('label', null, [action.label]));
+    if (action.helpText) box.appendChild(el('p', { class: 'help' }, [action.helpText]));
+
+    const inputs = {};
+    for (const p of action.params || []) {
+      const id = 'act-' + slug + '-' + action.id + '-' + p.name;
+      box.appendChild(el('label', { for: id, style: 'font-weight:normal;' }, [p.label]));
+      const input = el('input', {
+        id, type: p.validate === 'email' ? 'email' : 'text',
+        placeholder: p.placeholder || '', autocomplete: 'off', spellcheck: 'false',
+      });
+      inputs[p.name] = input;
+      box.appendChild(input);
+    }
+
+    const row = el('div', { class: 'cta-row', style: 'margin-top:0.4rem;gap:0.5rem;' });
+    const btn = el('button', { type: 'button', class: 'btn' }, [action.label]);
+    row.appendChild(btn);
+    box.appendChild(row);
+    const out = el('div', { 'aria-live': 'polite' });
+    box.appendChild(out);
+
+    if (!running) {
+      btn.setAttribute('disabled', 'disabled');
+      out.appendChild(el('p', { class: 'help' }, [
+        'Available once the app is enabled and running. ',
+        el('button', {
+          type: 'button', class: 'btn btn--ghost',
+          style: 'padding:0.1rem 0.5rem;font-size:0.85em;',
+          onclick: () => recheck(),
+        }, ['Check again']),
+      ]));
+    }
+
+    btn.addEventListener('click', async () => {
+      const params = {};
+      for (const [name, input] of Object.entries(inputs)) params[name] = input.value.trim();
+      if (action.confirm && !window.confirm(action.confirm)) return;
+      out.textContent = '';
+      btn.setAttribute('disabled', 'disabled');
+      const orig = btn.textContent;
+      btn.textContent = 'Working…';
+      try {
+        const r = await fetchWithTimeout(
+          '/api/v1/apps/' + encodeURIComponent(slug) + '/admin-actions/' + encodeURIComponent(action.id),
+          {
+            method: 'POST', credentials: 'same-origin', cache: 'no-store',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ params }),
+          }, 330000);
+        const body = await r.json().catch(() => ({}));
+        if (r.ok && body.ok) {
+          if (body.secret) {
+            renderSecretResult(out, body.stdout, body.stderr);
+          } else {
+            out.appendChild(el('p', { class: 'help', style: 'color:var(--ok, #2f7a3b);white-space:pre-wrap;' },
+              ['✓ ' + (body.stdout || 'Done.')]));
+          }
+        } else {
+          const msg = body.stderr || body.hint || body.detail || body.message || body.error || ('HTTP ' + r.status);
+          out.appendChild(el('p', { class: 'help', style: 'color:var(--bad, #a04040);white-space:pre-wrap;' },
+            ['✗ ' + msg]));
+          if (body.hint && body.stderr) out.appendChild(el('p', { class: 'help' }, [body.hint]));
+        }
+      } catch (err) {
+        out.appendChild(el('p', { class: 'help', style: 'color:var(--bad, #a04040);' },
+          ['✗ ' + _friendlyError(err)]));
+      } finally {
+        btn.removeAttribute('disabled');
+        btn.textContent = orig;
+      }
+    });
+    return box;
+  }
+
+  function renderSecretResult(out, link, note) {
+    if (note) out.appendChild(el('p', { class: 'help', style: 'white-space:pre-wrap;' }, [note]));
+    const field = el('input', {
+      type: 'text', readonly: 'readonly', class: 'mono', value: link,
+      'aria-label': 'One-time link', style: 'width:100%;',
+    });
+    out.appendChild(field);
+    const row = el('div', { class: 'cta-row', style: 'margin-top:0.4rem;gap:0.5rem;' });
+    row.appendChild(el('button', {
+      type: 'button', class: 'btn btn--ghost',
+      onclick: async (e) => {
+        try {
+          await navigator.clipboard.writeText(link);
+          e.target.textContent = 'Copied';
+        } catch {
+          field.select();
+          e.target.textContent = 'Press Ctrl+C to copy';
+        }
+      },
+    }, ['Copy']));
+    row.appendChild(el('button', {
+      type: 'button', class: 'btn btn--ghost',
+      onclick: () => { out.textContent = ''; },
+    }, ['Hide']));
+    out.appendChild(row);
+    out.appendChild(el('p', { class: 'help' }, [
+      'This link is a password: send it only to that person, and do not paste it into tickets or chat. It is not saved anywhere; it disappears when you leave this page.',
+    ]));
   }
 
   // Per-app field renderer. For 'both'-scope fields, distinguishes
@@ -5064,6 +5547,7 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         break;
       case 'rolled-back':
         html = `<strong>Rolled back.</strong> Reason: ${escapeHtml(data.reason || 'unknown')}.<br>` +
+               (data.detail ? `${escapeHtml(data.detail)}<br>` : '') +
                `Env files restored from ${escapeHtml(data.snapshot || 'snapshot')}. Original config running again.`;
         break;
       case 'degraded':

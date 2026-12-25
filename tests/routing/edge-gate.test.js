@@ -79,7 +79,7 @@ function render({ edgeGate, providerEnabled, mode }) {
   fs.writeFileSync(envFile, `CLOUDFLARE_TUNNEL_ENABLED=false\nDOMAIN_ROUTING_MODE=${mode === 'perapp' ? 'subdomain-per-app' : 'single-host'}\n`);
   const out = path.join(dir, 'Caddyfile');
   execFileSync('python3', [pyFile, path.join(REPO, 'caddy', 'Caddyfile.tmpl'), path.join(REPO, 'caddy', 'snippets'), manifests, stateFile, out],
-    { env: { ...process.env, TEST_APPLIANCE_ENV: envFile } });
+    { env: { ...process.env, TEST_APPLIANCE_ENV: envFile, PYTHONPATH: path.join(REPO, 'lib') } });
   return fs.readFileSync(out, 'utf8');
 }
 
@@ -100,7 +100,7 @@ for (const mode of ['lan', 'single', 'perapp']) {
       'public paths are excluded on the matcher, not via a sibling handle');
     assert.match(caddy, /forward_auth @vibe_tb_gated vibe-auth-authentik-server:9000 \{/,
       'the gate is scoped by that matcher');
-    assert.match(caddy, /uri \/auth\/outpost\.goauthentik\.io\/auth\/caddy/);
+    assert.match(caddy, /uri \/outpost\.goauthentik\.io\/auth\/caddy/);
     assert.doesNotMatch(caddy, /handle @vibe_tb_public/,
       'the old public-path handle is gone (it never bypassed the gate)');
   });

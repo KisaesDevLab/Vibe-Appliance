@@ -22,15 +22,36 @@ USAGE
   vibe <command> [args]
 
 COMMANDS
+  menu                         Full-screen menu: manage everything below with
+                               the arrow keys, no commands to type.
+  apps                         List the apps, their status and updates.
+  services                     List the core services (Caddy, Postgres, Redis,
+                               console, …): running or not, and why not.
+  restart <service|app>        Restart a core service (a stopped one is
+                               started again) or an app's running containers,
+                               then check it came back healthy.
+  health  <app>                Ask an app's health endpoint once.
+  netcheck                     Diagnose slow or failing downloads: this
+                               server vs inside Docker, DNS, registries, MTU,
+                               Tailscale exit node. Read-only.
+  disk                         Disk space, and what Docker uses.
+  self-update [--no-follow | --status]
+                               Update the appliance itself (runs on its own;
+                               a dropped SSH session does not stop it).
   doctor [--json]              Run diagnostics and print PASS/WARN/FAIL.
   enable  <slug>               Bring an app online.
   disable <slug>               Take an app offline (data preserved).
   identity <action> [slug]     Vibe Auth single sign-on: status|register|rotate|
                                disable|mode <slug> [local|both|oidc_only],
                                breakglass-status|rotate-breakglass <slug>,
+                               recheck-breakglass [slug], breakglass-alerts,
                                access <slug> [open|restricted] [everyone|none],
                                setup-token, rebase, address-drift,
-                               reapply-address, register-all, disable-all.
+                               reapply-address, register-all, disable-all,
+                               sync-idp-name (every registered app's sign-in
+                               button to the firm name from the setup wizard),
+                               portal-gate status|on|off|access (the client
+                               portal's Vibe Auth sign-in).
   prune-orphans [--dry-run]    Remove containers no enabled app defines any
                                more (leftovers from a disabled app or a
                                renamed service). --dry-run only lists them.
@@ -66,6 +87,34 @@ cmd="${1:-}"
 shift || true
 
 case "$cmd" in
+  menu)
+    exec /bin/bash "${APPLIANCE_DIR}/lib/menu.sh" "$@"
+    ;;
+  apps)
+    exec python3 "${APPLIANCE_DIR}/lib/menu_data.py" table
+    ;;
+  services)
+    exec python3 "${APPLIANCE_DIR}/lib/menu_data.py" services
+    ;;
+  restart|health)
+    exec /bin/bash "${APPLIANCE_DIR}/lib/app-ops.sh" "$cmd" "$@"
+    ;;
+  netcheck)
+    exec /bin/bash "${APPLIANCE_DIR}/lib/net-diagnose.sh" "$@"
+    ;;
+  disk)
+    echo "Disk space:"
+    df -h / /opt/vibe 2>/dev/null | awk 'NR==1 || !seen[$0]++' | sed 's/^/  /' || true
+    echo
+    echo "Used by Docker (RECLAIMABLE is what 'clean up' could free):"
+    docker system df 2>/dev/null | sed 's/^/  /' || echo "  Docker is not answering."
+    echo
+    echo "Free space by removing unused images (rollback images are kept):"
+    echo "  sudo bash ${APPLIANCE_DIR}/prune-images.sh"
+    ;;
+  self-update)
+    exec /bin/bash "${APPLIANCE_DIR}/lib/self-update-launch.sh" "$@"
+    ;;
   doctor)
     exec "${APPLIANCE_DIR}/doctor.sh" "$@"
     ;;
@@ -79,9 +128,11 @@ case "$cmd" in
     # Vibe Auth single sign-on lifecycle for products — see lib/identity.sh:
     #   vibe identity status|register|rotate|disable|mode <slug> [mode]
     #   vibe identity breakglass-status|rotate-breakglass <slug>
+    #   vibe identity recheck-breakglass [slug] | breakglass-alerts
     #   vibe identity access <slug> [open|restricted] [everyone|none]
     #   vibe identity setup-token | rebase | address-drift | reapply-address
-    #   vibe identity register-all | disable-all
+    #   vibe identity register-all | disable-all | sync-idp-name
+    #   vibe identity portal-gate status|on|off|access [open|restricted] [everyone|none]
     exec /bin/bash "${APPLIANCE_DIR}/lib/identity.sh" "$@"
     ;;
   prune-orphans)

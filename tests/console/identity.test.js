@@ -18,7 +18,7 @@ const SLUG_RE = /^[a-z][a-z0-9-]+$/;
 const MANIFESTS = {
   'vibe-auth': { slug: 'vibe-auth', displayName: 'Vibe Auth', provides: ['identity'], sso: { capable: false } },
   'vibe-tb':   { slug: 'vibe-tb', displayName: 'Trial Balance', sso: { capable: true, breakglassService: 'vibe-tb-api' } },
-  'vibe-1040': { slug: 'vibe-1040', displayName: 'Vibe 1040', sso: { capable: true, edgeGate: true } },
+  'vibe-1040': { slug: 'vibe-1040', displayName: 'Vibe 1040', sso: { capable: true, edgeGate: true, breakglassProvided: false } },
   'vibe-plain': { slug: 'vibe-plain', displayName: 'Plain' },
   // Routed but without an sso block — the shape of a product whose
   // vendored manifest predates its SSO support.
@@ -133,7 +133,8 @@ test('registers every route with requireAdmin first', () => {
 test('GET /api/v1/identity aggregates sso-capable apps and the broker', async () => {
   const { app, spawnScript } = setup({
     'status vibe-auth': { stdout: statusJson({ slug: 'vibe-auth' }) },
-    'status vibe-tb':   { stdout: statusJson({ slug: 'vibe-tb', registered: true, mode: 'both', breakglass: true, issuer: 'https://auth.example/realm' }) },
+    'status vibe-tb':   { stdout: statusJson({ slug: 'vibe-tb', registered: true, mode: 'both', breakglass: true, issuer: 'https://auth.example/realm',
+      breakglassAlert: { slug: 'vibe-tb', state: 'not_ready', reason: 'update --rollback --with-db', problems: ['the stored password no longer signs in'] } }) },
     'status vibe-1040': { code: 3, stderr: 'env file missing — run enable first' },
     'setup-token':      { stdout: JSON.stringify({ token: 'tok-secret', done: false, url: 'https://auth.example/setup' }) },
   });
@@ -155,6 +156,16 @@ test('GET /api/v1/identity aggregates sso-capable apps and the broker', async ()
   assert.equal(t1040.registered, false);
   assert.match(t1040.error, /env file missing/);
   assert.equal(t1040.edgeGate, true);
+  // D33: the manifest's "no break-glass by design" reaches the panel; absent means provided.
+  assert.equal(t1040.breakglassProvided, false);
+  assert.equal(tb.breakglassProvided, true);
+  // A re-check alert after a database restore reaches the panel unchanged.
+  assert.equal(tb.breakglassAlert.state, 'not_ready');
+  assert.equal(tb.breakglassAlert.reason, 'update --rollback --with-db');
+  // The list never docker-execs into products: verification loads lazily (GET …/breakglass).
+  for (const c of spawnScript.calls.filter(c => c[1] === 'status' && c[2] !== 'vibe-auth')) {
+    assert.equal(c[3], '--no-verify', 'status ' + c[2] + ' must skip break-glass verification');
+  }
 
   assert.equal(b.vibeAuth.installed, true);
   assert.equal(b.vibeAuth.slug, 'vibe-auth');
@@ -481,4 +492,255 @@ test('no drift → the field is absent (nothing to show)', async () => {
   });
   const res = await call(app, 'GET /api/v1/identity', {});
   assert.equal(res.body.vibeAuth.addressDrift, undefined);
+});
+
+// ----- client portal (LANDING_REQUIRE_VIBE_AUTH) ---------------------------
+
+test('portal-gate routes: admin-gated, registered before the :slug routes, no slug in argv', async () => {
+  const { app, spawnScript } = setup({
+    'portal-gate status': { stdout: JSON.stringify({ slug: 'vibe-portal', required: true, state: 'on', problems: [] }) },
+    'portal-gate access': { stdout: JSON.stringify({ slug: 'vibe-portal', restricted: false }) },
+  });
+  for (const k of ['GET /api/v1/identity/portal-gate', 'GET /api/v1/identity/portal-gate/access', 'POST /api/v1/identity/portal-gate/access']) {
+    assert.ok(app.routes[k], 'missing ' + k);
+    assert.equal(app.routes[k][0], requireAdmin, k + ' must be admin-gated');
+  }
+  const keys = Object.keys(app.routes);
+  assert.ok(keys.indexOf('GET /api/v1/identity/portal-gate') < keys.indexOf('GET /api/v1/identity/:slug'),
+    '"portal-gate" must never be read as a slug');
+  assert.ok(keys.indexOf('POST /api/v1/identity/portal-gate/access') < keys.indexOf('POST /api/v1/identity/:slug/access'));
+
+  const st = await call(app, 'GET /api/v1/identity/portal-gate');
+  assert.equal(st.body.state, 'on');
+  assert.deepEqual(spawnScript.calls[0].slice(1), ['portal-gate', 'status']);
+
+  const read = await call(app, 'GET /api/v1/identity/portal-gate/access');
+  assert.equal(read.body.restricted, false);
+  assert.deepEqual(spawnScript.calls[1].slice(1), ['portal-gate', 'access']);
+});
+
+test('portal-gate access: restrict with a seed, open; bad bodies never reach the script', async () => {
+  const { app, spawnScript } = setup({
+    'portal-gate access': { stdout: JSON.stringify({ slug: 'vibe-portal', restricted: true, seeded: 0 }) },
+  });
+  const put = await call(app, 'POST /api/v1/identity/portal-gate/access', { body: { restricted: true, seed: 'none' } });
+  assert.equal(put.statusCode, 200);
+  assert.deepEqual(spawnScript.calls[0].slice(1), ['portal-gate', 'access', 'restricted', 'none']);
+  await call(app, 'POST /api/v1/identity/portal-gate/access', { body: { restricted: false } });
+  assert.deepEqual(spawnScript.calls[1].slice(1), ['portal-gate', 'access', 'open', 'none']);
+
+  const bad1 = await call(app, 'POST /api/v1/identity/portal-gate/access', { body: { restricted: 'yes' } });
+  assert.equal(bad1.statusCode, 400);
+  const bad2 = await call(app, 'POST /api/v1/identity/portal-gate/access', { body: { restricted: true, seed: 'all' } });
+  assert.equal(bad2.statusCode, 400);
+  assert.equal(spawnScript.calls.length, 2);
+});
+
+test('portal-gate status: a script failure is a 500 with the reason, not a crash', async () => {
+  const { app } = setup({ 'portal-gate status': { code: 1, stderr: 'boom' } });
+  const res = await call(app, 'GET /api/v1/identity/portal-gate');
+  assert.equal(res.statusCode, 500);
+  assert.match(res.body.detail, /boom/);
+});
+
+// ----- firm name on every product's sign-in button -----------------------
+//
+// Once the broker reports its setup wizard done, GET /api/v1/identity starts
+// `identity.sh sync-idp-name` in the background, under the global lock, and
+// stops once it has converged.
+
+const settle = () => new Promise((r) => setTimeout(r, 20));
+const SYNC_BASE = {
+  'status vibe-auth': { stdout: statusJson({ slug: 'vibe-auth' }) },
+  'status vibe-tb':   { stdout: statusJson({ slug: 'vibe-tb', registered: true }) },
+  'status vibe-1040': { stdout: statusJson({ slug: 'vibe-1040' }) },
+};
+const syncCalls = (spawnScript) => spawnScript.calls.filter((c) => c[1] === 'sync-idp-name');
+
+function fakeLock({ busy = false } = {}) {
+  const lock = { busy, taken: [], released: 0 };
+  lock.fn = (action) => {
+    if (lock.busy) return null;
+    lock.taken.push(action);
+    return () => { lock.released += 1; };
+  };
+  return lock;
+}
+
+test('setup done: the firm-name sync runs once in the background, under the global lock', async () => {
+  const lock = fakeLock();
+  const { app, spawnScript } = setup({
+    ...SYNC_BASE,
+    'setup-token':   { stdout: JSON.stringify({ token: null, done: true, url: 'https://auth.example/admin' }) },
+    'sync-idp-name': { stdout: JSON.stringify({ ready: true, updated: ['vibe-tb'], unchanged: [], skipped: [], failed: [] }) },
+  }, { tryGlobalLock: lock.fn });
+  const res = await call(app, 'GET /api/v1/identity');
+  assert.equal(res.statusCode, 200, 'the panel answers without waiting on the sync');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 1);
+  assert.deepEqual(syncCalls(spawnScript)[0].slice(1), ['sync-idp-name']);
+  assert.equal(lock.taken.length, 1);
+  assert.equal(lock.released, 1, 'the lock is released when the script exits');
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 1, 'converged: later panel loads do not run it again');
+});
+
+test('setup not done: no firm-name sync (the broker still has its default name)', async () => {
+  const lock = fakeLock();
+  const { app, spawnScript } = setup({
+    ...SYNC_BASE,
+    'setup-token': { stdout: JSON.stringify({ token: 'tok', done: false, url: 'https://auth.example/setup' }) },
+  }, { tryGlobalLock: lock.fn });
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 0);
+  assert.equal(lock.taken.length, 0);
+});
+
+test('firm-name sync: a busy lock or a failed product means another try on the next panel load', async () => {
+  const lock = fakeLock({ busy: true });
+  const answers = {
+    ...SYNC_BASE,
+    'setup-token':   { stdout: JSON.stringify({ token: null, done: true }) },
+    'sync-idp-name': { code: 1, stdout: JSON.stringify({ ready: true, updated: [], unchanged: [], skipped: [], failed: ['vibe-tb'] }) },
+  };
+  const { app, spawnScript } = setup(answers, { tryGlobalLock: lock.fn });
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 0, 'busy: nothing spawned');
+  lock.busy = false;
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 1);
+  answers['sync-idp-name'] = { stdout: JSON.stringify({ ready: true, updated: ['vibe-tb'], unchanged: [], skipped: [], failed: [] }) };
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 2, 'a failure re-arms it');
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 2);
+  assert.equal(lock.released, 2);
+});
+
+test('firm-name sync never runs without a res-less lock, and server.js passes one', async () => {
+  const { app, spawnScript } = setup({
+    ...SYNC_BASE,
+    'setup-token': { stdout: JSON.stringify({ token: null, done: true }) },
+  });
+  await call(app, 'GET /api/v1/identity');
+  await settle();
+  assert.equal(syncCalls(spawnScript).length, 0);
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', '..', 'console', 'server.js'), 'utf8');
+  assert.match(src, /require\('\.\/identity'\)\(app, \{[\s\S]*?tryGlobalLock[\s\S]*?\}\);/);
+  assert.match(src, /function tryGlobalLock\(action\) \{\n\s+if \(globalLockHeld\(\) \|\| selfUpdateRunning\(\) \|\| SLUG_LOCKS\.size\) return null;/);
+});
+
+// ----- Vibe Sentinel: actions on the host, status from the host fact -----
+
+const SENTINEL_MANIFESTS = {
+  ...MANIFESTS,
+  'sentinel-core': { slug: 'sentinel-core', displayName: 'Sentinel Core', runtime: 'sentinel',
+    sso: { capable: true, breakglassService: 'sentinel-api' } },
+};
+
+function setupSentinel({ fact, hostAnswer } = {}) {
+  const app = fakeApp();
+  const spawnScript = fakeSpawner({ access: { code: 0, stdout: '{"restricted":false}' } });
+  const hostCalls = [];
+  registerIdentityRoutes(app, {
+    requireAdmin, MANIFESTS: SENTINEL_MANIFESTS, APPLIANCE_DIR: '/opt/vibe/appliance', VIBE_DIR: '/opt/vibe',
+    SLUG_RE, log: noopLog, spawnScript,
+    readState: () => ({ apps: {}, host_services: fact ? { 'sso:sentinel-core': fact } : {} }),
+    runOnHost: async (slug, verb) => { hostCalls.push([slug, verb]); return hostAnswer || { code: 0, stdout: '', stderr: '' }; },
+  });
+  return { app, spawnScript, hostCalls };
+}
+
+test('Sentinel: register, mode and break-glass run on the host, never in the container', async () => {
+  const { app, spawnScript, hostCalls } = setupSentinel();
+  await call(app, 'POST /api/v1/identity/:slug/register', { params: { slug: 'sentinel-core' } });
+  await call(app, 'POST /api/v1/identity/:slug/mode', { params: { slug: 'sentinel-core' }, body: { mode: 'both' } });
+  await call(app, 'GET /api/v1/identity/:slug/breakglass', { params: { slug: 'sentinel-core' } });
+  assert.deepEqual(hostCalls, [['sentinel-core', 'register'], ['sentinel-core', 'mode:both'], ['sentinel-core', 'breakglass-status']]);
+  assert.equal(spawnScript.calls.length, 0, 'identity.sh never ran in the container for Sentinel');
+});
+
+test('Sentinel: who may sign in only talks to the broker, so it stays in the container', async () => {
+  const { app, spawnScript, hostCalls } = setupSentinel();
+  await call(app, 'GET /api/v1/identity/:slug/access', { params: { slug: 'sentinel-core' } });
+  assert.equal(hostCalls.length, 0);
+  assert.equal(spawnScript.calls.length, 1);
+});
+
+test("Sentinel: the status row is the host's report, with no host action per load", async () => {
+  const detail = JSON.stringify({ slug: 'sentinel-core', registered: true, mode: 'both', enabled: true, declared: true });
+  const { app, spawnScript, hostCalls } = setupSentinel({ fact: { status: 'reported', at: '2026-12-10T12:00:00Z', detail } });
+  const res = await call(app, 'GET /api/v1/identity/:slug', { params: { slug: 'sentinel-core' } });
+  assert.equal(res.body.registered, true);
+  assert.equal(res.body.enabled, true, 'installed on the host counts as enabled');
+  assert.equal(res.body.reportedAt, '2026-12-10T12:00:00Z');
+  assert.equal(hostCalls.length + spawnScript.calls.length, 0);
+});
+
+test('Sentinel: before the host has reported, the row says so', async () => {
+  const { app } = setupSentinel();
+  const res = await call(app, 'GET /api/v1/identity/:slug', { params: { slug: 'sentinel-core' } });
+  assert.equal(res.body.registered, false);
+  assert.match(res.body.error, /has not reported Sentinel's single sign-on yet/);
+});
+
+test('Sentinel: without host actions the console says the host is needed', async () => {
+  const app = fakeApp();
+  registerIdentityRoutes(app, {
+    requireAdmin, MANIFESTS: SENTINEL_MANIFESTS, APPLIANCE_DIR: '/opt/vibe/appliance', VIBE_DIR: '/opt/vibe',
+    SLUG_RE, log: noopLog, spawnScript: fakeSpawner({}),
+  });
+  const res = await call(app, 'POST /api/v1/identity/:slug/register', { params: { slug: 'sentinel-core' } });
+  assert.ok(res.statusCode >= 500);
+  assert.match(JSON.stringify(res.body), /runs on the host/);
+});
+
+test('Sentinel: a long action answers 202 at once; the result is polled', async () => {
+  const app = fakeApp();
+  const results = new Map();
+  const started = [];
+  registerIdentityRoutes(app, {
+    requireAdmin, MANIFESTS: SENTINEL_MANIFESTS, APPLIANCE_DIR: '/opt/vibe/appliance', VIBE_DIR: '/opt/vibe',
+    SLUG_RE, log: noopLog, spawnScript: fakeSpawner({}),
+    startOnHost: (slug, verb) => { started.push([slug, verb]); return '1700000000000-deadbeef'; },
+    hostResult: (id) => results.get(id) || null,
+  });
+  const queued = await call(app, 'POST /api/v1/identity/:slug/register', { params: { slug: 'sentinel-core' } });
+  assert.equal(queued.statusCode, 202);
+  assert.equal(queued.body.hostAction, '1700000000000-deadbeef');
+  assert.deepEqual(started, [['sentinel-core', 'register']]);
+
+  const req = { params: { slug: 'sentinel-core', id: '1700000000000-deadbeef' } };
+  const pending = await call(app, 'GET /api/v1/identity/:slug/host-result/:id', req);
+  assert.equal(pending.statusCode, 202);
+
+  results.set('1700000000000-deadbeef', { code: 0, stdout: 'password: once', stderr: 'registered' });
+  const done = await call(app, 'GET /api/v1/identity/:slug/host-result/:id', req);
+  assert.equal(done.statusCode, 200);
+  assert.equal(done.body.stdout, 'password: once');
+
+  const bad = await call(app, 'GET /api/v1/identity/:slug/host-result/:id', { params: { slug: 'sentinel-core', id: '../../etc' } });
+  assert.equal(bad.statusCode, 400);
+  const other = await call(app, 'GET /api/v1/identity/:slug/host-result/:id', { params: { slug: 'vibe-tb', id: '1700000000000-deadbeef' } });
+  assert.equal(other.statusCode, 404);
+});
+
+test('Sentinel: a host error is reported as is, not as a missing identity.sh', async () => {
+  const app = fakeApp();
+  registerIdentityRoutes(app, {
+    requireAdmin, MANIFESTS: SENTINEL_MANIFESTS, APPLIANCE_DIR: '/opt/vibe/appliance', VIBE_DIR: '/opt/vibe',
+    SLUG_RE, log: noopLog, spawnScript: fakeSpawner({}),
+    startOnHost: () => '1700000000000-deadbeef',
+    hostResult: () => ({ code: null, stdout: '', stderr: '', spawnError: 'the host did not pick up the request' }),
+  });
+  const res = await call(app, 'GET /api/v1/identity/:slug/host-result/:id', { params: { slug: 'sentinel-core', id: '1700000000000-deadbeef' } });
+  assert.equal(res.statusCode, 500);
+  assert.match(res.body.detail, /did not pick up/);
+  assert.doesNotMatch(res.body.detail, /identity\.sh present/);
 });

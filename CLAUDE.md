@@ -4,7 +4,7 @@ Operational notes for Claude Code working in this repo. Read this first every se
 
 ## What this is
 
-The Vibe Appliance is a meta-installer for Kurt's Vibe product family. It runs on Ubuntu 24.04 LTS (DigitalOcean droplet or bare metal/VM, equally) and composes Vibe-Trial-Balance, Vibe-MyBooks, Vibe-Connect, Vibe-Tax-Research-Chat, Vibe-Payroll-Time, Vibe-1040, and Vibe-Printer alongside Tailscale, Caddy, Portainer, Cockpit, and Duplicati on a single host. (Vibe-GLM-OCR and Vibe-Shield were removed 2026-07-24.)
+The Vibe Appliance is a meta-installer for Kurt's Vibe product family. It runs on Ubuntu 24.04 LTS (DigitalOcean droplet or bare metal/VM, equally) and composes Vibe-Trial-Balance, Vibe-MyBooks, Vibe-Tax-Research-Chat, Vibe-Payroll-Time, Vibe-1040, Vibe-Printer, and Vibe Notes alongside Tailscale, Caddy, Portainer, Cockpit, and Duplicati on a single host. (Vibe-GLM-OCR and Vibe-Shield were removed 2026-07-24; Vibe-Connect was removed 2026-12-06.)
 
 The audience is novice CPAs installing this on their own infrastructure. **Failure recovery is more important than the happy path.** Past attempts failed on cascading novice failures — that is the single problem this design exists to solve.
 
@@ -29,7 +29,7 @@ See `docs/PLAN.md` §1 for the canonical file tree. Key anchors:
 - `docker-compose.yml` — core only (Caddy, Postgres, Redis, Console).
 - `apps/<slug>.yml` — per-app compose overlays. Use GHCR images. Do not duplicate per-app Postgres/Redis services — point them at the shared instances.
 - `caddy/Caddyfile.tmpl` + `caddy/snippets/{domain,lan,tailscale}.conf` — templated; rendered by bootstrap.
-- `console/` — Node 20 + Express + SQLite. Reads manifests. Renders landing + admin pages.
+- `console/` — Node 24 + Express + SQLite. Reads manifests. Renders landing + admin pages.
 - `env-templates/` — env templates per app. Bootstrap renders to `/opt/vibe/env/<slug>.env`.
 - `infra/` — `tailscale-up.sh`, `portainer-up.sh`, `cockpit-install.sh`, `duplicati-up.sh`.
 

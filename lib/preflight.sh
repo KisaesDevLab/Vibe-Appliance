@@ -235,6 +235,34 @@ _preflight_port_check() {
   ss -Hltn "sport = :${port}" 2>/dev/null | head -n1
 }
 
+# True when EVERY listener on the port is tailscaled bound to a tailnet
+# address (100.64.0.0/10 or fd7a:115c:a1e0::/48). That is what
+# `tailscale serve --https=<port>` (infra/tailscale-up.sh) leaves behind:
+# tailscaled binds the port on its tailnet IP only, pinned to the
+# tailscale0 device. Without root, ss -p shows no process names, so
+# this returns false and the generic check applies.
+_preflight_port_tailscale_only() {
+  local port="$1"
+  local lines
+  lines="$(ss -Hltnp "sport = :${port}" 2>/dev/null)"
+  [[ -n "$lines" ]] || return 1
+  local line local_addr
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" == *'"tailscaled"'* ]] || return 1
+    local_addr="$(awk '{print $4}' <<<"$line")"
+    local_addr="${local_addr#[}"
+    case "$local_addr" in
+      100.*) # 100.64.0.0/10 → second octet 64..127
+        local o2="${local_addr#100.}"; o2="${o2%%.*}"
+        [[ "$o2" =~ ^[0-9]+$ ]] && (( o2 >= 64 && o2 <= 127 )) || return 1 ;;
+      fd7a:115c:a1e0:*) ;;
+      *) return 1 ;;
+    esac
+  done <<<"$lines"
+  return 0
+}
+
 preflight_port() {
   local port="$1"
   local owner_container="${2:-vibe-caddy}"
@@ -247,6 +275,30 @@ preflight_port() {
     local who=""
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
       who="$(ss -Hltnp "sport = :${port}" 2>/dev/null | head -n1)"
+    fi
+
+    # Tailscale Serve: on a re-run in tailscale mode, tailscaled holding
+    # the port on the tailnet IP is our own `tailscale serve` rule, not a
+    # conflict — Caddy binds 127.0.0.1 in that mode (_write_compose_env_file
+    # in bootstrap.sh), and tailscaled's socket is pinned to tailscale0, so
+    # the two coexist. In domain/LAN mode Caddy binds 0.0.0.0, which the
+    # kernel refuses while tailscaled holds the same port, so it stays a
+    # failure there, with a hint aimed at the actual cause.
+    if _preflight_port_tailscale_only "$port"; then
+      if [[ "${CONFIG_MODE:-}" == "tailscale" ]]; then
+        log_check_pass "$title (tailnet address held by tailscale serve; Caddy binds 127.0.0.1)"
+        return 0
+      fi
+      log_check_fail "$title" \
+        "Tailscale Serve is listening on port ${port} of this host's tailnet address, so Caddy cannot publish ${port} in ${CONFIG_MODE:-this} mode." \
+        "cause:Someone ran \`tailscale serve\` or \`tailscale funnel\` on port ${port} by hand. (Outside tailscale mode this appliance serves its tailnet address on 8443, and bootstrap moves its own older :443 rule there before this check.)" \
+        "cause:Moving this appliance's own rule off :443 failed just now; the warning above this check says why." \
+        "diagnose:sudo tailscale serve status" \
+        "fix:Turn off only the :${port} rule (Tailscale and other Serve rules keep running): sudo tailscale serve --https=${port} off" \
+        "fix:For the tailnet HTTPS address in this mode: sudo tailscale serve --bg --https=8443 http://127.0.0.1:80" \
+        "fix:Re-run bootstrap. Pre-flight should now pass."
+      [[ -n "$who" ]] && printf '        Listener: %s\n\n' "$who" >&2 || true
+      return 1
     fi
 
     # Idempotency: if our own container is already running, the port
@@ -371,7 +423,7 @@ preflight_emergency_ports() {
     # this list matches the compose publishes exactly.
     log_check_warn "Emergency-access ports" \
       "Could not read the emergency-proxy port list from docker-compose.yml; falling back to the known set. If bootstrap later fails with 'port is already allocated', that's the cause."
-    ports="5171 5172 5174 5175 5176 5177 5178 5179 5180 5181 5182 5183 5191 5192 5193 5194 5197 5198 5199"
+    ports="5171 5172 5174 5175 5176 5177 5180 5183 5191 5192 5193 5194 5197 5198 5199"
   fi
   for p in $ports; do
     if ! preflight_port "$p" vibe-emergency-proxy; then
@@ -501,6 +553,18 @@ preflight_https_soft() {
 preflight_sentinel_host_prereqs() {
   local mdir="${APPLIANCE_DIR:-/opt/vibe/appliance}/console/manifests"
   [[ -d "$mdir" ]] || return 0
+  # Whether Sentinel is installed on this host, for the console's catalog
+  # (it cannot see /etc/vibe-sentinel). The merged compose file is written
+  # only after the installer's preflight passes; config.json is not proof,
+  # since the installer saves it before checking anything.
+  if [[ -s /etc/vibe-sentinel/compose.yml ]]; then
+    state_set_host_service sentinel installed
+    # Sentinel's single sign-on status, for the console's panel (it cannot
+    # read /etc/vibe-sentinel): one fact per Sentinel unit that declares sso.
+    bash "${APPLIANCE_DIR:-/opt/vibe/appliance}/lib/identity.sh" report-sentinel >/dev/null 2>&1 </dev/null || true
+  else
+    state_set_host_service sentinel absent
+  fi
   local reqs
   reqs="$(python3 - "$mdir" <<'PYEOF' 2>/dev/null
 import json, os, sys
@@ -628,6 +692,9 @@ preflight_run_all() {
   if ! preflight_dns;      then ((errors++)) || true; fi
   if ! preflight_port 80;  then ((errors++)) || true; fi
   if ! preflight_port 443; then ((errors++)) || true; fi
+  # Vibe Standby's peer channel (direct mode), published by the `standby`
+  # core service. A conflict here would fail `compose up` for the whole stack.
+  if ! preflight_port 4480 vibe-standby; then ((errors++)) || true; fi
   # Phase 8.5 Workstream D — emergency-access ports. Loops 7 ports,
   # each with vibe-emergency-proxy as the expected idempotent owner.
   preflight_emergency_ports

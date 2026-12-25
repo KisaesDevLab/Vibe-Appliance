@@ -14,7 +14,9 @@
 #                              May be empty on a re-run if the node is already authed.
 #
 # After bring-up, configures `tailscale serve` to proxy
-#   https://<host>.<tailnet>.ts.net   →   http://127.0.0.1:80
+#   https://<host>.<tailnet>.ts.net        →  http://127.0.0.1:80   (tailscale mode)
+#   https://<host>.<tailnet>.ts.net:8443   →  http://127.0.0.1:80   (lan / domain mode,
+#   where Caddy itself publishes 0.0.0.0:443 — see lib/tailscale-serve.sh)
 # so all incoming tailnet HTTPS lands on local Caddy. Caddy's path-
 # prefix routes (rendered by lib/render-caddyfile.sh in tailscale or
 # domain-with-tailscale modes) then dispatch per app.
@@ -33,6 +35,19 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 fi
 
 VIBE_DIR="${VIBE_DIR:-/opt/vibe}"
+
+# shellcheck source=/dev/null
+. "${APPLIANCE_DIR:-/opt/vibe/appliance}/lib/tailscale-serve.sh"
+
+# Network mode decides the serve port (lib/tailscale-serve.sh). Bootstrap
+# passes CONFIG_MODE; standalone and console runs read it from state.json.
+TS_MODE="${CONFIG_MODE:-}"
+if [[ -z "$TS_MODE" ]]; then
+  TS_MODE="$(python3 -c 'import json,sys
+try: print((json.load(open(sys.argv[1])).get("config") or {}).get("mode") or "lan")
+except Exception: print("lan")' "${VIBE_STATE_FILE:-${VIBE_DIR}/state.json}" 2>/dev/null || echo lan)"
+fi
+TS_SERVE_PORT="$(ts_serve_port_for_mode "$TS_MODE")"
 
 # Authkey via env (bootstrap's flag path exports CONFIG_TAILSCALE_AUTHKEY),
 # falling back to TAILSCALE_AUTHKEY in /opt/vibe/env/appliance.env (the
@@ -111,7 +126,7 @@ print(d["Self"]["DNSName"].rstrip("."))' 2>/dev/null || echo unknown)"
 # Configure `tailscale serve` so all tailnet HTTPS:443 traffic lands on
 # local Caddy at 127.0.0.1:80. Caddy then routes by Host header / path.
 tailscale_configure_serve() {
-  log_step "configuring tailscale serve → http://127.0.0.1:80"
+  log_step "configuring tailscale serve :${TS_SERVE_PORT} → http://127.0.0.1:80" mode="$TS_MODE"
 
   # Wipe any prior serve config (idempotent).
   tailscale serve reset >>"$VIBE_LOG_FILE" 2>&1 || true
@@ -141,10 +156,10 @@ except Exception:
   # `--bg` is supposed to return immediately, but old tailscale versions
   # and transient control-plane issues have hung this for minutes.
   # 30s is well past the expected ~1-2s for --bg to register the rule.
-  if ! timeout 30 tailscale serve --bg --https=443 http://127.0.0.1:80 >>"$VIBE_LOG_FILE" 2>&1; then
+  if ! timeout 30 tailscale serve --bg --https="$TS_SERVE_PORT" http://127.0.0.1:80 >>"$VIBE_LOG_FILE" 2>&1; then
     log_warn "tailscale serve failed or timed out; the tailnet URL won't terminate TLS until this is fixed" \
       "diagnose:tailscale serve status; tailscale version" \
-      "fix:sudo timeout 30 tailscale serve --bg --https=443 http://127.0.0.1:80"
+      "fix:sudo timeout 30 tailscale serve --bg --https=${TS_SERVE_PORT} http://127.0.0.1:80"
     return 0
   fi
   log_ok "tailscale serve configured"
@@ -170,6 +185,7 @@ except Exception:
 d=json.load(sys.stdin)
 n=d["Self"]["DNSName"].rstrip(".")
 print("https://"+n)' 2>/dev/null || true)"
+  if [[ -n "$ts_url" && "$TS_SERVE_PORT" != "443" ]]; then ts_url="${ts_url}:${TS_SERVE_PORT}"; fi
   if [[ -n "$ts_url" ]]; then
     log_info "tailnet URL: $ts_url"
   fi

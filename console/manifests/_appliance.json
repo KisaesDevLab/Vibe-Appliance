@@ -222,6 +222,89 @@
       }
     },
     {
+      "name":  "HOST_TAG",
+      "value": "",
+      "doc":   "Appliance-wide hostname tag for running more than one appliance under one domain. When set, every built-in host label becomes <label>-<tag>: vibe-office2, tb-office2, client-office2, cockpit-office2. Empty (the default) leaves every hostname exactly as it was. A label the operator set explicitly (the main host label, an infra host label below, or an app's own Subdomain setting) is used as written and never tagged. Resolved by lib/vibe_hosts.py, which lib/render-caddyfile.sh, infra/cloudflared-up.sh, lib/enable-app.sh, doctor.sh and the console all read. Changing it triggers the routing-reconcile post-save job.",
+      "ui": {
+        "tier":         1,
+        "category":     "Network",
+        "label":        "Hostname tag",
+        "helpText":     "Only needed when a second appliance shares this domain. Give each appliance its own short tag (e.g. office2): its hosts become vibe-office2.example.com, tb-office2.example.com, cockpit-office2.example.com and so stop colliding with the other appliance's. Leave blank on a single appliance. Lowercase letters, digits and dashes, up to 32 characters. Saving renames this appliance's hostnames: enabled apps briefly restart, the Cloudflare Tunnel is re-provisioned, and old bookmarks stop working. Cockpit is renamed too: afterwards run 'sudo bash /opt/vibe/appliance/bootstrap.sh' on the host so Cockpit accepts its new name (it shows a blank page until you do). Clear the field and save to go back.",
+        "input":        "text",
+        "appliance":    "shared",
+        "validate":     "regex:^([a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)?$",
+        "postSaveJob":  "routing-reconcile"
+      }
+    },
+    {
+      "name":  "APEX_DOMAIN_OWNED",
+      "value": "true",
+      "doc":   "Whether this appliance serves the bare domain and www.<domain> (both redirect to the main host). Only one appliance per domain can. 'false' drops the apex/www site block from the Caddyfile and the '@' and 'www' records from the DDNS host list. Blank counts as 'true' so pre-existing installs keep their apex. Changing it triggers the routing-reconcile post-save job.",
+      "ui": {
+        "tier":         1,
+        "category":     "Network",
+        "label":        "This appliance owns the bare domain",
+        "helpText":     "Yes: example.com and www.example.com redirect to this appliance. Choose No on every appliance after the first one under the same domain, so they do not fight over those two names.",
+        "input":        "dropdown",
+        "appliance":    "shared",
+        "validate":     "enum",
+        "options": [
+          { "value": "true",  "label": "Yes (default)" },
+          { "value": "false", "label": "No — another appliance owns it" }
+        ],
+        "postSaveJob":  "routing-reconcile",
+        "routingAffects": "hosts"
+      }
+    },
+    {
+      "name":  "INFRA_SUBDOMAIN_COCKPIT",
+      "value": "",
+      "doc":   "Host label for Cockpit (host administration) in domain mode. Empty = the built-in 'cockpit', with the Hostname tag applied, or (no tag) behind a main host label chosen after this rule existed (state.config.infra_follow_main_label): vibe2-<name>. A value set here is used as written. Never published through the Cloudflare Tunnel: reach it over the LAN or Tailscale. After changing it, re-run bootstrap.sh on the host so Cockpit's allowed origins follow.",
+      "ui": {
+        "tier":         1,
+        "category":     "Network",
+        "label":        "Cockpit host label",
+        "helpText":     "The <label> in <label>.example.com for Cockpit. Leave blank for the default (cockpit; with a hostname tag cockpit-<tag>; with no tag, after you change the main host label, <label>-cockpit). One DNS label: lowercase letters, digits and dashes. After saving, run 'sudo bash /opt/vibe/appliance/bootstrap.sh' on the host so Cockpit accepts the new name.",
+        "input":        "text",
+        "appliance":    "shared",
+        "validate":     "regex:^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)?$",
+        "postSaveJob":  "routing-reconcile",
+        "routingAffects": "hosts"
+      }
+    },
+    {
+      "name":  "INFRA_SUBDOMAIN_PORTAINER",
+      "value": "",
+      "doc":   "Host label for Portainer (containers) in domain mode. Empty = the built-in 'portainer', with the Hostname tag applied, or (no tag) behind a main host label chosen after this rule existed (state.config.infra_follow_main_label): vibe2-<name>. A value set here is used as written. Never published through the Cloudflare Tunnel.",
+      "ui": {
+        "tier":         1,
+        "category":     "Network",
+        "label":        "Portainer host label",
+        "helpText":     "The <label> in <label>.example.com for Portainer. Leave blank for the default (portainer; with a hostname tag portainer-<tag>; with no tag, after you change the main host label, <label>-portainer). One DNS label: lowercase letters, digits and dashes.",
+        "input":        "text",
+        "appliance":    "shared",
+        "validate":     "regex:^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)?$",
+        "postSaveJob":  "routing-reconcile",
+        "routingAffects": "hosts"
+      }
+    },
+    {
+      "name":  "INFRA_SUBDOMAIN_BACKUP",
+      "value": "",
+      "doc":   "Host label for Duplicati (backups) in domain mode. Empty = the built-in 'backup', with the Hostname tag applied, or (no tag) behind a main host label chosen after this rule existed (state.config.infra_follow_main_label): vibe2-<name>. A value set here is used as written. Never published through the Cloudflare Tunnel.",
+      "ui": {
+        "tier":         1,
+        "category":     "Network",
+        "label":        "Backup host label",
+        "helpText":     "The <label> in <label>.example.com for Duplicati. Leave blank for the default (backup; with a hostname tag backup-<tag>; with no tag, after you change the main host label, <label>-backup). One DNS label: lowercase letters, digits and dashes.",
+        "input":        "text",
+        "appliance":    "shared",
+        "validate":     "regex:^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)?$",
+        "postSaveJob":  "routing-reconcile",
+        "routingAffects": "hosts"
+      }
+    },
+    {
       "name":  "DDNS_PROVIDER",
       "value": "none",
       "doc":   "Dynamic-DNS provider for non-static-IP installs. When set, the console runs a background updater that pushes the appliance's current public IP to the chosen provider on a regular cadence so A records stay accurate across ISP IP rotations.",
@@ -348,7 +431,7 @@
         "tier":         1,
         "category":     "AI",
         "label":        "Anthropic API key",
-        "helpText":     "Powers the 'Ask Claude' button on the Logs page (admin → Logs). Logs sent to Anthropic may include hostnames, IPs, container names, and configuration details — set this only if you'd be willing to share those with a vendor support team. Get a key at https://console.anthropic.com/settings/keys.",
+        "helpText":     "Powers the support chat on the admin page and the 'Ask Claude' button on the Logs page (admin → Logs). Status and logs sent to Anthropic may include hostnames, IPs, container names, and configuration details. Passwords and keys are removed first, and output from your apps is sent only if you review it and choose to. Set this only if you'd be willing to share those details with a vendor support team. Get a key at https://console.anthropic.com/settings/keys.",
         "input":        "password",
         "appliance":    "shared",
         "validate":     "anthropic-api-key",
@@ -372,6 +455,26 @@
           { "value": "claude-haiku-4-5-20251001", "label": "Haiku 4.5  — fastest, cheapest (default)" },
           { "value": "claude-sonnet-4-6",         "label": "Sonnet 4.6 — balanced"                    },
           { "value": "claude-opus-4-7",           "label": "Opus 4.7   — deepest, slowest, costliest" }
+        ]
+      }
+    },
+    {
+      "name":  "ADMIN_CHAT_MODEL",
+      "value": "claude-opus-5-5",
+      "doc":   "Anthropic model used by the support chat on the admin page. Separate from ANTHROPIC_MODEL on purpose: vibe-tx-converter inherits that key, so changing it for the chat would change another app's model and cost. The chat takes several steps per question, so it gains more from a stronger model than Ask Claude does. Read when a chat starts.",
+      "ui": {
+        "tier":      1,
+        "category":  "AI",
+        "label":     "Support chat model",
+        "helpText":  "The Claude model behind the Support chat button on the admin page. Opus finds the cause of tangled problems most reliably; Sonnet costs half as much; Haiku is the cheapest and suits simple questions. Takes effect on the next new chat.",
+        "input":     "dropdown",
+        "appliance": "shared",
+        "validate":  "enum",
+        "dynamic":   "anthropic-models",
+        "options": [
+          { "value": "claude-opus-5-5",           "label": "Opus 5.5   — best at diagnosis (default)" },
+          { "value": "claude-sonnet-5-5",         "label": "Sonnet 5.5 — half the price"              },
+          { "value": "claude-haiku-5-5",          "label": "Haiku 5.5  — cheapest, for simple questions" }
         ]
       }
     },
@@ -408,7 +511,7 @@
     {
       "name":  "LANDING_SHOW_TAILNET_HTTPS",
       "value": "false",
-      "doc":   "Whether the public landing page exposes the MagicDNS HTTPS URL (https://<host>.<tailnet>.ts.net/<slug>/) on each app card. Only renders when Tailscale daemon is Running AND `tailscale serve --https=…` is configured on this node (requires the operator to enable Tailscale Serve in the tailnet admin and run the serve command). Off by default.",
+      "doc":   "Whether the public landing page exposes the MagicDNS HTTPS URL (https://<host>.<tailnet>.ts.net/<slug>/ in tailscale mode; https://<host>.<tailnet>.ts.net:8443/<slug>/ in LAN/domain mode) on each app card. Only renders when Tailscale daemon is Running AND a `tailscale serve` rule to local Caddy is configured on this node (requires the operator to enable Tailscale Serve in the tailnet admin and run the serve command). Off by default.",
       "ui": {
         "tier":      1,
         "category":  "Landing page",
@@ -451,6 +554,369 @@
         "options": [
           { "value": "true",  "label": "Show" },
           { "value": "false", "label": "Hide" }
+        ]
+      }
+    },
+    {
+      "name":  "LANDING_REQUIRE_VIBE_AUTH",
+      "value": "false",
+      "doc":   "Whether the client portal at / (the landing page, its app list at /api/v1/public/apps and the /tools/* mini-apps) requires a Vibe Auth sign-in. On: the landing page is registered with the broker as the edge-only product 'vibe-portal' (lib/identity.sh portal-gate), then Caddy puts the Vibe Auth edge gate in front of those routes (lib/render-caddyfile.sh console_handle_lines; postSaveJob landing-gate in lib/settings-save.sh). Saving 'on' is refused unless Vibe Auth is enabled and healthy and the appliance is in LAN or domain mode. Vibe Auth accounts are firm accounts — clients have none — so this makes the portal staff-only. If Vibe Auth later stops or is disabled while this is on, the portal is closed (the console answers 503), never silently open. /admin keeps its own login and is never gated.",
+      "ui": {
+        "tier":        1,
+        "category":    "Landing page",
+        "label":       "Require Vibe Auth for the client portal",
+        "helpText":    "Visitors must sign in with Vibe Auth before they see the portal at /. Vibe Auth accounts are firm accounts — your clients do not have one, so this makes the portal staff-only. Needs Vibe Auth enabled. Limit it to chosen people under Admin → Single sign-on → Client portal.",
+        "input":       "toggle",
+        "appliance":   "shared",
+        "validate":    "enum",
+        "postSaveJob": "landing-gate",
+        "options": [
+          { "value": "true",  "label": "Required" },
+          { "value": "false", "label": "Open" }
+        ]
+      }
+    },
+    {
+      "name": "EMAIL_PROVIDER",
+      "value": "none",
+      "doc": "Outbound email provider for every app that sends email (sign-in links, notifications, alerts). Nothing is emailed until it is configured.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "Email provider",
+        "helpText": "Used by every app that sends email. Pick a provider, fill the credentials, click Test, then Save.",
+        "input": "dropdown",
+        "appliance": "shared",
+        "validate": "enum",
+        "testEndpoint": "/api/v1/admin/test/email",
+        "options": [
+          {
+            "value": "none",
+            "label": "None (no outbound email)"
+          },
+          {
+            "value": "resend",
+            "label": "Resend"
+          },
+          {
+            "value": "postmark",
+            "label": "Postmark"
+          },
+          {
+            "value": "emailit",
+            "label": "EmailIt"
+          },
+          {
+            "value": "smtp",
+            "label": "SMTP server"
+          }
+        ]
+      }
+    },
+    {
+      "name": "EMAIL_FROM",
+      "doc": "From address used for outbound email. Must be verified with the chosen provider.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "From address",
+        "helpText": "e.g. noreply@firm.com — must be verified with your email provider's sending-domain settings.",
+        "input": "text",
+        "appliance": "shared",
+        "validate": "email",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": [
+            "resend",
+            "postmark",
+            "emailit",
+            "smtp"
+          ]
+        }
+      }
+    },
+    {
+      "name": "RESEND_API_KEY",
+      "secret": true,
+      "doc": "Resend API key. Visible at https://resend.com/api-keys.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "Resend API key",
+        "helpText": "Starts with re_. Generate at https://resend.com/api-keys (Sending Access scope is enough).",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "resend"
+        }
+      }
+    },
+    {
+      "name": "POSTMARK_SERVER_TOKEN",
+      "secret": true,
+      "doc": "Postmark server token. Visible at https://account.postmarkapp.com under Servers → Credentials.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "Postmark server token",
+        "helpText": "Per-server token (UUID-shaped). Find at https://account.postmarkapp.com under Servers → API Tokens. Use a token from a Transactional Stream — Broadcast tokens are rejected for one-off sends.",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "postmark"
+        }
+      }
+    },
+    {
+      "name": "EMAILIT_API_KEY",
+      "secret": true,
+      "doc": "EmailIt API key. Visible at https://emailit.com under API keys.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "EmailIt API key",
+        "helpText": "Starts with em_ (live or test). Create one at https://emailit.com under workspace Settings → API. Test keys land in the v2 sandbox; live keys deliver real mail.",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "emailit"
+        }
+      }
+    },
+    {
+      "name": "SMTP_HOST",
+      "doc": "SMTP server hostname (e.g. smtp.example.com).",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "SMTP host",
+        "helpText": "Hostname only (no scheme), e.g. smtp.gmail.com or mail.example.com.",
+        "input": "text",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "smtp"
+        }
+      }
+    },
+    {
+      "name": "SMTP_PORT",
+      "value": "587",
+      "doc": "SMTP port. 587 (STARTTLS) is most common; 465 for implicit TLS.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "SMTP port",
+        "helpText": "587 for STARTTLS (most providers). 465 for implicit TLS. 25 is plain SMTP and usually blocked outbound on cloud hosts.",
+        "input": "number",
+        "appliance": "shared",
+        "validate": "number-range:1:65535",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "smtp"
+        }
+      }
+    },
+    {
+      "name": "SMTP_USER",
+      "doc": "SMTP authentication username.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "SMTP username",
+        "helpText": "Often the same as the From address. Gmail/Workspace requires an App Password — your account password won't authenticate.",
+        "input": "text",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "smtp"
+        }
+      }
+    },
+    {
+      "name": "SMTP_PASSWORD",
+      "secret": true,
+      "doc": "SMTP authentication password.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "SMTP password",
+        "helpText": "Provider password or App Password (Gmail, Outlook, etc.). The Test button does a TCP-connect probe to verify host:port reachability — actual credential validation happens on first send.",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "EMAIL_PROVIDER"
+        ],
+        "showIf": {
+          "EMAIL_PROVIDER": "smtp"
+        }
+      }
+    },
+    {
+      "name": "SMS_PROVIDER",
+      "value": "none",
+      "doc": "Outbound SMS provider for apps that send text messages (two-factor codes, notifications). Optional; email is the primary delivery path.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "SMS provider",
+        "helpText": "Optional. Email is the primary delivery path; SMS is a backup. Twilio is the canonical cloud provider; TextLink is a budget cloud SMS service that delivers through your own Android phone (the phone acts as the SIM).",
+        "input": "dropdown",
+        "appliance": "shared",
+        "validate": "enum",
+        "testEndpoint": "/api/v1/admin/test/sms",
+        "options": [
+          {
+            "value": "none",
+            "label": "None (SMS 2FA disabled)"
+          },
+          {
+            "value": "twilio",
+            "label": "Twilio"
+          },
+          {
+            "value": "textlink",
+            "label": "TextLink"
+          }
+        ]
+      }
+    },
+    {
+      "name": "TWILIO_AUTH_TOKEN",
+      "secret": true,
+      "doc": "Twilio auth token, paired with TWILIO_ACCOUNT_SID below.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "Twilio auth token",
+        "helpText": "32-character hex token paired with the Account SID. Find at https://console.twilio.com under Account → API keys & tokens (the primary auth token).",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "SMS_PROVIDER"
+        ],
+        "showIf": {
+          "SMS_PROVIDER": "twilio"
+        }
+      }
+    },
+    {
+      "name": "TWILIO_ACCOUNT_SID",
+      "doc": "Twilio Account SID (starts with AC...).",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "Twilio account SID",
+        "helpText": "34 chars, starts with AC. Same dashboard as the auth token. Subaccount SIDs work — pair with that subaccount's auth token.",
+        "input": "text",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "SMS_PROVIDER"
+        ],
+        "showIf": {
+          "SMS_PROVIDER": "twilio"
+        }
+      }
+    },
+    {
+      "name": "TEXTLINK_API_URL",
+      "value": "https://textlinksms.com",
+      "doc": "TextLink API base URL. Default https://textlinksms.com works for the hosted service. Override only if you run a self-hosted TextLink Bridge.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "TextLink API base URL",
+        "helpText": "Leave the default (https://textlinksms.com) unless you run TextLink Bridge on your own infrastructure. The /api/send-sms path is appended automatically.",
+        "input": "text",
+        "appliance": "shared",
+        "validate": "url",
+        "dependsOnFields": [
+          "SMS_PROVIDER"
+        ],
+        "showIf": {
+          "SMS_PROVIDER": "textlink"
+        }
+      }
+    },
+    {
+      "name": "TEXTLINK_API_KEY",
+      "secret": true,
+      "doc": "API key from your TextLink account. Sent as Authorization: Bearer <key>.",
+      "ui": {
+        "tier": 1,
+        "category": "Email & SMS",
+        "label": "TextLink API key",
+        "helpText": "Generate in the TextLink web console under API. Test sends a real SMS to the number you supply (uses one credit). The phone running the TextLink Android app must be online for delivery.",
+        "input": "password",
+        "appliance": "shared",
+        "validate": "non-empty",
+        "dependsOnFields": [
+          "SMS_PROVIDER"
+        ],
+        "showIf": {
+          "SMS_PROVIDER": "textlink"
+        }
+      }
+    },
+    {
+      "name": "BACKUP_DESTINATION_TYPE",
+      "value": "none",
+      "doc": "Where Duplicati ships encrypted backups. Effectively required for production use: without it no backup leaves this box.",
+      "ui": {
+        "tier": 1,
+        "category": "Backup",
+        "label": "Backup destination",
+        "helpText": "Encrypted backups of /opt/vibe/data and /opt/vibe/env. Configure the destination here, then complete authentication inside the Duplicati UI on its own subdomain.",
+        "input": "dropdown",
+        "appliance": "shared",
+        "validate": "enum",
+        "testEndpoint": "/api/v1/admin/test/backup",
+        "options": [
+          {
+            "value": "none",
+            "label": "None (no off-box backups)"
+          },
+          {
+            "value": "s3",
+            "label": "Amazon S3"
+          },
+          {
+            "value": "b2",
+            "label": "Backblaze B2"
+          },
+          {
+            "value": "sftp",
+            "label": "SFTP / rsync.net"
+          },
+          {
+            "value": "local",
+            "label": "Local path (USB / mounted volume)"
+          }
         ]
       }
     }

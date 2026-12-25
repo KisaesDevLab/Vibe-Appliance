@@ -39,8 +39,13 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   _self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   APPLIANCE_DIR="${APPLIANCE_DIR:-$(cd "${_self_dir}/.." && pwd)}"
   export APPLIANCE_DIR
+  # Own log file, so an app's failure is not buried in bootstrap.log. Only a
+  # default: a caller that exports VIBE_LOG_FILE (bootstrap.sh) keeps its own.
+  # Not exported, so scripts started from here still use their own logs.
+  VIBE_LOG_FILE="${VIBE_LOG_FILE:-${VIBE_LOG_DIR:-${VIBE_DIR}/logs}/enable-app.log}"
+  VIBE_LOG_PHASE="${VIBE_LOG_PHASE:-enable-app}"
   # shellcheck source=/dev/null
-  for _f in log.sh compose-files.sh state.sh secrets.sh health-probe.sh db-bootstrap.sh render-caddyfile.sh render-haproxy.sh; do
+  for _f in log.sh compose-files.sh state.sh secrets.sh health-probe.sh identity-check.sh db-bootstrap.sh render-caddyfile.sh render-haproxy.sh; do
     . "${_self_dir}/${_f}"
   done
   log_init
@@ -52,11 +57,30 @@ if ! declare -F operator_owned_keys >/dev/null 2>&1; then
   . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/operator-keys.sh"
 fi
 
+# The compose pull for an app's services, as one command pull_watched can
+# run and stop. It runs in a background subshell, so the cd does not leak.
+_enable_pull() {
+  local slug="$1"; shift
+  cd "$APPLIANCE_DIR" && compose_files "$slug" && \
+    docker compose "${COMPOSE_FILES[@]}" pull --include-deps "$@"
+}
+
 # enable_app <slug>
 enable_app() {
   local slug="${1:-}"
   [[ -n "$slug" ]] || die "enable_app: slug required"
   [[ -n "${APPLIANCE_DIR:-}" ]] || die "enable_app: APPLIANCE_DIR not set"
+  # A standby must not run apps: enabling one here would start a second
+  # live copy of the firm's data. This is the host-side gate; the console
+  # refuses too, but bootstrap, update.sh and `vibe enable` all land here.
+  if state_standby_mode; then
+    log_error "refusing to enable $slug: this box is a standby" slug="$slug"
+    printf 'ERROR: %s cannot be enabled on a standby.\n  cause: this box is in standby mode (Vibe Standby), so its apps stay stopped.\n  fix: enable the app on the primary; it follows at the next sync.\n  fix: to make this box live, open the console, choose Standby, then Promote.\n' "$slug" >&2
+    return 1
+  fi
+  # Private app images: use the stored GitHub token for every pull and
+  # `docker run` below, not only the compose ones.
+  registry_auth_env
 
   local manifest="${APPLIANCE_DIR}/console/manifests/${slug}.json"
   local env_tmpl="${APPLIANCE_DIR}/env-templates/per-app/${slug}.env.tmpl"
@@ -153,12 +177,43 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
   local default_tag
   default_tag="$(_manifest_field "$manifest" 'data["image"]["defaultTag"]')"
   export APP_TAG="$default_tag"
-  # shellcheck disable=SC2086
-  if ! ( cd "$APPLIANCE_DIR" && \
-         compose_files "$slug" && docker compose "${COMPOSE_FILES[@]}" pull --include-deps $services ) >>"$VIBE_LOG_FILE" 2>&1; then
-    _state_app_set "$slug" status failed error "image pull failed"
-    die "Image pull failed for $slug. See $VIBE_LOG_FILE; common cause is a registry rate limit."
+  # Output is captured as well as logged, so the failure can say WHY
+  # (private image without a token, revoked token, missing image, rate
+  # limit) instead of guessing.
+  # A promote (VIBE_ENABLE_SKIP_PULL_IF_PRESENT=1, set by the standby's
+  # place step): the standby pulled the primary's exact images by digest
+  # at every sync and tagged them. When all of them are here, use them:
+  # no registry round trip while the firm is down, and no newer "latest"
+  # than the primary ran.
+  # "Here" means the exact image the primary ran: when the copy's manifest
+  # (VIBE_EXPECTED_IMAGES) names a digest for an image's repository, the
+  # local image must carry that digest; a stale tag left by a failed pull
+  # does not count.
+  local _have_all=0 _imgs
+  if [[ "${VIBE_ENABLE_SKIP_PULL_IF_PRESENT:-0}" == "1" ]]; then
+    _imgs="$(cd "$APPLIANCE_DIR" && compose_files "$slug" && docker compose "${COMPOSE_FILES[@]}" config --images 2>/dev/null)" || _imgs=""
+    # shellcheck disable=SC2086
+    if [[ -n "$_imgs" ]] && python3 "${APPLIANCE_DIR}/lib/images_ready.py" "${VIBE_EXPECTED_IMAGES:-}" $_imgs
+    then _have_all=1; fi
   fi
+  local _pull_out
+  _pull_out="$(mktemp)"
+  if (( _have_all )); then
+    log_info "every image for $slug is already on this box (pulled at the last sync); not contacting the registry" slug="$slug"
+  # shellcheck disable=SC2086
+  # pull_watched (lib/compose-files.sh) stops and retries a stalled
+  # download; an enable started from the console would otherwise hang.
+  elif ! pull_watched "$_pull_out" _enable_pull "$slug" $services; then
+    cat "$_pull_out" >>"$VIBE_LOG_FILE" 2>/dev/null || true
+    local _hint
+    _hint="$(pull_failure_hint "$_pull_out")"
+    rm -f "$_pull_out"
+    _state_app_set "$slug" status failed error "image pull failed: ${_hint}"
+    die "Image pull failed for $slug: ${_hint}" \
+        "Diagnose: sudo grep -iE 'denied|unauthorized|manifest|error' $VIBE_LOG_FILE | tail -20. Then retry the enable."
+  fi
+  cat "$_pull_out" >>"$VIBE_LOG_FILE" 2>/dev/null || true
+  rm -f "$_pull_out"
 
   # 3. Database (only if the manifest declares one).
   local db_name db_user db_pass
@@ -170,6 +225,18 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
     db_bootstrap_for_app "$slug" "$db_name" "$db_user" "$db_pass" \
       || { _state_app_set "$slug" status failed error "db bootstrap failed"; \
            die "DB bootstrap failed for $slug. See $VIBE_LOG_FILE."; }
+
+    # Optional second role for the running app (manifest database.appUser).
+    local app_db_user app_db_pass
+    app_db_user="$(_manifest_field "$manifest" 'data.get("database",{}).get("appUser","")')"
+    if [[ -n "$app_db_user" ]]; then
+      app_db_pass="$(_extract_app_db_password "$env_out")"
+      [[ -n "$app_db_pass" ]] || die "could not extract the restricted role's DB password from $env_out" \
+        "The env template for $slug must carry APP_DATABASE_URL=@APP_DATABASE_URL@."
+      db_bootstrap_app_role "$slug" "$db_name" "$db_user" "$app_db_user" "$app_db_pass" \
+        || { _state_app_set "$slug" status failed error "restricted DB role failed"; \
+             die "Could not create the restricted database role for $slug. See $VIBE_LOG_FILE."; }
+    fi
   else
     log_info "no database section in manifest; skipping DB bootstrap" slug="$slug"
   fi
@@ -291,6 +358,11 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
   _run_app_seed_if_needed "$slug" "$manifest" \
     || log_warn "seed for $slug did not complete; check container logs and re-run manually if login fails" slug="$slug"
 
+  # 6b. The app is up and healthy on the env file step 1 rendered: its
+  # labels are now APPLIED. Record them so the Caddy render below, the
+  # tunnel and the console serve exactly these names.
+  _persist_applied_labels "$slug"
+
   # 7. Re-render Caddyfile and reload Caddy so the new vhost goes live.
   log_step "re-rendering Caddyfile to include $slug"
   render_caddyfile \
@@ -309,12 +381,34 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
       || log_warn "haproxy.cfg re-render failed; emergency access for $slug not yet available. Run: sudo bash /opt/vibe/appliance/lib/render-haproxy.sh"
   fi
 
+  # 8a. An identity provider (provides: ["identity"]) is only useful if
+  # other products can reach it the way they will: Authentik at /auth/
+  # and the broker at /vibe-auth/ through Caddy. Check the render just
+  # reloaded and both health paths. Not fatal - the provider itself is
+  # up - but loud, with the step to take, and recorded on the card.
+  local identity_problems=""
+  if declare -F identity_routes_problems >/dev/null && \
+     [[ "$(_manifest_field "$manifest" '"identity" in (data.get("provides") or [])')" == "True" ]]; then
+    log_step "checking $slug's /auth/ and /vibe-auth/ routes"
+    identity_problems="$(identity_routes_problems "$manifest" "$VIBE_CADDYFILE")"
+    if [[ -n "$identity_problems" ]]; then
+      while IFS= read -r _p; do log_error "$slug: $_p"; done <<<"$identity_problems"
+      log_error "Diagnose: sudo grep -n 'auth' /opt/vibe/data/caddy/Caddyfile; sudo docker logs --tail 40 $slug"
+      log_error "Fix:      re-run sudo bash /opt/vibe/appliance/bootstrap.sh (re-renders Caddy); if the broker is down, Disable then Enable $slug"
+    else
+      log_ok "$slug answers at /auth/ and /vibe-auth/ through Caddy's routes"
+    fi
+  fi
+
   _state_app_set "$slug" enabled true status running image_tag "$default_tag"
   # Clear any stale failure messages from a prior enable attempt. Without
   # this the admin card renders a "compose up failed" banner alongside
   # the running badge after a successful retry, because _state_app_set
   # only merges keys — it never removes them.
   _state_app_clear_keys "$slug" error update_error swap_dirty db_dirty
+  if [[ -n "$identity_problems" ]]; then
+    _state_app_set "$slug" error "routes: $(head -1 <<<"$identity_problems")"
+  fi
 
   # 8b. Vibe Auth (single sign-on). Two directions, both non-fatal — SSO
   # is additive and a product must come up on local sign-in regardless:
@@ -398,80 +492,32 @@ _warn_if_tunnel_ingress_stale() {
   tunnel_enabled="${tunnel_enabled#\'}"; tunnel_enabled="${tunnel_enabled%\'}"
   [[ "$tunnel_enabled" == "true" ]] || return 0
 
-  # The routing mode decides whether this app needs a hostname of its
-  # own, so read it the same way render-caddyfile.sh and cloudflared-up.sh
-  # do. Anything but the explicit opt-in means single-host.
-  local routing_mode
-  routing_mode="$(grep -m1 '^DOMAIN_ROUTING_MODE=' "$appliance_env" 2>/dev/null | cut -d= -f2- || true)"
-  routing_mode="${routing_mode#\"}"; routing_mode="${routing_mode%\"}"
-  routing_mode="${routing_mode#\'}"; routing_mode="${routing_mode%\'}"
-  [[ "$routing_mode" == "subdomain-per-app" ]] || routing_mode="single-host"
-
-  # List every hostname the TUNNEL would have to learn for this app,
-  # mirroring infra/cloudflared-up.sh's ingress builder exactly. Empty
-  # list → the app is path-mounted under the existing tunnel FQDN and
-  # the tunnel already routes it; nothing to warn about.
+  # List every hostname the TUNNEL would have to learn for this app.
+  # lib/vibe_hosts.py is the same host map infra/cloudflared-up.sh builds
+  # its ingress from, so the two cannot disagree. Empty list → the app is
+  # path-mounted under the existing main host and the tunnel already
+  # routes it; nothing to warn about.
   #
-  # This used to count only non-primary subdomains[] entries and bailed
-  # early on `userFacing: false`, which missed precisely the apps that
-  # need their own hostname most — the rootServedOnly ones. Caddy gives
-  # those a <subdomain>.<domain> vhost even in single-host mode (a path
-  # mount would serve the SPA shell and 404 every asset), so enabling
-  # e.g. vibe-1099 (rootServedOnly, no subdomains[]) or vibe-ai-router
-  # (rootServedOnly, userFacing:false) while the tunnel was up produced
-  # a live vhost with no CNAME and no ingress rule, no warning anywhere,
-  # and an app that simply didn't resolve from outside the LAN.
-  local pending_hosts
-  pending_hosts="$(python3 - "$manifest" "$routing_mode" "$VIBE_STATE_FILE" "$slug" <<'PYEOF' 2>/dev/null || true
-import json, sys
-manifest_path, routing_mode, state_path, slug = sys.argv[1:5]
-try:
-  m = json.load(open(manifest_path))
-except Exception:
-  sys.exit(0)
-try:
-  entry = ((json.load(open(state_path)).get("apps") or {}).get(slug)) or {}
-except Exception:
-  entry = {}
-
-subs    = m.get("subdomains") or []
-primary = m.get("subdomain", "")
-hosts   = []
-
-# (1) Primary hostname — needed when each app owns a subdomain, and for
-# rootServedOnly apps in EITHER mode.
-if routing_mode == "subdomain-per-app" or m.get("rootServedOnly") is True:
-  primary_internal = any(
-    s.get("name") == primary and s.get("internal") is True for s in subs
-  )
-  fully_internal = m.get("userFacing") is False and not subs
-  if not primary_internal and not fully_internal:
-    # Operator override (VIBE_APP_SUBDOMAIN → state.apps.<slug>.subdomain)
-    # wins, same precedence as _effective_subdomain().
-    sub = (entry.get("subdomain") or "").strip() or primary
-    if sub:
-      hosts.append(sub)
-
-# (2) Secondary subdomains — blocked wholesale by userFacing:false, and
-# per-entry by internal:true. Matches render_extra_subdomain_vhosts.
-if m.get("userFacing") is not False:
-  for s in subs:
-    name = s.get("name")
-    if not name or name == primary or s.get("internal") is True:
-      continue
-    hosts.append(name)
-
-seen = set()
-print(",".join(h for h in hosts if not (h in seen or seen.add(h))))
-PYEOF
-)"
+  # The list covers the primary host (subdomain-per-app mode, and
+  # rootServedOnly apps in EITHER mode — Caddy gives those their own
+  # vhost even in single-host, so enabling e.g. vibe-1099 or
+  # vibe-ai-router while the tunnel is up produces a live vhost with no
+  # CNAME and no ingress rule) plus every public extra surface.
+  local pending_hosts routing_mode
+  pending_hosts="$(python3 "${APPLIANCE_DIR}/lib/vibe_hosts.py" \
+      --state "$VIBE_STATE_FILE" --env-dir "$VIBE_ENV_DIR" \
+      --manifests "$(dirname "$manifest")" \
+      list tunnel --slug "$slug" 2>/dev/null | paste -sd, - || true)"
+  routing_mode="$(python3 "${APPLIANCE_DIR}/lib/vibe_hosts.py" \
+      --state "$VIBE_STATE_FILE" --env-dir "$VIBE_ENV_DIR" \
+      get routing-mode 2>/dev/null || true)"
   [[ -n "$pending_hosts" ]] || return 0
 
   log_warn "$slug needs public hostname(s) the Cloudflare Tunnel does not know about yet. enable-app re-rendered Caddy (so the vhost is live on the LAN) but does NOT refresh the tunnel's ingress or CNAMEs. Requests from the public internet will fail to resolve until you re-provision." \
     slug="$slug" \
     pending_hosts="$pending_hosts" \
     routing_mode="$routing_mode" \
-    "diagnose:dig +short ${pending_hosts%%,*}.<your-domain>   # NXDOMAIN until re-provisioned" \
+    "diagnose:dig +short ${pending_hosts%%,*}   # NXDOMAIN until re-provisioned" \
     "fix:click Re-provision in Configuration → Network → Cloudflare Tunnel, or run: sudo bash ${APPLIANCE_DIR}/infra/cloudflared-up.sh"
 }
 
@@ -655,9 +701,11 @@ except Exception:
 " 2>/dev/null)"
       if [[ "$dep_enabled" != "True" ]]; then
         log_error "preflight FAIL: $slug requires $dep, which is not enabled"
-        log_error "         $slug will not start without it: the appliance mints its"
-        log_error "         AI-router app token during enable, and the app refuses to"
-        log_error "         boot (and its migrations refuse to run) without one."
+        log_error "         $slug will not start without it (its manifest lists $dep"
+        log_error "         under requiredApps). For the AI router, the appliance mints"
+        log_error "         the app's router token during enable; for Vibe Auth, the app"
+        log_error "         is registered for sign-in during enable. Neither can happen"
+        log_error "         while $dep is off."
         log_error "         Fix:  enable $dep from the admin Apps tab, wait for it to"
         log_error "               report healthy, then enable $slug."
         log_error "         Or:   sudo bash ${APPLIANCE_DIR}/lib/enable-app.sh $dep"
@@ -702,6 +750,39 @@ except Exception:
       log_error "         renderer, or remove the marker from the template."
       ((errors++)) || true
     fi
+    # 8b. Settings the app cannot start without (ui.requiredBeforeEnable).
+    # Checked against what the app WOULD start with: this dry-run render
+    # (template + values already saved in Settings), then appliance.env for
+    # a field that lives there. Refusing here, before any image pull or
+    # container start, replaces a container that throws "X: required" and
+    # restarts forever (Vibe Portal without SMTP_HOST / EMAIL_FROM). A
+    # field hidden by its showIf / hideIf does not count.
+    # Fail CLOSED: errexit is off inside this function (it runs under
+    # `if ! _preflight_enable`), so a crashed check must count as a failure
+    # rather than read as "nothing missing".
+    local missing_required=""
+    if ! missing_required="$(_required_before_enable_missing "$manifest" "$check_path" "${VIBE_ENV_DIR}/appliance.env")"; then
+      log_error "preflight FAIL: could not check the settings $slug needs before it can start (its manifest's env / ui block could not be read)"
+      log_error "         This is a packaging bug, not something you can fix on the host."
+      log_error "         Diagnose: python3 -m json.tool ${manifest} >/dev/null"
+      ((errors++)) || true
+    elif [[ -n "$missing_required" ]]; then
+      local _rbe_name _rbe_cat
+      _rbe_name="$(_manifest_field "$manifest" 'data.get("displayName") or data.get("slug")')"
+      log_error "preflight FAIL: $_rbe_name cannot start until these settings are filled in:"
+      local _rbe_label _rbe_key
+      while IFS=$'\t' read -r _rbe_cat _rbe_label _rbe_key; do
+        [[ -n "$_rbe_label" ]] && log_error "         - ${_rbe_label} (Settings → Apps → ${_rbe_name} → ${_rbe_cat})"
+      done <<<"$missing_required"
+      log_error "         Common cause: this is the first Enable and they have not been saved yet."
+      log_error "         Fix: open Settings → Apps → ${_rbe_name}, fill them in, Save, then Enable again."
+      if [[ -f "${VIBE_ENV_DIR}/${slug}.env" ]]; then
+        log_error "         Diagnose: sudo grep -E '^($(cut -f3 <<<"$missing_required" | paste -sd'|' -))=' ${VIBE_ENV_DIR}/${slug}.env"
+      else
+        log_error "         (No settings have been saved for it yet: ${VIBE_ENV_DIR}/${slug}.env does not exist.)"
+      fi
+      ((errors++)) || true
+    fi
   else
     log_error "preflight FAIL: env template render produced no output"
     ((errors++)) || true
@@ -709,6 +790,74 @@ except Exception:
   rm -f "$check_path"
 
   return "$errors"
+}
+
+# _required_before_enable_missing <manifest> <rendered-env> <appliance-env>
+# Prints one line per env entry the manifest marks ui.requiredBeforeEnable
+# whose value is empty in what the app would start with:
+#   <category> TAB <label> TAB <KEY>
+# The value comes from the rendered per-app env, then (for a field that
+# lives in appliance.env: ui.appliance "shared" / "both") appliance.env.
+# A field whose showIf does not match, or whose hideIf does, is skipped:
+# the page hides it, so it cannot be required. Prints nothing when every
+# required field is set.
+_required_before_enable_missing() {
+  python3 - "$1" "$2" "$3" <<'PYEOF'
+import json, sys
+manifest_path, rendered_path, appliance_path = sys.argv[1:4]
+def parse(path):
+    rows = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                    v = v[1:-1]
+                rows[k] = v
+    except OSError:
+        pass
+    return rows
+m = json.load(open(manifest_path))
+rendered, appliance = parse(rendered_path), parse(appliance_path)
+env = m.get("env") or {}
+entries = [e for e in (env.get("required") or []) + (env.get("optional") or [])
+           if isinstance(e, dict) and e.get("name")]
+by_name = {e["name"]: e for e in entries}
+# What the app starts with: compose loads appliance.env first and the
+# per-app file last, so a per-app line wins even when blank. A shared /
+# both field falls back to appliance.env only when the per-app file has no
+# line for it.
+def value(e):
+    k, ui = e["name"], e.get("ui") or {}
+    if k in rendered or ui.get("appliance") not in ("shared", "both"):
+        return (rendered.get(k) or "").strip()
+    return (appliance.get(k) or "").strip()
+# A dependency resolves like the Settings page: this app's value, then
+# appliance.env (a per-app field may depend on an appliance-wide toggle).
+def dep(k):
+    e = by_name.get(k)
+    v = value(e) if e else (rendered.get(k) or "").strip()
+    return v or (appliance.get(k) or "").strip()
+# JSON true/false compare as "true"/"false", as on the page.
+def norm(w):
+    return ("true" if w else "false") if isinstance(w, bool) else str(w)
+def match(got, want):
+    return got in [norm(w) for w in want] if isinstance(want, list) else got == norm(want)
+for e in entries:
+    ui = e.get("ui") or {}
+    if not ui.get("requiredBeforeEnable"):
+        continue
+    if any(not match(dep(k), w) for k, w in (ui.get("showIf") or {}).items()):
+        continue
+    if any(match(dep(k), w) for k, w in (ui.get("hideIf") or {}).items()):
+        continue
+    if not value(e):
+        print("\t".join([ui.get("category") or "Application", ui.get("label") or e["name"], e["name"]]))
+PYEOF
 }
 
 # Service names this app declares — same shape as update.sh's
@@ -811,10 +960,48 @@ print(result)
 PYEOF
 }
 
+# {surface name: "https://<label>.<domain>"} for every extra surface in a
+# vibe_hosts.py plan-app document; "{}" when there is no plan or domain.
+# Feeds the @SURFACE_URL_<NAME>@ markers in _render_app_env.
+_surface_urls_json() {
+  local plan="$1" domain="$2"
+  if [[ -z "$plan" || -z "$domain" ]]; then
+    echo '{}'
+    return 0
+  fi
+  python3 -c 'import json, sys
+try:
+    extras = (json.loads(sys.argv[1]) or {}).get("extras") or {}
+except ValueError:
+    extras = {}
+print(json.dumps({n: "https://%s.%s" % (l, sys.argv[2]) for n, l in extras.items() if l}, sort_keys=True))' "$plan" "$domain" 2>/dev/null || echo '{}'
+}
+
+# Same as _manifest_field, for a JSON document held in a string (e.g. the
+# output of `lib/vibe_hosts.py plan-app`). Prints nothing when the string
+# is empty or not JSON.
+_json_field() {
+  local doc="$1" expr="$2"
+  [[ -n "$doc" ]] || return 0
+  python3 - "$doc" "$expr" <<'PYEOF'
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(0)
+result = eval(sys.argv[2], {"data": data, "json": json})
+if result is None:
+    sys.exit(0)
+print(result)
+PYEOF
+}
+
 # Render a per-app env file from the template.
 #   Markers replaced:
 #     @ALLOWED_ORIGIN@   resolved subdomain URL
 #     @DATABASE_URL@     postgresql://... (preserves existing password)
+#     @APP_DATABASE_URL@ the same database as the restricted role
+#                        (manifest database.appUser); blank without one
 #     @REDIS_URL@        redis://...
 #
 # Idempotent: if env_out already exists, the DB password embedded in its
@@ -1062,6 +1249,21 @@ _image_uid_gid() {
   printf '%s:%s' "$uid" "$gid"
 }
 
+# Env keys the manifest declares as inherited from appliance.env
+# (`from: "appliance:<KEY>"`), one per line. Empty for no manifest.
+_inherited_env_keys() {
+  local manifest="${1:-}"
+  [[ -n "$manifest" && -f "$manifest" ]] || return 0
+  python3 - "$manifest" <<'PYEOF' 2>/dev/null | tr -d '\r' || true
+import json, sys
+env = (json.load(open(sys.argv[1])).get("env") or {})
+for section in ("required", "optional"):
+    for e in (env.get(section) or []):
+        if isinstance(e, dict) and e.get("name") and str(e.get("from") or "").startswith("appliance:"):
+            print(e["name"])
+PYEOF
+}
+
 # _merge_env_render <existing-env> <new-render> <manifest>
 # Rewrites <new-render> in place. See the rules below.
 # Merge with the existing file:
@@ -1090,7 +1292,7 @@ _image_uid_gid() {
 _merge_env_render() {
   local src="$1" tmp="$2" manifest="$3"
   [[ -f "$src" ]] || return 0
-  python3 - "$src" "$tmp" "$(operator_owned_keys "$manifest")" <<'PYEOF'
+  python3 - "$src" "$tmp" "$(operator_owned_keys "$manifest")" "$(_inherited_env_keys "$manifest")" <<'PYEOF'
 import sys
 def parse(path):
     rows = {}
@@ -1117,9 +1319,22 @@ for line in open(sys.argv[2]).read().splitlines():
             line = f"{k}={old[k]}"
     merged_lines.append(line)
 new_keys = set(new.keys())
+# Keys the MANIFEST declares as inherited from appliance.env
+# (`from: "appliance:<KEY>"`, which compose loads before this file). A
+# blank value for such a key left over from an older template (where the
+# line was live) must not be carried forward: `KEY=` here would mask the
+# appliance's saved value with an empty one. The set comes from the
+# manifest, not from `# KEY=` comment lines in the template: a template
+# documents many keys that way (ANTHROPIC_API_KEY, SMTP_PASS) for which a
+# blank per-app line is the operator's deliberate "not for this app"
+# override, and that must survive a re-render like any other value.
+inherited = set(k.strip() for k in (sys.argv[4] if len(sys.argv) > 4 else "").split("\n") if k.strip())
 extras = []
 for k, v in old.items():
     if k not in new_keys:
+        if v == "" and k in inherited:
+            print("[merge] dropping blank %s from the previous render: the manifest inherits it from appliance.env, and a blank here would mask the appliance value" % k, file=sys.stderr)
+            continue
         extras.append(f"{k}={v}")
 if extras:
     merged_lines.append("")
@@ -1130,43 +1345,102 @@ with open(sys.argv[2], "w") as f:
 PYEOF
 }
 
+# Record the labels the last _render_app_env rendered for (its
+# APPLIED_PRIMARY_LABEL / APPLIED_EXTRAS_JSON) in state.apps.<slug>.
+# Called by enable_app once the app is healthy; never from a check-render.
+# The label is stored as a JSON string on purpose: _state_app_set turns the
+# bare words "true"/"false" into booleans, and both are valid DNS labels.
+APPLIED_PRIMARY_LABEL=""
+APPLIED_EXTRAS_JSON=""
+_persist_applied_labels() {
+  local slug="$1"
+  [[ -n "$APPLIED_PRIMARY_LABEL" ]] || return 0
+  _state_app_set_json "$slug" subdomain "\"${APPLIED_PRIMARY_LABEL}\"" 2>/dev/null || \
+    log_warn "could not persist the applied subdomain to state for $slug; the console and the next Caddy render use the desired label instead" \
+      "diagnose:sudo python3 -m json.tool ${VIBE_STATE_FILE}" \
+      "fix:sudo bash ${APPLIANCE_DIR}/lib/enable-app.sh $slug"
+  if [[ -n "$APPLIED_EXTRAS_JSON" ]]; then
+    _state_app_set_json "$slug" subdomains "$APPLIED_EXTRAS_JSON" 2>/dev/null || \
+      log_warn "could not persist extra-surface labels to state for $slug; the console and the next Caddy render use the desired labels instead" \
+        "diagnose:sudo python3 -m json.tool ${VIBE_STATE_FILE}" \
+        "fix:sudo bash ${APPLIANCE_DIR}/lib/enable-app.sh $slug"
+  fi
+}
+
 _render_app_env() {
   # $5 (src) is the EXISTING env file to preserve values from; defaults
   # to $out for the real enable path, where they are the same file. The
   # preflight check-render passes a temp $out plus the real file as src —
-  # with RENDER_CHECK_ONLY=1 so the render also skips its two side
-  # effects (persisting the effective subdomain to state, and minting a
-  # router token that would be discarded with the temp file).
+  # with RENDER_CHECK_ONLY=1 so the render also skips its side effect
+  # (minting a router token that would be discarded with the temp file);
+  # the applied labels are only ever persisted by enable_app itself, via
+  # _persist_applied_labels, once the app is healthy.
   local slug="$1" manifest="$2" tmpl="$3" out="$4"
   local src="${5:-$4}"
 
-  local subdomain mode domain tunnel_subdomain ip allowed_origin vite_base_path session_secure
-  local staff_app_url client_portal_url
-  subdomain="$(_manifest_field "$manifest" 'data["subdomain"]')"
+  local mode domain tunnel_subdomain ip allowed_origin vite_base_path session_secure
+  local staff_app_url client_portal_url surface_urls_json="{}"
   mode="$(python3 -c "import json;print(json.load(open('${VIBE_STATE_FILE}')).get('config',{}).get('mode','lan'))")"
   domain="$(python3 -c "import json;print(json.load(open('${VIBE_STATE_FILE}')).get('config',{}).get('domain',''))")"
-  tunnel_subdomain="$(python3 -c "import json;print(json.load(open('${VIBE_STATE_FILE}')).get('config',{}).get('tunnel_subdomain','vibe') or 'vibe')")"
 
-  # Effective primary subdomain for this app: the operator's per-app
-  # override (VIBE_APP_SUBDOMAIN in the existing env file, set via
-  # Settings → Network) wins; otherwise the manifest's built-in
-  # `subdomain`. Read from $out — the CURRENT env file, before this
-  # render overwrites it — then persisted to state.apps.<slug>.subdomain
-  # so the Caddy renderer, the Cloudflare Tunnel provisioner, and the
-  # console URL builder all resolve the same value. VIBE_APP_SUBDOMAIN
-  # isn't in the env template, so the render's merge step (below) carries
-  # it forward on every re-render.
-  local app_subdomain_override eff_subdomain routing_mode
-  app_subdomain_override="$(_extract_env_value "$src" VIBE_APP_SUBDOMAIN)"
-  app_subdomain_override="${app_subdomain_override//[[:space:]]/}"
-  if [[ -n "$app_subdomain_override" ]]; then
-    eff_subdomain="$app_subdomain_override"
-  else
-    eff_subdomain="$subdomain"
+  # Host labels come from lib/vibe_hosts.py — the one hostname resolver
+  # the Caddy renderer, the Cloudflare Tunnel provisioner, doctor and the
+  # console all read.
+  #
+  # tunnel_subdomain is the MAIN host label (state.config.tunnel_subdomain,
+  # default 'vibe', with the appliance HOST_TAG on the default).
+  #
+  # plan-app gives this app's DESIRED labels: the operator's per-app
+  # override — VIBE_APP_SUBDOMAIN for the primary host,
+  # VIBE_APP_SUBDOMAIN_<NAME> for an extra surface, set via Settings →
+  # Network — wins verbatim; otherwise the manifest default with the
+  # HOST_TAG. Overrides are read from $src — the CURRENT env file, before
+  # this render overwrites it. They aren't in the env template, so the
+  # render's merge step (below) carries them forward on every re-render.
+  #
+  # The labels are then persisted to state.apps.<slug>.subdomain /
+  # .subdomains as the APPLIED labels. The resolver serves applied labels,
+  # so Caddy and the tunnel keep answering at exactly the name this env
+  # file was rendered for, even if a later re-enable fails half-way.
+  local -a _vibe_hosts=(python3 "${APPLIANCE_DIR}/lib/vibe_hosts.py"
+                        --state "$VIBE_STATE_FILE" --env-dir "$VIBE_ENV_DIR"
+                        --manifests "$(dirname "$manifest")")
+  tunnel_subdomain="$("${_vibe_hosts[@]}" get main-label 2>/dev/null || true)"
+  [[ -n "$tunnel_subdomain" ]] || tunnel_subdomain="vibe"
+
+  local host_plan eff_subdomain client_subdomain_label routing_mode
+  host_plan="$("${_vibe_hosts[@]}" plan-app "$slug" --app-env "$src" 2>/dev/null || true)"
+  eff_subdomain="$(_json_field "$host_plan" 'data["primary"]')"
+  # The client-portal surface's label — empty unless the app declares a
+  # second subdomain meant for client (not staff) access. Convention from
+  # console/manifests/vibe-connect.json: an entry whose audience contains
+  # "client" OR whose name is "client". Vibe-Connect uses this to expose
+  # its intake/portal SPA at client.<domain> on internal port 8080,
+  # separate from the staff app at the primary subdomain on internal
+  # port 80. The Caddy renderer
+  # (lib/render-caddyfile.sh::render_extra_subdomain_vhosts) emits a
+  # matching vhost, and infra/cloudflared-up.sh provisions a CNAME +
+  # ingress rule for it. Apps without a client portal leave this empty.
+  client_subdomain_label="$(_json_field "$host_plan" 'data["client"]')"
+  if [[ -z "$host_plan" ]]; then
+    # Resolver unavailable (should not happen: it ships beside this
+    # script). Fall back to the manifest default so the render still
+    # produces a usable env file instead of `https://.<domain>`.
+    eff_subdomain="$(_manifest_field "$manifest" 'data["subdomain"]')"
+    log_warn "could not resolve host labels for $slug; using the manifest default" \
+      "diagnose:python3 ${APPLIANCE_DIR}/lib/vibe_hosts.py plan-app $slug"
   fi
-  if [[ "${RENDER_CHECK_ONLY:-0}" != "1" ]]; then
-    _state_app_set "$slug" subdomain "$eff_subdomain" 2>/dev/null || \
-      log_warn "could not persist effective subdomain to state for $slug"
+  # Handed to _persist_applied_labels, which enable_app calls only once
+  # the app is up and healthy on this env file — right before the Caddy
+  # re-render (step 7). Persisting here, in step 1, would record the new
+  # label as APPLIED before pull/up/health had run: a failed re-enable
+  # would then leave state (and every later Caddy render and tunnel
+  # provision) on a name the running container and the live Caddyfile
+  # do not serve.
+  APPLIED_PRIMARY_LABEL="$eff_subdomain"
+  APPLIED_EXTRAS_JSON=""
+  if [[ -n "$host_plan" ]]; then
+    APPLIED_EXTRAS_JSON="$(_json_field "$host_plan" 'json.dumps(data["extras"])')"
   fi
 
   # Domain-mode routing style — mirrors lib/render-caddyfile.sh. Read
@@ -1198,35 +1472,6 @@ PYEOF
   # manifest — a missing prefix here would render VITE_BASE_PATH as `//`
   # and break every asset URL, which is worse than ignoring an override.
   [[ -n "$path_prefix" ]] || path_prefix="${slug#vibe-}"
-
-  # The "client portal" subdomain name from the manifest — empty unless
-  # the app declares a second subdomain meant for client (not staff)
-  # access. Convention from console/manifests/vibe-connect.json:16-29:
-  # an entry whose audience contains "client" OR whose name is "client".
-  # Vibe-Connect uses this to expose its intake/portal SPA at
-  # client.<domain> on internal port 8080, separate from the staff app
-  # at the primary subdomain on internal port 80. The Caddy renderer
-  # (lib/render-caddyfile.sh::render_extra_subdomain_vhosts) emits a
-  # matching vhost, and infra/cloudflared-up.sh provisions a CNAME +
-  # ingress rule for it. Apps without a client portal leave this empty.
-  local client_subdomain_name
-  client_subdomain_name="$(python3 - "$manifest" <<'PYEOF' 2>/dev/null
-import json, sys
-try:
-  m = json.load(open(sys.argv[1]))
-except Exception:
-  sys.exit(0)
-primary = m.get("subdomain", "")
-for sub in (m.get("subdomains") or []):
-  name = sub.get("name") or ""
-  if not name or name == primary:
-    continue
-  audience = (sub.get("audience") or "").lower()
-  if name == "client" or "client" in audience:
-    print(name)
-    break
-PYEOF
-)"
 
   # rootServedOnly apps are served at the root of their own subdomain in
   # BOTH routing modes (lib/render-caddyfile.sh::render_root_served_vhosts
@@ -1277,11 +1522,18 @@ PYEOF
     # modes). Vibe-Connect's intake links and magic-link emails embed
     # this; pointing them at staff_app_url auth-gates clients into a
     # login screen they can't pass.
-    if [[ -n "$client_subdomain_name" ]]; then
-      client_portal_url="https://${client_subdomain_name}.${domain}"
+    if [[ -n "$client_subdomain_label" ]]; then
+      client_portal_url="https://${client_subdomain_label}.${domain}"
     else
       client_portal_url=""
     fi
+    # Every extra surface's public URL, for the generic @SURFACE_URL_<NAME>@
+    # marker (<NAME> derived like VIBE_APP_SUBDOMAIN_<NAME>). Lets an app
+    # whose extra surface is not the `client` portal learn its own host
+    # without a bespoke marker here: Vibe-Recap's `watch` surface lands in
+    # SHARE_PUBLIC_URL via @SURFACE_URL_WATCH@. Domain mode only; the
+    # renderer blanks the marker elsewhere, as it does CLIENT_PORTAL_URL.
+    surface_urls_json="$(_surface_urls_json "$host_plan" "$domain")"
   elif [[ "$root_served" == "true" ]]; then
     # LAN / Tailscale with no path mount available: the app is reachable
     # only at the root of its emergency port (HAProxy, UFW-gated), so
@@ -1367,6 +1619,17 @@ PYEOF
     db_pass="$(_extract_db_password "$src")"
   fi
   [[ -z "$db_pass" ]] && db_pass="$(openssl rand -hex 32)"
+
+  # Password of the optional restricted role (manifest database.appUser).
+  # Same preservation as db_pass.
+  local app_db_user app_db_pass=""
+  app_db_user="$(_manifest_field "$manifest" 'data.get("database",{}).get("appUser","")')"
+  if [[ -n "$app_db_user" ]]; then
+    if [[ -f "$src" ]]; then
+      app_db_pass="$(_extract_app_db_password "$src")"
+    fi
+    [[ -z "$app_db_pass" ]] && app_db_pass="$(openssl rand -hex 32)"
+  fi
 
   # Vibe-Connect's Phase 28 intake encryption-at-rest key. 32 raw bytes
   # encoded as base64 (libsodium secretbox / XChaCha20-Poly1305). Same
@@ -1542,6 +1805,10 @@ print(json.dumps(dict(zip(a[0::2], a[1::2]))))
   if [[ -n "$db_name" && -n "$db_user" ]]; then
     database_url="postgresql://${db_user}:${db_pass}@postgres:5432/${db_name}"
   fi
+  local app_database_url=""
+  if [[ -n "$db_name" && -n "$app_db_user" ]]; then
+    app_database_url="postgresql://${app_db_user}:${app_db_pass}@postgres:5432/${db_name}"
+  fi
 
   # Redis logical DB index — manifest field, fallback 0.
   local redis_db
@@ -1568,6 +1835,8 @@ print(json.dumps(dict(zip(a[0::2], a[1::2]))))
   # does not need a bespoke stanza here. Passed via the environment so the
   # positional argv below stays untouched.
   VIBE_RENDER_ROUTING_MODE="$mode" VIBE_RENDER_DOMAIN_ROUTING_MODE="$routing_mode" \
+  VIBE_RENDER_SURFACE_URLS="$surface_urls_json" \
+  VIBE_RENDER_APP_DATABASE_URL="$app_database_url" \
   python3 - "$tmpl" "$tmp" \
       "$allowed_origin" "$database_url" "$redis_url" \
       "${ENCRYPTION_KEY:-}" "${JWT_SECRET:-}" \
@@ -1623,8 +1892,20 @@ body = body.replace("@VIBE_AI_TOKEN@",       vibe_ai_token)
 body = body.replace("@STAFF_APP_URL@",      staff_app_url)
 body = body.replace("@CLIENT_PORTAL_URL@",  client_portal_url)
 import os as _os
+# The restricted role's URL; blank for an app without database.appUser.
+body = body.replace("@APP_DATABASE_URL@",    _os.environ.get("VIBE_RENDER_APP_DATABASE_URL", ""))
 body = body.replace("@ROUTING_MODE@",        _os.environ.get("VIBE_RENDER_ROUTING_MODE", "lan"))
 body = body.replace("@DOMAIN_ROUTING_MODE@", _os.environ.get("VIBE_RENDER_DOMAIN_ROUTING_MODE", "single-host"))
+# Extra-surface URLs (@SURFACE_URL_<NAME>@, <NAME> as in VIBE_APP_SUBDOMAIN_<NAME>):
+# filled in domain mode, blanked otherwise so no literal marker reaches an app.
+import re as _re
+try:
+    _surfaces = json.loads(_os.environ.get("VIBE_RENDER_SURFACE_URLS") or "{}") or {}
+except ValueError:
+    _surfaces = {}
+for _sname, _surl in _surfaces.items():
+    body = body.replace("@SURFACE_URL_%s@" % _re.sub(r"[^A-Z0-9]", "_", _sname.upper()), _surl)
+body = _re.sub(r"@SURFACE_URL_[A-Z0-9_]+@", "", body)
 # Manifest-declared generated secrets (env[].from = "generated:<shape>").
 # Applied last so a hand-written marker above always wins for a name both
 # describe - the bespoke blocks carry per-app caveats the generic pass
@@ -1668,6 +1949,8 @@ try:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, _, val = line.partition("=")
+            if key == "APP_DATABASE_URL":
+                continue  # the restricted role's, never the owner's
             if key == "DATABASE_URL" or key.endswith("_DATABASE_URL"):
                 m = URL_RE.match(line)
                 if m:
@@ -1683,6 +1966,14 @@ for k in ("exact_url", "db_password", "any_url", "any_password"):
         print(found[k])
         break
 PYEOF
+}
+
+# The restricted role's password (manifest database.appUser), read back out
+# of APP_DATABASE_URL so a re-render keeps it. Prints nothing when absent.
+_extract_app_db_password() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  sed -nE 's#^[[:space:]]*APP_DATABASE_URL=postgres(ql)?://[^:/@]+:([^@]+)@.*$#\2#p' "$file" | head -n 1
 }
 
 # Mint a Vibe-AI-Router app token through the router console's admin API
@@ -1877,7 +2168,9 @@ entry = apps.setdefault(slug, {})
 it = iter(kvs)
 for k in it:
     v = next(it)
-    if v in ("true", "false"):
+    if os.environ.get("_STATE_APP_JSON") == "1":
+        entry[k] = json.loads(v)
+    elif v in ("true", "false"):
         entry[k] = (v == "true")
     else:
         entry[k] = v
@@ -1888,6 +2181,14 @@ with open(tmp, "w") as f:
     f.write("\n")
 os.replace(tmp, path)
 PYEOF
+}
+
+# _state_app_set for a structured value: `value` is a JSON document
+# (object/array) stored as-is under state.apps.<slug>.<key>.
+_state_app_set_json() {
+  local slug="$1" key="$2" value="$3"
+  [[ -n "$value" ]] || value='{}'
+  _STATE_APP_JSON=1 _state_app_set "$slug" "$key" "$value"
 }
 
 # _state_app_clear_keys <slug> <key1> [<key2> ...]

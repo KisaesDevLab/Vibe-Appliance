@@ -82,6 +82,30 @@ settings_restore_env() {
   log_ok "env restored from $snap"
 }
 
+# _settings_rollback_env <snapshot_dir>
+# Rollback INSIDE one save: restore the snapshot, then remove the env files
+# THIS save created (_SETTINGS_CREATED, one path per line, set by
+# _settings_apply_changes: a per-app file for an app that has never been
+# enabled, so its settings can be entered before the first Enable).
+# settings_restore_env alone would leave such a file behind. Only the
+# recorded paths go: a file another writer created meanwhile (a `vibe
+# enable` over SSH is outside the console's locks) is left alone. Known
+# gap: if such an enable REPLACES a file this save created, within the same
+# few seconds, and the save then rolls back, that render is removed too.
+# The next Enable renders it again; nothing else is lost. Not used by
+# `settings-save.sh restore <snap>`.
+_SETTINGS_CREATED=""
+_settings_rollback_env() {
+  local snap="$1" f
+  settings_restore_env "$snap"
+  while IFS= read -r f; do
+    [[ -n "$f" && -e "$f" ]] || continue
+    rm -f -- "$f"
+    log_info "removed $(basename "$f"): this save created it" path="$f"
+  done <<<"$_SETTINGS_CREATED"
+  _SETTINGS_CREATED=""
+}
+
 # settings_audit_log <user> <category> <setting> <old> <new> <result> [details_json]
 # Append a row to console.sqlite's settings_audit table. Secrets MUST
 # already be redacted by the caller — this function does not know which
@@ -192,8 +216,11 @@ settings_save_apply() {
   # 2. Apply each change to the right env file. Returns non-zero if any
   # write fails. _settings_apply_changes does NOT touch the audit log;
   # that's done at the end based on success/failure.
-  if ! _settings_apply_changes "$payload_file"; then
-    settings_restore_env "$snap_dir"
+  # Its stdout is the list of env files it created (see _settings_rollback_env);
+  # captured on failure too, since a file may be created before a later
+  # file's write fails.
+  if ! _SETTINGS_CREATED="$(_settings_apply_changes "$payload_file")"; then
+    _settings_rollback_env "$snap_dir"
     _settings_emit_result "rolled-back" "apply-changes-failed" "$snap_dir" ""
     return 1
   fi
@@ -201,8 +228,20 @@ settings_save_apply() {
   # 3. Validate the resulting compose state. Catches missing-required-
   # var errors before we try to restart any container.
   if ! _settings_validate_compose; then
-    settings_restore_env "$snap_dir"
+    _settings_rollback_env "$snap_dir"
     _settings_emit_result "rolled-back" "compose-validation-failed" "$snap_dir" ""
+    return 1
+  fi
+
+  # 3b. Pre-flight switches whose effect lives outside the env files.
+  # LANDING_REQUIRE_VIBE_AUTH=true registers the client portal with Vibe
+  # Auth before Caddy is told to gate it; a refusal (Vibe Auth not enabled
+  # or healthy, Tailscale mode, another gated product on the portal's
+  # host) restores the env and changes nothing.
+  local gate_detail=""
+  if ! gate_detail="$(_settings_landing_gate_preflight "$payload_file")"; then
+    _settings_rollback_env "$snap_dir"
+    _settings_emit_result "rolled-back" "client-portal-sign-in-refused" "$snap_dir" "" "$gate_detail"
     return 1
   fi
 
@@ -243,7 +282,7 @@ settings_save_apply() {
 
   if [[ "$rollback" == "true" ]]; then
     log_warn "rolling back settings save" failed_on="$fail_slug" reason="$fail_reason"
-    settings_restore_env "$snap_dir"
+    _settings_rollback_env "$snap_dir"
 
     # Re-restart with old config. If THIS also fails health, the
     # appliance is in a degraded state — surface it to the operator
@@ -285,34 +324,7 @@ settings_save_apply() {
 _settings_run_post_save_jobs() {
   local payload_file="$1"
   local jobs
-  jobs="$(python3 - "$payload_file" <<'PYEOF'
-import json, sys
-with open(sys.argv[1]) as f:
-    p = json.load(f)
-changes = p.get("changes", [])
-keys = {c.get("key") for c in changes}
-out = []
-if "DNS_PROVIDER" in keys:
-    out.append("dns-provider-switch")
-for c in changes:
-    if c.get("key") == "ENABLED_STATES" \
-       and c.get("scope", "").endswith("vibe-tax-research"):
-        out.append("corpus-sync")
-        break
-# Routing changes: the app routing layout (DOMAIN_ROUTING_MODE) or any
-# per-app subdomain (VIBE_APP_SUBDOMAIN) needs env re-render +
-# force-recreate + Caddy re-render + tunnel re-provision — more than the
-# generic `docker compose restart`. One job covers both triggers.
-if "DOMAIN_ROUTING_MODE" in keys or "VIBE_APP_SUBDOMAIN" in keys:
-    out.append("routing-reconcile")
-# De-dupe, preserve order.
-seen = set(); deduped = []
-for j in out:
-    if j not in seen:
-        seen.add(j); deduped.append(j)
-print("\n".join(deduped))
-PYEOF
-)" || return 1
+  jobs="$(_settings_job_scan "$payload_file" jobs)" || return 1
 
   local rc=0
   local job
@@ -329,12 +341,116 @@ PYEOF
       routing-reconcile)
         _post_save_routing_reconcile "$payload_file" || rc=1
         ;;
+      landing-gate)
+        _post_save_landing_gate "$payload_file" || rc=1
+        ;;
       *)
-        log_warn "unknown postSaveJob; skipping" job="$job"
+        log_warn "unknown post-save job (skipping)" job="$job"
         ;;
     esac
   done <<<"$jobs"
   return "$rc"
+}
+
+# Internal: read the payload's changes against the manifests.
+#   _settings_job_scan <payload> jobs            -> post-save jobs, one per line
+#   _settings_job_scan <payload> routing-scopes  -> the scope of each change
+#       whose manifest field declares postSaveJob "routing-reconcile"
+# One scan, so "which keys move hostnames" is answered in a single place.
+_settings_job_scan() {
+  local payload_file="$1" what="${2:-jobs}"
+  python3 - "$payload_file" "${APPLIANCE_DIR}/console/manifests" "$what" <<'PYEOF'
+import json, os, sys
+with open(sys.argv[1]) as f:
+    p = json.load(f)
+manifests_dir = sys.argv[2]
+what = sys.argv[3] if len(sys.argv) > 3 else "jobs"
+changes = p.get("changes", [])
+keys = {c.get("key") for c in changes}
+out = []
+
+
+def declared_ui(change):
+    """The `ui` block the owning manifest declares for this key:
+    _appliance.json for appliance scope, <slug>.json for per-app scope."""
+    scope = change.get("scope", "")
+    if scope == "appliance":
+        name = "_appliance.json"
+    elif scope.startswith("per-app:"):
+        name = scope[len("per-app:"):] + ".json"
+    else:
+        return {}
+    try:
+        with open(os.path.join(manifests_dir, name)) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    # App manifests list fields under env.required/optional; the
+    # appliance-level manifest lists them under settings.
+    env = data.get("env") or {}
+    fields = ((data.get("settings") or [])
+              + (env.get("required") or []) + (env.get("optional") or []))
+    for field in fields:
+        if isinstance(field, dict) and field.get("name") == change.get("key"):
+            return field.get("ui") or {}
+    return {}
+
+
+def declared_job(change):
+    return declared_ui(change).get("postSaveJob")
+
+
+if what == "routing-scopes":
+    # One line per routing change:
+    #   appliance                  an appliance-wide change that reaches
+    #                              every app's env (HOST_TAG, the routing
+    #                              layout) -> every enabled app re-enables
+    #   appliance-hosts:<KEY>      an appliance-wide change that moves only
+    #                              hosts no app owns (apex ownership, an
+    #                              infra host label; the manifest says so
+    #                              with ui.routingAffects "hosts") -> Caddy
+    #                              re-render + tunnel re-provision only
+    #   per-app:<slug>             that app re-enables
+    for c in changes:
+        ui = declared_ui(c)
+        if ui.get("postSaveJob") != "routing-reconcile":
+            continue
+        scope = c.get("scope", "")
+        if scope == "appliance" and ui.get("routingAffects") == "hosts":
+            print("appliance-hosts:%s" % c.get("key", ""))
+        else:
+            print(scope)
+    sys.exit(0)
+
+if "DNS_PROVIDER" in keys:
+    out.append("dns-provider-switch")
+for c in changes:
+    if c.get("key") == "ENABLED_STATES" \
+       and c.get("scope", "").endswith("vibe-tax-research"):
+        out.append("corpus-sync")
+        break
+# Routing changes — the app routing layout (DOMAIN_ROUTING_MODE), the
+# appliance host tag and apex ownership (HOST_TAG, APEX_DOMAIN_OWNED), an
+# infra host label (INFRA_SUBDOMAIN_*) or a per-app host label
+# (VIBE_APP_SUBDOMAIN, VIBE_APP_SUBDOMAIN_<NAME>) — need env re-render +
+# force-recreate + Caddy re-render + tunnel re-provision, more than the
+# generic `docker compose restart`. Which keys those are is declared by
+# the manifests (`ui.postSaveJob: "routing-reconcile"`), not listed here:
+# a new host setting, or an app adding an extra surface, needs no change
+# to this script.
+if any(declared_job(c) == "routing-reconcile" for c in changes):
+    out.append("routing-reconcile")
+# The client portal's Vibe Auth switch (LANDING_REQUIRE_VIBE_AUTH): Caddy
+# re-render + reload, and the broker registration dropped when it goes off.
+if any(declared_job(c) == "landing-gate" for c in changes):
+    out.append("landing-gate")
+# De-dupe, preserve order.
+seen = set(); deduped = []
+for j in out:
+    if j not in seen:
+        seen.add(j); deduped.append(j)
+print("\n".join(deduped))
+PYEOF
 }
 
 # DNS provider switch per addendum §11.4. The standard flow already
@@ -349,7 +465,7 @@ _post_save_dns_provider_switch() {
     if ! docker exec vibe-caddy caddy list-modules 2>/dev/null \
          | grep -q '^dns\.providers\.cloudflare$'; then
       log_warn "DNS_PROVIDER=cloudflare but the running Caddy lacks the dns.providers.cloudflare plugin" \
-        "fix:Switch to the custom Caddy build: cd /opt/vibe/appliance && docker compose build caddy --build-arg CADDY_BUILD=cloudflare && sudo docker compose up -d caddy" \
+        "fix:Switch to the custom Caddy build: cd /opt/vibe/appliance && sudo docker compose build caddy --build-arg CADDY_BUILD=cloudflare && sudo docker compose up -d caddy" \
         "fix:Or revert DNS_PROVIDER to http-01 in Settings → Network."
       return 1
     fi
@@ -366,74 +482,104 @@ _post_save_dns_provider_switch() {
 # detects ENABLED_STATES and may re-index lazily.
 _post_save_corpus_sync() {
   log_warn "Tax-Research-Chat corpus sync stub: app restarted with new ENABLED_STATES; full re-index endpoint pending v1.3 in upstream Vibe-Tax-Research-Chat" \
-    "diagnose:docker compose -f /opt/vibe/appliance/docker-compose.yml -f /opt/vibe/appliance/apps/vibe-tax-research.yml logs --tail 50"
+    "diagnose:sudo docker compose -f /opt/vibe/appliance/docker-compose.yml -f /opt/vibe/appliance/apps/vibe-tax-research.yml logs --tail 50"
   return 0
 }
 
-# Routing reconcile — the app routing layout (DOMAIN_ROUTING_MODE) or a
-# per-app subdomain (VIBE_APP_SUBDOMAIN) changed. The generic save path
-# already wrote the new values to the env files, but a routing change
-# needs MORE than a `docker compose restart`:
+# Routing reconcile — a setting that moves a hostname changed: the app
+# routing layout (DOMAIN_ROUTING_MODE), the appliance host tag or apex
+# ownership (HOST_TAG, APEX_DOMAIN_OWNED), an infra host label
+# (INFRA_SUBDOMAIN_*), or a per-app host label (VIBE_APP_SUBDOMAIN,
+# VIBE_APP_SUBDOMAIN_<NAME>). The generic save path already wrote the new
+# values to the env files, but a routing change needs MORE than a
+# `docker compose restart`:
 #   - each affected app's env must be re-rendered so ALLOWED_ORIGIN and
-#     VITE_BASE_PATH match the new layout (root vs /prefix/),
+#     VITE_BASE_PATH match the new layout and host (root vs /prefix/),
 #   - the container must be force-recreated so the new SPA base is baked
 #     into the served bundle (`restart` keeps the old bundle — the
 #     2026-05-14 blank-page bug),
 #   - the Caddyfile must be re-rendered + reloaded, and
 #   - if the Cloudflare Tunnel is active, its ingress + CNAMEs must be
-#     re-provisioned to add/rename per-app subdomains.
+#     re-provisioned to add/rename hostnames (and prune the old ones).
 # Re-running enable-app.sh for each affected app does the first three
-# (it renders env, force-recreates, re-renders + reloads Caddy, and
-# health-checks); cloudflared-up.sh does the last. Best-effort: failures
-# are logged with a copy-paste fix and reported via rc, but the settings
-# were already persisted so we never roll back here.
+# (it renders env, records the labels it applied in state, force-
+# recreates, re-renders + reloads Caddy, re-registers the app's SSO
+# redirect URIs, and health-checks); cloudflared-up.sh does the last.
+# Best-effort: failures are logged with a copy-paste fix and reported via
+# rc, but the settings were already persisted so we never roll back here.
+# Reverse: put the old value back and save — the same job runs again.
 #
 # Affected set:
-#   - DOMAIN_ROUTING_MODE changed → every enabled app (the layout
-#     changes for all of them).
-#   - only VIBE_APP_SUBDOMAIN changed → just the per-app scopes that
-#     changed.
+#   - any appliance-scope routing key changed → every enabled app (the
+#     layout, the tag or the main host changes for all of them).
+#   - only per-app keys changed → just those apps.
+# Identity providers (`provides: ["identity"]`) go first: every other
+# app's SSO registration is made against the provider's new address.
 _post_save_routing_reconcile() {
   local payload_file="$1"
 
-  local mode_changed
-  mode_changed="$(python3 - "$payload_file" <<'PYEOF'
-import json, sys
-p = json.load(open(sys.argv[1]))
-print("yes" if any(c.get("key") == "DOMAIN_ROUTING_MODE"
-                   for c in p.get("changes", [])) else "no")
-PYEOF
-)"
-
-  local slugs
-  if [[ "$mode_changed" == "yes" ]]; then
-    slugs="$(python3 - "${VIBE_DIR}/state.json" <<'PYEOF'
-import json, sys
-try:
-    s = json.load(open(sys.argv[1]))
-except Exception:
-    s = {}
-for slug, e in (s.get("apps") or {}).items():
-    if e.get("enabled"):
-        print(slug)
-PYEOF
-)"
-  else
-    slugs="$(python3 - "$payload_file" <<'PYEOF'
-import json, sys
-p = json.load(open(sys.argv[1]))
-out = []
-for c in p.get("changes", []):
-    if c.get("key") == "VIBE_APP_SUBDOMAIN":
-        sc = c.get("scope", "")
-        if sc.startswith("per-app:"):
-            out.append(sc[len("per-app:"):])
-print("\n".join(sorted(set(out))))
-PYEOF
-)"
+  # Only the changes that move a hostname count. A save that also carries
+  # an unrelated appliance setting (a DDNS interval, a time zone) must not
+  # turn one app's rename into a restart of every enabled app. Nor must an
+  # appliance-wide change that no app's env reads — apex ownership, an
+  # infra host label (`appliance-hosts:<KEY>` lines) — those need only the
+  # Caddy re-render and tunnel re-provision at the end.
+  local routing_scopes appliance_changed="no" hosts_changed="no" cockpit_moved="no"
+  routing_scopes="$(_settings_job_scan "$payload_file" routing-scopes)" || routing_scopes=""
+  if grep -qx 'appliance' <<<"$routing_scopes"; then
+    appliance_changed="yes"
+    hosts_changed="yes"
+    cockpit_moved="yes"   # the tag moves every default label, Cockpit's included
+  fi
+  if grep -q '^appliance-hosts:' <<<"$routing_scopes"; then
+    hosts_changed="yes"
+  fi
+  if grep -qx 'appliance-hosts:INFRA_SUBDOMAIN_COCKPIT' <<<"$routing_scopes"; then
+    cockpit_moved="yes"
   fi
 
+  local slugs
+  slugs="$(python3 - "$routing_scopes" "${VIBE_DIR}/state.json" "${APPLIANCE_DIR}/console/manifests" "$appliance_changed" <<'PYEOF'
+import json, os, sys
+routing_scopes, state_path, manifests_dir, appliance_changed = sys.argv[1:5]
+try:
+    s = json.load(open(state_path))
+except Exception:
+    s = {}
+enabled = [slug for slug, e in (s.get("apps") or {}).items() if e.get("enabled")]
+if appliance_changed == "yes":
+    out = enabled
+else:
+    # Only apps that are enabled: renaming a disabled or never-enabled
+    # app must not enable it. Its next Enable renders the new name.
+    out = sorted({scope[len("per-app:"):]
+                  for scope in routing_scopes.split("\n")
+                  if scope.startswith("per-app:")} & set(enabled))
+
+
+def is_identity(slug):
+    try:
+        with open(os.path.join(manifests_dir, slug + ".json")) as f:
+            return "identity" in (json.load(f).get("provides") or [])
+    except (OSError, ValueError):
+        return False
+
+
+out = [x for x in out if x]
+print("\n".join(sorted(out, key=lambda slug: (not is_identity(slug), slug))))
+PYEOF
+)"
+
   local rc=0 slug _rr_manifest _rr_rt
+  # A standby runs no apps and no tunnel (Vibe Standby): enable-app would
+  # refuse each one and cloudflared-up refuses too. Only Caddy is
+  # re-rendered below; the rest happens when this box is promoted.
+  local _rr_standby="no"
+  if ( . "${APPLIANCE_DIR}/lib/state.sh" >/dev/null 2>&1; state_standby_mode ); then
+    _rr_standby="yes"
+    slugs=""
+    log_info "routing-reconcile: standby mode — apps and the tunnel are left stopped; they take the new names when this box is promoted"
+  fi
   while IFS= read -r slug; do
     [[ -z "$slug" ]] && continue
     # Units another orchestrator installs share state.apps but have no
@@ -466,12 +612,38 @@ PYEOF
     fi
   done <<<"$slugs"
 
+  # An appliance-wide change (tag, apex ownership, an infra host label)
+  # moves hosts no app owns, and there may be no enabled app to carry the
+  # Caddy re-render — so render + reload once here, after the apps.
+  if [[ "$hosts_changed" == "yes" ]]; then
+    log_step "routing-reconcile: re-rendering Caddyfile + reloading Caddy"
+    if ! ( # shellcheck source=/dev/null
+           . "${APPLIANCE_DIR}/lib/state.sh"
+           # shellcheck source=/dev/null
+           . "${APPLIANCE_DIR}/lib/render-caddyfile.sh"
+           render_caddyfile && reload_caddyfile ) >>"$VIBE_LOG_FILE" 2>&1; then
+      log_warn "routing-reconcile: Caddyfile re-render or reload failed; the previous routing is still being served" \
+        "diagnose:sudo tail -50 $VIBE_LOG_FILE" \
+        "fix:sudo bash ${APPLIANCE_DIR}/bootstrap.sh"
+      rc=1
+    fi
+    # Cockpit's allowed Origins live in /etc/cockpit on the HOST, which
+    # this job (run from the console container) cannot rewrite. Only when
+    # a change actually moved Cockpit's name (the tag, or its own label):
+    # a warning on every apex or Portainer save would be learned and
+    # ignored by the time it mattered.
+    if [[ "$cockpit_moved" == "yes" ]]; then
+      log_warn "routing-reconcile: Cockpit's hostname changed, and its allowed origins live on the host where this job cannot reach — until they are refreshed Cockpit shows a blank page after login at its new name" \
+        "fix:sudo bash ${APPLIANCE_DIR}/bootstrap.sh"
+    fi
+  fi
+
   # Re-provision the tunnel so ingress rules + CNAMEs match the new
   # routing. Only when it's actually on — cloudflared-up.sh would bail
   # anyway, but skipping the spawn keeps the log clean.
   local tunnel_enabled
   tunnel_enabled="$(secrets_get_appliance CLOUDFLARE_TUNNEL_ENABLED 2>/dev/null || true)"
-  if [[ "$tunnel_enabled" == "true" ]]; then
+  if [[ "$tunnel_enabled" == "true" && "$_rr_standby" != "yes" ]]; then
     log_step "routing-reconcile: re-provisioning Cloudflare Tunnel ingress + CNAMEs"
     if ! bash "${APPLIANCE_DIR}/infra/cloudflared-up.sh" >>"$VIBE_LOG_FILE" 2>&1; then
       log_warn "routing-reconcile: cloudflared-up failed; tunnel ingress/CNAMEs may be stale until re-run" \
@@ -484,13 +656,86 @@ PYEOF
   return "$rc"
 }
 
+# Internal: the value a payload sets for <key> at <scope>, on stdout.
+# Exit 1 when the payload does not touch that key. An appliance-scope
+# revert counts as "" (see _settings_apply_changes).
+_settings_payload_value() {
+  python3 - "$1" "$2" "$3" <<'PYEOF'
+import json, sys
+path, scope, key = sys.argv[1:4]
+with open(path) as f:
+    changes = json.load(f).get("changes", [])
+for c in changes:
+    if c.get("scope") == scope and c.get("key") == key:
+        print("" if c.get("op") == "revert" else str(c.get("value", "")).strip().lower())
+        sys.exit(0)
+sys.exit(1)
+PYEOF
+}
+
+# ---------------------------------------------------------------- client portal sign-in
+#
+# LANDING_REQUIRE_VIBE_AUTH (Settings → Landing page). Turning it on:
+#   1. pre-flight + broker registration (`identity.sh portal-gate on`) —
+#      before anything is restarted, and a refusal rolls the save back;
+#   2. post-save job `landing-gate`: Caddy re-render + reload, which puts
+#      forward_auth in front of /, /api/v1/public/* and /tools/*.
+# Turning it off: the re-render drops the gate first, then the broker
+# registration is removed. Reverse of on is off; both are idempotent.
+
+# Exit 0: nothing to do, or the portal is registered. Exit 1: refused, with
+# the reason on stdout for the Settings page (the full output goes to the
+# log and to stderr, which the console returns with the save result).
+_settings_landing_gate_preflight() {
+  local payload_file="$1" want out rc=0 why
+  want="$(_settings_payload_value "$payload_file" appliance LANDING_REQUIRE_VIBE_AUTH)" || return 0
+  [[ "$want" == "true" ]] || return 0
+  log_step "client portal: registering the Vibe Auth sign-in gate"
+  out="$(bash "${APPLIANCE_DIR}/lib/identity.sh" portal-gate on 2>&1 </dev/null)" || rc=$?
+  printf '%s\n' "$out" >&2
+  [[ $rc -eq 0 ]] && return 0
+  # The pretty log's failure lines: "<ts> [fail] <message>".
+  why="$(sed -n 's/^.*\[fail\] //p' <<<"$out" | tr '\n' ' ')"
+  log_warn "client portal: Vibe Auth sign-in refused; the setting was not saved" \
+    "diagnose:sudo vibe identity portal-gate status"
+  printf '%s' "${why:-identity.sh portal-gate on failed (exit ${rc}). Diagnose: sudo vibe identity portal-gate status}"
+  return 1
+}
+
+_post_save_landing_gate() {
+  local payload_file="$1" want rc=0
+  want="$(_settings_payload_value "$payload_file" appliance LANDING_REQUIRE_VIBE_AUTH)" || want=""
+  log_step "client portal: re-rendering Caddyfile + reloading Caddy"
+  if ! ( # shellcheck source=/dev/null
+         . "${APPLIANCE_DIR}/lib/state.sh"
+         # shellcheck source=/dev/null
+         . "${APPLIANCE_DIR}/lib/render-caddyfile.sh"
+         render_caddyfile && reload_caddyfile ) >>"$VIBE_LOG_FILE" 2>&1; then
+    # On: the console refuses the portal routes itself until Caddy gates
+    # them (the portal is closed, not open). Off: the old gate stays, so
+    # signed-in visitors still get through.
+    log_warn "client portal: Caddyfile re-render or reload failed; the previous routing is still being served" \
+      "diagnose:sudo tail -50 $VIBE_LOG_FILE" \
+      "fix:sudo bash ${APPLIANCE_DIR}/bootstrap.sh"
+    rc=1
+  fi
+  if [[ "$want" != "true" ]]; then
+    if ! bash "${APPLIANCE_DIR}/lib/identity.sh" portal-gate off >>"$VIBE_LOG_FILE" 2>&1 </dev/null; then
+      log_warn "client portal: could not drop its Vibe Auth registration (harmless while the gate is off)" \
+        "fix:sudo vibe identity portal-gate off"
+      rc=1
+    fi
+  fi
+  return "$rc"
+}
+
 # Internal: apply the payload's `changes` array to the right env files.
 # Atomic per-file: read, modify, .tmp + rename. Mode 600 enforced.
 _settings_apply_changes() {
   local payload_file="$1"
-  python3 - "$payload_file" "$VIBE_ENV_DIR" <<'PYEOF'
+  python3 - "$payload_file" "$VIBE_ENV_DIR" "${APPLIANCE_DIR}/console/manifests" <<'PYEOF'
 import json, os, sys
-payload_path, env_dir = sys.argv[1:3]
+payload_path, env_dir, manifests_dir = sys.argv[1:4]
 with open(payload_path) as f:
     payload = json.load(f)
 
@@ -538,8 +783,29 @@ for target, kv_map in changes_by_file.items():
             # nothing to delete, treat as no-op.
             if all(v["op"] == "revert" for v in kv_map.values()):
                 continue
-            print(f"per-app env missing: {target}", file=sys.stderr)
-            sys.exit(2)
+            # An app that has never been enabled has no env file yet. Its
+            # Settings fields must still be savable BEFORE the first Enable
+            # (an app that refuses to start without email needs its SMTP
+            # settings first). Start the file with just these keys:
+            # enable-app's render merges them in and keeps them
+            # (_merge_env_render: operator-owned keys keep a saved value).
+            # Only for an installable app with a manifest; anything else
+            # is still an error.
+            slug = os.path.basename(target)[:-len(".env")]
+            manifest = os.path.join(manifests_dir, slug + ".json")
+            try:
+                runtime = json.load(open(manifest)).get("runtime", "appliance")
+            except (OSError, ValueError):
+                runtime = None
+            if runtime != "appliance":
+                print(f"per-app env missing: {target} (and {slug} has no appliance manifest to start one from)", file=sys.stderr)
+                sys.exit(2)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(f"# {slug}.env: started by a Settings save before the app's first Enable.\n"
+                        "# Enable renders the rest from the template and keeps these values.\n")
+            print(f"created {target} (the app has not been enabled yet)", file=sys.stderr)
+            print(target, flush=True)
 
     with open(target) as f:
         existing = f.read().splitlines()
@@ -670,6 +936,12 @@ _settings_app_services() {
 # would be silently recreated on :latest.
 _settings_restart_app() {
   local slug="$1"
+  # A standby's apps stay stopped (Vibe Standby). The setting is saved;
+  # the app picks it up when this box is promoted.
+  if ( . "${APPLIANCE_DIR}/lib/state.sh" >/dev/null 2>&1; state_standby_mode ); then
+    log_info "standby mode: $slug is not restarted; the saved setting applies when this box is promoted" slug="$slug"
+    return 0
+  fi
   local overlay="${APPLIANCE_DIR}/apps/${slug}.yml"
   [[ -f "$overlay" ]] || { log_warn "no overlay for $slug; skipping restart"; return 0; }
 
@@ -677,7 +949,7 @@ _settings_restart_app() {
   services="$(_settings_app_services "$slug")"
   if [[ -z "$services" ]]; then
     log_warn "could not derive service names for $slug; refusing to recreate" \
-      "diagnose:docker compose -f ${APPLIANCE_DIR}/docker-compose.yml -f ${overlay} config --services"
+      "diagnose:sudo docker compose -f ${APPLIANCE_DIR}/docker-compose.yml -f ${overlay} config --services"
     return 1
   fi
 
@@ -768,20 +1040,25 @@ PYEOF
 # included so the operator can manually restore from a known-good
 # point if the rollback itself failed (DEGRADED state).
 _settings_emit_result() {
-  local result="$1" reason="$2" snapshot="$3" affected="$4"
+  local result="$1" reason="$2" snapshot="$3" affected="$4" detail="${5:-}"
   # affected is newline-separated from the bash here-string. Split on
   # newlines explicitly (not whitespace) so multi-word entries — though
   # slug regex prevents them today — would survive intact.
-  python3 - "$result" "$reason" "$snapshot" "$affected" <<'PYEOF'
+  # detail (optional): an operator-facing sentence the Settings page shows
+  # under the result (what failed and how to fix it).
+  python3 - "$result" "$reason" "$snapshot" "$affected" "$detail" <<'PYEOF'
 import json, sys
-result, reason, snapshot, affected = sys.argv[1:5]
+result, reason, snapshot, affected, detail = sys.argv[1:6]
 slugs = [s for s in (affected.split('\n') if affected else []) if s]
-print(json.dumps({
+out = {
   'result':        result,
   'reason':        reason,
   'snapshot':      snapshot,
   'affected_apps': slugs,
-}))
+}
+if detail.strip():
+  out['detail'] = detail.strip()
+print(json.dumps(out))
 PYEOF
 }
 

@@ -26,12 +26,16 @@
 	# /update flow.
 
 	# Logging to stdout so `docker logs caddy` captures it. Format
-	# 'console' is human-readable; switch to 'json' if you want to feed
-	# Loki or similar.
-	log {
-		output stdout
-		format console
-	}
+	# 'console' is human-readable; switch the `wrap` to 'json' if you want
+	# to feed Loki or similar.
+	#
+	# This default logger also carries the handler-error lines (a 502 from
+	# a stopped app, say), and those include the request URI and headers.
+	# So it is rendered by the same helper as every site's access log (the
+	# renderer's access_log_lines): the query and fragment hold OIDC codes,
+	# magic-link tokens and SSO hand-off tokens, so only the path is kept,
+	# and the enabled apps' routing.logRedact headers are deleted.
+@VIBE_GLOBAL_LOG@
 
 @VIBE_GLOBAL_SNIPPET@
 }
@@ -65,12 +69,11 @@
 	# Default — everything not matched above proxies to the console.
 	# Caddy auto-sends X-Forwarded-For + X-Forwarded-Proto on every
 	# reverse_proxy since v2; we only need to add X-Real-IP because
-	# that's not in Caddy's default set.
-	handle {
-		reverse_proxy console:3000 {
-			header_up X-Real-IP {remote_host}
-		}
-	}
+	# that's not in Caddy's default set. Rendered by the renderer's
+	# console_handle_lines: when the client portal requires Vibe Auth
+	# it also carries the edge gate (LAN/Tailscale) or a redirect to
+	# the main host (domain mode).
+@VIBE_CONSOLE_DEFAULT@
 }
 
 # --- per-app vhosts (domain mode) -------------------------------------

@@ -30,6 +30,38 @@ saves the most time on a back-and-forth.
 
 ---
 
+## Set up Sentinel failed
+
+### Symptom: the Sentinel card says "<action> failed" with a list
+
+The list is the installer's own summary: one problem per item, each with a
+"Do this:" step, then the command to run next.
+
+**Diagnose:** the full transcript:
+`sudo cat /opt/vibe/logs/host-actions/<id>.log` (the id is in the card's
+message). The same lines are in `sudo vibe logs host-actions`.
+**Fix:** do each "Do this:" step, then check the saved answers without
+changing anything:
+`sudo bash /opt/vibe-sentinel-installer/install.sh --preflight-only`. When it
+passes, press **Set up Sentinel** again. If the cards now offer Enable
+instead, the install got far enough to count as installed and Set up is
+refused; finish it with its saved answers on the server:
+`sudo bash /opt/vibe-sentinel-installer/install.sh`. To change one answer:
+`sudo bash /opt/vibe-sentinel-installer/install.sh --reconfigure cloudflare`
+(or `vibe-auth`, `subnets`, `modules`, `smtp`).
+
+### Symptom: Set up Sentinel's first screen says Vibe Auth "Authentik answers, but the broker does not"
+
+**Diagnose:** `sudo vibe doctor` → "Identity routes · vibe-auth";
+`sudo grep -n auth /opt/vibe/data/caddy/Caddyfile`.
+**Fix:** `sudo bash /opt/vibe/appliance/bootstrap.sh` re-renders Caddy's
+routes; if the broker itself is down, Disable then Enable Vibe Auth in the
+Apps tab.
+**Why:** Sentinel reaches the broker at `/vibe-auth/` on the same host as
+`/auth/`; a render without that route, or a stopped broker, fails its install.
+
+---
+
 ## Panic switch — back out of domain mode fast
 
 If the appliance is in domain mode and something has gone sideways
@@ -153,6 +185,80 @@ painted "✓ Tunnel is up" over a tunnel nothing could resolve, and
 registration. It is now fatal, so "✓ Tunnel is up" means every CNAME
 landed.
 
+### Symptom: provision refuses with "hostname(s) this appliance wants already belong to something else"
+
+Before it changes anything, the provision checks every hostname it is
+about to use. It stops if a name already has a DNS record that is not
+this appliance's: a CNAME that another **live** tunnel answers, or an
+`A`/other record. Nothing was pushed and no DNS record was written, so
+whatever answers those names today still works.
+
+**Common causes**
+
+- A second appliance under the same domain using the same names. Each
+  appliance after the first needs its own hostname tag.
+- An earlier install of this appliance whose tunnel was never torn down.
+- The name is used for something unrelated in that DNS zone.
+
+**Diagnose** — the message lists each hostname and what it points at.
+Cloudflare dashboard → the domain → **DNS**, and Zero Trust → Networks →
+**Tunnels**.
+
+**Fix (any one)**
+
+- Give this appliance unique names: Configuration → Network →
+  **Hostname tag**, or
+  `sudo bash /opt/vibe/appliance/bootstrap.sh --host-tag <tag> --no-apex`.
+- If the other tunnel is an old one you no longer use, delete it and
+  its DNS records in the Cloudflare dashboard.
+- If the record is something you no longer need, delete it there.
+
+Then re-run (idempotent):
+```
+sudo bash /opt/vibe/appliance/infra/cloudflared-up.sh
+```
+
+### Symptom: "could not confirm this appliance's tunnel"
+
+The appliance remembers its tunnel by id and could not confirm it at
+Cloudflare. It refuses to fall back to a lookup by name, because that
+could adopt or delete another appliance's tunnel.
+
+**Fix:** re-run in a minute (rate limits and outages pass). If the tunnel
+really was deleted from the account, forget it on this host and provision
+a fresh one:
+```
+sudo bash /opt/vibe/appliance/infra/cloudflared-down.sh --local-only
+sudo bash /opt/vibe/appliance/infra/cloudflared-up.sh
+```
+
+### Symptom: "A Cloudflare tunnel provision is running … app actions are paused"
+
+A provision normally finishes in a minute or two. If the message is
+still there after several minutes, the script is stuck.
+
+**Diagnose**
+```
+pgrep -af cloudflared-up.sh
+sudo tail -n 30 /opt/vibe/logs/cloudflared.log
+```
+
+**Fix**
+
+- The script is listed and the log is not advancing: stop it, then run it
+  by hand to see where it fails.
+  ```
+  sudo pkill -f cloudflared-up.sh
+  sudo bash /opt/vibe/appliance/infra/cloudflared-up.sh
+  ```
+- Nothing is listed: the script finished and only the console's lock is
+  left (this happens when the browser tab is closed mid-provision). It
+  clears on its own after 45 minutes, or at once with
+  `sudo docker restart vibe-console`.
+
+Cloudflare API calls are time-limited (10 s to connect, 60 s per call),
+so a stalled connection now ends in an error instead of hanging.
+
 ### Symptom: an app enabled after setup isn't reachable publicly
 
 Enabling an app re-renders Caddy but does **not** refresh the tunnel.
@@ -161,7 +267,7 @@ hostname, which the tunnel already routes. But an app that needs its
 **own** hostname has no CNAME and no ingress rule until you re-provision:
 
 - `rootServedOnly` apps (their bundle can't live under a path prefix)
-- apps declaring extra `subdomains[]` (e.g. Connect's client portal)
+- apps declaring extra `subdomains[]` (e.g. Vibe Recap's client `watch` page)
 
 The Cloudflare Tunnel card flags this with "⚠ Re-provision needed", and
 `enable-app` logs the pending hostnames.
@@ -407,15 +513,37 @@ DigitalOcean droplet.
 
 ### `Image pull failed`
 
-GHCR rate-limited the request, or the image isn't published yet.
+The message now says which of these it is:
+
+- **"the registry refused the image"** — the image is private and no
+  GitHub token is saved, the saved token was revoked or expired, the
+  token was not granted that image, or the image is not published yet.
+  GHCR gives the same answer for all four.
+- **"the image or tag does not exist"** — the app's maintainers owe a
+  published build.
+- **"rate-limiting"** — wait a few minutes and retry.
 
 **Diagnose:**
 ```
-sudo tail -100 /opt/vibe/logs/bootstrap.log
-docker pull ghcr.io/kisaesdevlab/vibe-tb-server:latest
+sudo grep -iE 'denied|unauthorized|manifest|error' /opt/vibe/logs/*.log | tail -20
+python3 /opt/vibe/appliance/lib/ghcr_access.py check | python3 -m json.tool
 ```
-**Fix:** wait 60 seconds and re-run. If the image truly doesn't exist
-yet (pre-release Vibe app), open an issue against the appliance repo.
+The second command reports whether GitHub accepts the saved token and,
+for every app image, whether it is public, pullable with the token,
+needs a token, or is not available to it. It never prints the token.
+
+**Fix:** open **Configuration → System → GitHub access**. With no token
+saved, paste the one your vendor sent. With a token saved, click
+**Test**: "rejected" means ask the vendor for a new one; an image marked
+"not available to this token" means ask the vendor to grant access (or
+it is not published yet). Then retry the enable or update.
+
+### Symptom: app card says "needs GitHub access" / "GitHub token rejected"
+
+Same cause and fix as above: the card's image is private. Apps that are
+already running are not affected by a missing or revoked token; only
+the next install or update is. After a restore from backup the token
+has to be pasted again (it is deliberately kept out of backups).
 
 ### `Console health-check timed out`
 
@@ -541,12 +669,12 @@ Race between the Caddy reload and the compose stop.
 
 ### Empty `/opt/vibe/data/apps/vibe-glm-ocr/cache/` after upgrade
 
-Pre-existing operators may notice this directory on their host. It was
-created by an earlier overlay that bind-mounted `/app/cache` into the
-container; the upstream image never wrote to it, so the directory is
-empty. The mount has been removed from `apps/vibe-glm-ocr.yml` because
-the upstream image bakes model weights into `/models/` at build time
-and uses no runtime cache.
+Operators who upgraded from an early release may notice this directory
+on their host. It was created by the old Vibe-GLM-OCR overlay, which
+bind-mounted `/app/cache` into the container; the upstream image never
+wrote to it, so the directory is empty. Vibe-GLM-OCR was removed from
+the appliance on 2026-07-24 (OCR now goes to Anthropic over the API),
+so nothing uses this directory any more.
 
 **Diagnose:** `sudo ls -la /opt/vibe/data/apps/vibe-glm-ocr/cache/` — if it's empty, this is the situation.
 **Fix (optional, cosmetic):** `sudo rm -rf /opt/vibe/data/apps/vibe-glm-ocr/cache`. The appliance does not auto-remove it because deleting under `/opt/vibe/data/` without explicit operator action is a precedent we don't want to set.
@@ -667,10 +795,35 @@ sudo tailscale serve status
 ```
 sudo tailscale up --authkey=tskey-auth-...
 ```
-**Fix (no serve config):**
+**Fix (no serve config):** the port depends on the mode. Tailscale
+mode serves on 443. LAN and domain mode serve on 8443, because Caddy
+publishes 443 itself there, and the address becomes
+`https://<host>.<tailnet>.ts.net:8443`.
 ```
-sudo tailscale serve --bg --https=443 http://127.0.0.1:80
+sudo tailscale serve --bg --https=443 http://127.0.0.1:80    # tailscale mode
+sudo tailscale serve --bg --https=8443 http://127.0.0.1:80   # lan / domain mode
 ```
+
+### LAN or domain mode — Caddy won't start: "failed to bind host port 0.0.0.0:443/tcp: address already in use"
+
+Tailscale serve holds port 443 on the tailnet address. Older releases
+served the tailnet address on 443 in every mode, which in LAN
+and domain mode keeps Caddy from starting. Pre-flight reports it as
+"Tailscale Serve is listening on port 443".
+
+**Diagnose:**
+```
+sudo tailscale serve status
+sudo docker inspect vibe-caddy --format '{{.State.Error}}'
+```
+**Fix:** re-run bootstrap. It moves the appliance's own rule to 8443
+before pre-flight, and leaves Cockpit's :9090 rule alone.
+```
+sudo bash /opt/vibe/appliance/bootstrap.sh
+```
+If the :443 rule is not the appliance's (it proxies somewhere other
+than `http://127.0.0.1:80`), turn it off yourself:
+`sudo tailscale serve --https=443 off`.
 
 ### Combo mode — apps not reachable from the tailnet
 
@@ -705,6 +858,81 @@ appliance is backup-pluggable but not backup-reckless."
 
 Initial backup of `/source/vibe-data` is a full upload — multiple GiB
 on a typical install. Subsequent backups are incremental and fast.
+
+---
+
+## Logs
+
+### Old Caddy logs may hold sign-in tokens
+
+Caddy's access and error logs used to record full URLs and the
+`Location` response header: OIDC `?code=&state=`, `id_token_hint` on
+logout, magic-link and password-reset `?token=`, and the SSO hand-off
+redirect `/#sso_token=…&sso_refresh=…` (an access token and a 30-day
+refresh token). Since the 2026-12-07 change every rendered Caddyfile
+keeps only the path (`/callback?[REDACTED]`), and Cookie, Set-Cookie and
+Authorization show as `REDACTED`. Lines written before the update are
+still on disk.
+
+Where they are: Caddy logs to stdout, so they live only in Docker's log
+file for the `vibe-caddy` container
+(`/var/lib/docker/containers/<id>/<id>-json.log`). The appliance sets no
+Docker log rotation, so that file grows until the container is
+recreated; reloads and updates do not clear it.
+
+Check, after the update has applied (the first count must be above 0, the
+second shows how many old lines still hold a token):
+```
+grep -c 'REDACTED' /opt/vibe/data/caddy/Caddyfile
+sudo docker logs vibe-caddy 2>&1 | grep -cE 'sso_token=|[?&](code|token|id_token_hint)='
+```
+
+Clear (either one; Caddy keeps running with the first):
+```
+sudo truncate -s 0 "$(sudo docker inspect -f '{{.LogPath}}' vibe-caddy)"
+sudo docker compose -f /opt/vibe/appliance/docker-compose.yml up -d --force-recreate caddy
+```
+The second gives Caddy a new container and deletes the old log file with
+the old container (a few seconds of downtime). Tokens that were logged
+may still be valid: refresh tokens last 30 days, so sign users out
+(revoke sessions in the app or in Vibe Auth) if the log was copied off
+the box.
+
+---
+
+## Support chat
+
+The **Support chat** button on the admin page looks at this appliance's status and logs and explains what is wrong. It can also offer to turn an app on or off, check for updates or delete unused app images, but nothing happens until you press the button on its card. It needs an Anthropic API key and internet access, so when it is unavailable, use **Run doctor** or this guide.
+
+### It says "The chat needs an Anthropic API key"
+
+Open **Configuration → AI**, paste a key, press **Save**, then **Test connection**. Keys come from https://console.anthropic.com/settings/keys, and your firm pays for the use.
+
+### It says "Could not reach api.anthropic.com"
+
+Cause: no internet access, a firewall, or DNS not resolving.
+
+```bash
+curl -v https://api.anthropic.com/v1/messages
+sudo bash /opt/vibe/appliance/doctor.sh
+```
+
+Any reply from the first command, even an error about the request, means the connection works. Ask again.
+
+### It says "Nothing was sent: the appliance could not read its own settings files"
+
+The chat removes passwords by looking them up first, and sends nothing when it cannot.
+
+```bash
+sudo ls -l /opt/vibe/env
+sudo bash /opt/vibe/appliance/bootstrap.sh
+```
+
+The folder should hold `shared.env` and `appliance.env`. Re-running bootstrap is safe and restores missing files.
+
+### It says "This chat is gone"
+
+Chats are kept in memory only. They are lost when the console restarts and after two idle hours. Start a new one.
 
 ---
 

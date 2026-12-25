@@ -49,7 +49,7 @@ secrets_set_kv_per_app() { local f="$VIBE_ENV_DIR/$1.env"; touch "$f"; grep -v "
 . "${SCRIPT.replace(/\\/g, '/')}"
 _id_manifest() { printf '%s' "$VIBE_ENV_DIR/$1.json"; }
 cat > "$VIBE_ENV_DIR/state.json" <<'J'
-{"apps":{"tax":{"enabled":true},"mail":{"enabled":true},"vibe-auth":{"enabled":true}}}
+{"apps":{"tax":{"enabled":true},"mail":{"enabled":true},"books":{"enabled":true},"vibe-auth":{"enabled":true}}}
 J
 cat > "$VIBE_ENV_DIR/vibe-auth.env" <<'J'
 VIBE_AUTH_APPLIANCE_ORIGIN=http://10.0.0.5
@@ -68,6 +68,12 @@ cat > "$VIBE_ENV_DIR/mail.json" <<'J'
  "sso":{"capable":true,"breakglassService":"mail-api","breakglassIdentifier":"vibe-breakglass@mail.local",
         "breakglassCommand":["node","cli.js","breakglass","ensure","--json"]}}
 J
+cat > "$VIBE_ENV_DIR/books.json" <<'J'
+{"slug":"books","displayName":"Books","routing":{"default_upstream":"books-api:3001"},
+ "sso":{"capable":true,"breakglassProvided":false,"breakglassService":"books-api",
+        "breakglassCommand":["node","packages/sso/bin/breakglass.mjs","breakglass","ensure","--json"]}}
+J
+printf 'ALLOWED_ORIGIN=http://10.0.0.5\\nVITE_BASE_PATH=/books/\\nVIBE_OIDC_CLIENT_ID=books-client\\nVIBE_AUTH_MODE=both\\n' > "$VIBE_ENV_DIR/books.env"
 printf 'ALLOWED_ORIGIN=http://10.0.0.5:5177\\nVIBE_OIDC_CLIENT_ID=tax-client\\nVIBE_AUTH_MODE=both\\n' > "$VIBE_ENV_DIR/tax.env"
 printf 'ALLOWED_ORIGIN=http://10.0.0.5\\nVITE_BASE_PATH=/mail/\\n' > "$VIBE_ENV_DIR/mail.env"
 ${snippet}
@@ -254,6 +260,247 @@ _id_breakglass() { return 0; }
 id_breakglass_status() { echo '{"ok":true,"problems":[]}'; }
 id_register mail 2>&1`);
   assert.match(good, /ok: mail registered with vibe-auth \(mode unchanged: local\); break-glass verified/);
+});
+
+// --- D33: verification state, "not provided", and `identity status` -------
+
+// What Vibe MyBooks's packages/sso/bin/breakglass.mjs answers: ensure/rotate
+// exit 1, status says there is no account, verify checks nothing.
+const BOOKS_DOCKER = `
+docker() {
+  printf '%s\\n' "$*" >> "$VIBE_ENV_DIR/argv"
+  case " $* " in
+    *" status "*) cat >/dev/null; echo '{"exists":false,"active":false,"admin":null,"ready":false,"problems":["MyBooks has no break-glass account"]}' ;;
+    *" verify "*) cat >/dev/null; echo '{"checked":false,"matches":null}' ;;
+    *) cat >/dev/null; echo 'MyBooks has no break-glass account' >&2; return 1 ;;
+  esac
+}
+`;
+
+test('breakglass-status: state says verified, unverified (password not checkable) or not_ready', () => {
+  const st = (verify) => JSON.parse(run(DOCKER + `export BG_STATUS='${READY}' ${verify ? `BG_VERIFY='${verify}'` : ''}; id_breakglass_status tax`));
+  const verified = st('{"exists":true,"checked":true,"matches":true}');
+  assert.equal(verified.state, 'verified');
+  assert.equal(verified.provided, true);
+  // An adapter without verifyLocalPassword, and a verify command that did not answer:
+  // ready, but nothing proved the stored password — never shown as "verified".
+  const noAdapter = st('{"exists":true,"checked":false}');
+  assert.equal(noAdapter.ok, true);
+  assert.equal(noAdapter.state, 'unverified');
+  const noAnswer = st('');
+  assert.equal(noAnswer.state, 'unverified');
+  assert.equal(noAnswer.passwordChecked, false);
+  const restored = st('{"exists":true,"checked":true,"matches":false}');
+  assert.equal(restored.state, 'not_ready');
+});
+
+test('breakglass-status: a product without break-glass by design is "not provided", not a failure, and nothing is exec\'d', () => {
+  const out = JSON.parse(run(BOOKS_DOCKER + `id_breakglass_status books`));
+  assert.equal(out.provided, false);
+  assert.equal(out.state, 'not_provided');
+  assert.equal(out.ok, false, 'still not usable for oidc_only');
+  assert.equal(out.fix, null, 'there is nothing to fix');
+  assert.equal(out.problems.length, 1);
+  assert.match(out.problems[0], /does not provide a break-glass account \(by design/);
+  assert.doesNotMatch(out.problems.join(' '), /restored|no longer signs in|could not run/);
+  const argv = run(BOOKS_DOCKER + `id_breakglass_status books >/dev/null; cat "$VIBE_ENV_DIR/argv" 2>/dev/null || echo NONE`);
+  assert.equal(argv, 'NONE', 'the manifest settles it; the container is not asked');
+});
+
+test('oidc_only stays refused for a product without break-glass, with its own reason and no rotate hint', () => {
+  const out = run(BOOKS_DOCKER + MODE_STUBS + `
+( id_mode books oidc_only ) 2>&1 || true
+grep '^VIBE_AUTH_MODE=' "$VIBE_ENV_DIR/books.env"; [[ -f "$VIBE_ENV_DIR/recreated" ]] && echo RECREATED || echo untouched`);
+  assert.match(out, /oidc_only refused for books: it does not provide a break-glass account/);
+  assert.match(out, /identity mode books both/);
+  assert.doesNotMatch(out, /rotate-breakglass|identity register/);
+  assert.match(out, /^VIBE_AUTH_MODE=both$/m);
+  assert.match(out, /untouched/);
+});
+
+test('register: a product without break-glass by design registers cleanly — no provisioning, no NOT READY', () => {
+  const out = run(`
+_id_require_va() { :; }
+_id_recreate() { :; }
+probe_health_200() { return 0; }
+_id_probe_body() { printf '%s' '{"mode":"local","oidc":{"enabled":false}}'; }
+_id_api() { case "$2" in /version) echo '{"version":"1.0.6"}';; *) echo '{"env":{"VIBE_OIDC_CLIENT_ID":"c1"}}';; esac; }
+_id_breakglass() { echo "ENSURE CALLED" >&2; return 1; }
+id_register books 2>&1`);
+  assert.match(out, /ok: books registered with vibe-auth \(mode unchanged: both\); break-glass: not provided by this product \(by design\)/);
+  assert.doesNotMatch(out, /ENSURE CALLED|NOT READY|provisioning failed/);
+});
+
+test('register: ready but the password could not be checked is not called "verified"', () => {
+  const out = run(`
+_id_require_va() { :; }
+_id_recreate() { :; }
+probe_health_200() { return 0; }
+_id_probe_body() { printf '%s' '{"mode":"local","oidc":{"enabled":false}}'; }
+_id_api() { case "$2" in /version) echo '{"version":"1.0.6"}';; *) echo '{"env":{"VIBE_OIDC_CLIENT_ID":"c1"}}';; esac; }
+_id_breakglass() { return 0; }
+id_breakglass_status() { echo '{"ok": true, "state": "unverified", "problems": []}'; }
+id_register mail 2>&1`);
+  assert.match(out, /break-glass ready, but the product could not verify the stored password/);
+  assert.doesNotMatch(out, /break-glass verified/);
+});
+
+test('identity status <slug> asks the product (breakglassCheck); --no-verify and unregistered apps do not', () => {
+  const STATUS_STUBS = `
+_id_va_enabled() { return 0; }
+_id_va_healthy() { return 0; }
+`;
+  const verified = JSON.parse(run(DOCKER + STATUS_STUBS + `
+export BG_STATUS='${READY}' BG_VERIFY='{"exists":true,"checked":true,"matches":true}'
+id_status tax verify`));
+  assert.equal(verified.breakglass, true, '"breakglass" keeps meaning "a password is stored"');
+  assert.equal(verified.breakglassProvided, true);
+  assert.equal(verified.breakglassCheck.ok, true);
+  assert.equal(verified.breakglassCheck.state, 'verified');
+
+  // A product database restore: the stored string is still there, the check says no.
+  const restored = JSON.parse(run(DOCKER + STATUS_STUBS + `
+export BG_STATUS='${READY}' BG_VERIFY='{"exists":true,"checked":true,"matches":false}'
+id_status tax verify`));
+  assert.equal(restored.breakglass, true);
+  assert.equal(restored.breakglassCheck.ok, false);
+  assert.match(restored.breakglassCheck.problems.join(' | '), /no longer signs in/);
+
+  // The container cannot answer at all: unknown, never ok.
+  const dead = JSON.parse(run(DOCKER + STATUS_STUBS + `id_status tax verify`));
+  assert.equal(dead.breakglassCheck.ok, false);
+
+  const books = JSON.parse(run(BOOKS_DOCKER + STATUS_STUBS + `id_status books verify`));
+  assert.equal(books.breakglassProvided, false);
+  assert.equal(books.breakglassCheck.state, 'not_provided');
+
+  // Not registered: nothing to verify, nothing exec'd.
+  const mail = run(DOCKER + STATUS_STUBS + `id_status mail verify; cat "$VIBE_ENV_DIR/argv" 2>/dev/null || echo NONE`);
+  assert.equal(JSON.parse(mail.split('\n')[0]).breakglassCheck, null);
+  assert.match(mail, /^NONE$/m);
+
+  // The console's fast path (no "verify"): no breakglassCheck key, no docker exec.
+  const fast = run(DOCKER + STATUS_STUBS + `export BG_STATUS='${READY}'; id_status tax; cat "$VIBE_ENV_DIR/argv" 2>/dev/null || echo NONE`);
+  assert.equal('breakglassCheck' in JSON.parse(fast.split('\n')[0]), false);
+  assert.match(fast, /^NONE$/m);
+});
+
+test('identity.sh dispatch: `status <slug>` verifies by default, `--no-verify` skips; rotate-breakglass refuses a product without break-glass', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  assert.match(src, /status\)\s+\[\[ -n "\$slug" \]\] \|\| die "slug required"; if \[\[ "\$\{3:-\}" == "--no-verify" \]\]; then id_status "\$slug"; else id_status "\$slug" verify; fi ;;/);
+  assert.match(src, /rotate-breakglass\)[^\n]*\n\s+_id_breakglass_provided "\$slug" \|\| die /);
+});
+
+// --- owner 2026-12-06: unverified is allowed with a warning; re-check after a restore ---
+
+test('oidc_only with an unverified password (cannot be tested) is ALLOWED, with a warning', () => {
+  const out = run(DOCKER + MODE_STUBS + `
+export BG_STATUS='${READY}' BG_VERIFY='{"exists":true,"checked":false}'
+id_mode tax oidc_only 2>&1
+grep '^VIBE_AUTH_MODE=' "$VIBE_ENV_DIR/tax.env"`);
+  assert.match(out, /^VIBE_AUTH_MODE=oidc_only$/m);
+  assert.match(out, /warn: WARNING: tax's break-glass account is an active admin, but the stored password could NOT be tested/);
+  assert.match(out, /rotate-breakglass tax/);
+  // verified: no such warning
+  const ok = run(DOCKER + MODE_STUBS + `
+export BG_STATUS='${READY}' BG_VERIFY='{"exists":true,"checked":true,"matches":true}'
+id_mode tax oidc_only 2>&1`);
+  assert.doesNotMatch(ok, /could NOT be tested/);
+});
+
+const RECHECK = `
+_id_enabled_sso_slugs() { printf 'tax\\nmail\\nbooks\\n'; }
+_id_va_enabled() { return 0; }
+_id_va_healthy() { return 0; }
+sed -i 's/^VIBE_AUTH_MODE=both$/VIBE_AUTH_MODE=oidc_only/' "$VIBE_ENV_DIR/tax.env"
+`;
+
+test('recheck-breakglass: an oidc_only product whose password no longer signs in gets a red alert; the mode is NOT changed', () => {
+  const out = run(DOCKER + RECHECK + `
+export BG_STATUS='${READY}' BG_VERIFY='{"exists":true,"checked":true,"matches":false}'
+id_recheck_breakglass "" "update --rollback --with-db" 2>&1
+echo "ALERTS=$(id_breakglass_alerts)"
+grep '^VIBE_AUTH_MODE=' "$VIBE_ENV_DIR/tax.env"
+echo "STATUS=$(id_status tax)"
+echo "OTHER_EXECS=$(grep -vc 'tax-api' "$VIBE_ENV_DIR/argv" || true)"`);
+  assert.match(out, /error: BREAK-GLASS ALERT: tax is in oidc_only and, after update --rollback --with-db, its break-glass account is not_ready: .*no longer signs in/);
+  assert.match(out, /The mode was NOT changed/);
+  assert.match(out, /^VIBE_AUTH_MODE=oidc_only$/m);
+  const alerts = JSON.parse(out.match(/^ALERTS=(.*)$/m)[1]);
+  assert.deepEqual(Object.keys(alerts), ['tax'], 'only the product in oidc_only is checked');
+  assert.equal(alerts.tax.state, 'not_ready');
+  assert.equal(alerts.tax.reason, 'update --rollback --with-db');
+  assert.match(alerts.tax.fix, /rotate-breakglass tax/);
+  // `vibe identity status` shows it, even on the console's fast path.
+  const st = JSON.parse(out.match(/^STATUS=(.*)$/m)[1]);
+  assert.equal(st.breakglassAlert.state, 'not_ready');
+  // mail (both) and books (both, not provided) were never exec'd: only tax's container was asked.
+  assert.match(out, /^OTHER_EXECS=0$/m);
+  assert.doesNotMatch(out, /stored-pw/, 'the password never reaches a log line or argv');
+});
+
+test('recheck-breakglass: unverified also alerts (not proven); a later verified answer clears it', () => {
+  const out = run(DOCKER + RECHECK + `
+export BG_STATUS='${READY}' BG_VERIFY='{"exists":true,"checked":false}'
+id_recheck_breakglass tax "a standby promote" 2>/dev/null
+echo "A1=$(id_breakglass_alerts)"
+export BG_VERIFY='{"exists":true,"checked":true,"matches":true}'
+id_recheck_breakglass tax "re-check" 2>&1
+echo "A2=$(id_breakglass_alerts)"`);
+  assert.equal(JSON.parse(out.match(/^A1=(.*)$/m)[1]).tax.state, 'unverified');
+  assert.match(out, /ok: tax is in oidc_only and its break-glass still signs in/);
+  assert.deepEqual(JSON.parse(out.match(/^A2=(.*)$/m)[1]), {});
+});
+
+test('recheck-breakglass: leaving oidc_only clears the alert; no alerts file reads as {}', () => {
+  const out = run(DOCKER + RECHECK + `
+echo "A0=$(id_breakglass_alerts)"
+export BG_STATUS='${READY}' BG_VERIFY='{"exists":true,"checked":true,"matches":false}'
+id_recheck_breakglass tax restore 2>/dev/null
+echo "A_SET=$(id_breakglass_alerts)"
+_id_require_va() { :; }; _id_recreate() { :; }; _id_api() { echo '{}'; }
+id_mode tax both >/dev/null 2>&1
+echo "A1=$(id_breakglass_alerts)"`);
+  assert.match(out, /^A0=\{\}$/m);
+  assert.match(out, /^A_SET=\{"tax"/m);
+  assert.match(out, /^A1=\{\}$/m);
+});
+
+// update.sh is a script with a main; extract the helper and run it with stubs.
+function updateHelper() {
+  const src = fs.readFileSync(path.join(REPO, 'update.sh'), 'utf8');
+  const m = src.match(/^_identity_recheck_after_restore\(\) \{[\s\S]*?^\}$/m);
+  assert.ok(m, 'update.sh defines _identity_recheck_after_restore');
+  return { src, fn: m[0] };
+}
+
+test('update.sh re-tests break-glass after every database restore, only for oidc_only products, never failing the rollback', () => {
+  const { src, fn } = updateHelper();
+  // manual --rollback --with-db, after the rollback image is healthy
+  assert.match(src, /log_ok "rollback complete for \$slug"\n\s+\[\[ "\$with_db" == "--with-db" \]\] && _identity_recheck_after_restore "\$slug" "update --rollback --with-db"/);
+  // the automatic restore of a failed update, only when the DB was restored and the old image is up
+  assert.match(src, /_db_restored=1/);
+  assert.match(src, /\(\( _db_restored == 1 \)\) && _identity_recheck_after_restore "\$slug" "the automatic database restore of a failed update"/);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-upd-'));
+  const d = dir.replace(/\\/g, '/');
+  fs.mkdirSync(path.join(dir, 'lib'));
+  fs.writeFileSync(path.join(dir, 'lib', 'identity.sh'), 'echo "identity.sh $*" >> "$CALLS"; exit ${RC:-0}\n');
+  fs.writeFileSync(path.join(dir, 'tax.env'), 'VIBE_AUTH_MODE=oidc_only\n');
+  fs.writeFileSync(path.join(dir, 'mail.env'), 'VIBE_AUTH_MODE="both"\n');
+  const sh = (body) => execFileSync('bash', ['-c', `
+set -euo pipefail
+export APPLIANCE_DIR="${d}" VIBE_ENV_DIR="${d}" CALLS="${d}/calls"
+log_step() { :; }; log_warn() { echo "warn: $*"; }
+${fn}
+${body}
+cat "$CALLS" 2>/dev/null || echo NONE`], { encoding: 'utf8' }).trim();
+  assert.equal(sh(`_identity_recheck_after_restore mail "x"`), 'NONE', 'not in oidc_only: nothing to re-test');
+  assert.equal(sh(`_identity_recheck_after_restore tax "update --rollback --with-db"`),
+    'identity.sh recheck-breakglass tax update --rollback --with-db');
+  const failed = sh(`rm -f "$CALLS"; export RC=3; _identity_recheck_after_restore tax "x"; echo "rc=$?"`);
+  assert.match(failed, /warn: the break-glass re-check for tax could not run/);
+  assert.match(failed, /rc=0/);
 });
 
 test('the break-glass banner prints what to type, including a full address when the product needs one', () => {

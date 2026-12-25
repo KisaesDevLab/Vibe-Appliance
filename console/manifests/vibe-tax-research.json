@@ -18,8 +18,9 @@
   "routing": {
     "default_upstream": "vibe-tax-web:80",
     "matchers": [
-      { "name": "api", "path": "/api/*", "upstream": "vibe-tax-api:4000", "streaming": true },
-      { "name": "auth", "path": "/auth/*", "upstream": "vibe-tax-api:4000" }
+      { "name": "api",    "path": "/api/*",          "upstream": "vibe-tax-api:4000", "streaming": true },
+      { "name": "queues", "path": "/admin/queues/*", "upstream": "vibe-tax-api:4000" },
+      { "name": "auth",   "path": "/auth/*",         "upstream": "vibe-tax-api:4000" }
     ]
   },
 
@@ -36,7 +37,8 @@
     "breakglassService": "vibe-tax-api",
     "breakglassCommand": ["node", "apps/api/node_modules/@kisaesdevlab/vibe-auth/dist/cli.js", "breakglass", "ensure", "--json"],
     "breakglassIdentifier": "vibe-breakglass@vibe-tax.local",
-    "recreate":      ["vibe-tax-api"]
+    "recreate":      ["vibe-tax-api"],
+    "minBroker":     "1.0.4"
   },
 
   "env": {
@@ -49,6 +51,30 @@
       { "name": "MIGRATIONS_AUTO", "from": "static:true" }
     ],
     "optional": [
+      {
+        "name": "VIBE_OIDC_REQUIRE_MFA_AMR",
+        "value": "true",
+        "doc": "Refuse a single sign-on login whose ID token carries no MFA `amr` claim. Vibe Tax Research Chat has no second factor of its own, so the identity provider's MFA is the only one an SSO session gets; keep this on unless the firm has deliberately not enrolled staff in MFA at Vibe Auth. Not written by registration (identity.sh writes only the broker's VIBE_OIDC_* block), so the value set here survives Register / Fix / rebase.",
+        "ui": {
+          "tier": 1,
+          "category": "Application",
+          "label": "SSO requires MFA at the identity provider",
+          "helpText": "On: a Vibe Auth sign-in is accepted only when the identity provider reports multi-factor authentication. Off: password-only SSO logins are accepted. Local sign-in is unaffected.",
+          "input": "toggle",
+          "appliance": "per-app",
+          "validate": "enum",
+          "options": [
+            {
+              "value": "true",
+              "label": "Required"
+            },
+            {
+              "value": "false",
+              "label": "Not required"
+            }
+          ]
+        }
+      },
       {
         "name": "VIBE_APP_SUBDOMAIN",
         "doc":  "Operator override for this app's subdomain label. Empty = the manifest default. Consumed by the appliance routing (Caddy vhost + Cloudflare Tunnel CNAME/ingress) when DOMAIN_ROUTING_MODE=subdomain-per-app; ignored in single-host mode. Single DNS label — lowercase letters, digits, dashes, no dots.",

@@ -31,7 +31,6 @@ Vibe-Appliance/
 ├── apps/
 │   ├── vibe-tb.yml              # per-app compose overlay (uses GHCR images)
 │   ├── vibe-mybooks.yml
-│   ├── vibe-connect.yml
 │   ├── vibe-tax-research.yml
 │   ├── vibe-payroll.yml
 │   ├── vibe-calculators.yml
@@ -41,6 +40,10 @@ Vibe-Appliance/
 │   ├── vibe-ai-router.yml       # two services from one image (ROUTER_ROLE)
 │   └── vibe-printer.yml         # single container; own SQLite, no shared PG/Redis
 ├── lib/
+│   ├── vibe_hosts.py            # the ONE hostname resolver (module + CLI):
+│   │                            # tag, per-host labels, apex ownership
+│   ├── cf_guard.py              # read-only ownership checks for the
+│   │                            # Cloudflare Tunnel provisioner
 │   └── sentinel-module.sh       # lifecycle for runtime:"sentinel" units;
 │                                # delegates to vibe-sentinel-installer
 ├── caddy/
@@ -93,6 +96,18 @@ This separation matters: a future migration to a new host is `tar -czf vibe-data
 
 ---
 
+## 1a. Private app images (GitHub access)
+
+*Added 2026-10-01; the plan previously treated private images as out of scope.*
+
+App images on `ghcr.io/kisaesdevlab` may be private. The vendor issues each customer one read-only GitHub token (a classic personal access token with only `read:packages`, ideally on a per-customer machine account); revoking it is the licence switch. The operator pastes it in **Configuration → System → GitHub access**.
+
+- **Storage.** `lib/registry-auth.sh` writes it to a Docker client config, `/opt/vibe/docker/config.json` (directory 700, file 600). It is deliberately not in `/opt/vibe/env/*.env`, which every app container loads, and not in `state.json` (only the GitHub login and save time are), a log line, argv or an API response. `/opt/vibe/docker` is outside the Duplicati sources, so a restored appliance needs the token entered again.
+- **Use.** Docker reads registry credentials on the CLI side. `registry_auth_env` (in `lib/compose-files.sh`, so every compose call gets it, and called by `enable_app` and `update.sh`) exports `DOCKER_CONFIG=/opt/vibe/docker` when the file exists. That covers pulls run inside the console container and on the host (bootstrap, `vibe`). With no token saved nothing changes.
+- **Verification.** `lib/ghcr_access.py` asks GitHub whether the token is valid and carries `read:packages`, then checks every `image.server` / `image.client` / `image.extras[]` the manifests name on ghcr.io: public, private-and-pullable, needs a token, or not available to this token. GHCR answers "does not exist" and "not yours" alike, so the last two also cover an unpublished image. The console refuses to save a rejected token. The same report drives the app-card badges (replacing the anonymous "image not published" probe), `update.sh`'s digest check, and `doctor.sh`.
+- **Rule 4.** Entering the token is the same documented exception as the Cloudflare and Tailscale tokens: the browser chooses an action, a fixed script in the repo runs it; nothing the browser sends becomes shell.
+- **Scope.** Images only. This repo stays public so the one-line installer and self-update need no credential.
+
 ## 2. Bootstrap flow
 
 `bootstrap.sh` is the single entry. The intended invocation is one line:
@@ -117,7 +132,7 @@ It runs eight phases. Each phase is idempotent, prints a `[PHASE 3/8] …` banne
 | 2 | Install Docker | apt install docker-ce + compose plugin, skip if present and version ≥ 24 | Common cause: existing Docker from snap. Print remove-snap-docker command |
 | 3 | Install Tailscale | optional; apt install + `tailscale up` with authkey | Auth failure: print URL to generate new authkey |
 | 4 | Generate secrets | random 32-hex for each `JWT_SECRET`, `ENCRYPTION_KEY`, `DB_PASSWORD`, console admin pw; idempotent — won't overwrite existing `/opt/vibe/env/*.env` | If env files corrupt, print `--reset-env` flag |
-| 5 | Pull images | `docker compose pull` for core; per-app pulls deferred to first toggle-on | Network: retry 3× with backoff. Auth: error and exit (private images need a PAT) |
+| 5 | Pull images | `docker compose pull` for core; per-app pulls deferred to first toggle-on | Network: retry 3× with backoff. Auth: core images are public. Private app images are pulled with the GitHub token saved in the console (§1a) |
 | 6 | Render Caddyfile | template + CONFIG_MODE → `/opt/vibe/data/caddy/Caddyfile` | Validation runs; if invalid, restore previous and exit |
 | 7 | Bring up core | Caddy + Postgres + Redis + Console; wait until Console `/health` responds | Per-container failure: `docker compose logs <svc>` printed, exit |
 | 8 | Print credentials | Cat `/opt/vibe/CREDENTIALS.txt`; print URLs for landing, admin, optional Tailscale URL | n/a |
@@ -165,7 +180,23 @@ Three deployment modes, set by `CONFIG_MODE` at install. **As of 2026-05-12**, d
 - `single-host` (**default**, unchanged): every app path-mounted under `${tunnel_subdomain}.${domain}`. One cert, one tunnel CNAME. Pre-existing installs stay here on upgrade — the field is absent from their `appliance.env`, and blank/unknown resolves to single-host everywhere.
 - `subdomain-per-app`: each app served at the **root** of its own `${subdomain}.${domain}` (e.g. `tb.firm.com/`), with the console on `${tunnel_subdomain}.${domain}`. The Cloudflare Tunnel provisions one CNAME + ingress rule per enabled app. The 302 that broke logins is gone: `lib/enable-app.sh` sets `VITE_BASE_PATH=/` (so the SPA serves at root with no redirect) and always `--force-recreate`s so the new base is baked into the bundle. Each app's subdomain is operator-editable per app in Settings → Network ("Subdomain" field, `VIBE_APP_SUBDOMAIN` in the per-app env), defaulting to the manifest's built-in value. Saving `DOMAIN_ROUTING_MODE` or any per-app subdomain runs the `routing-reconcile` post-save job (re-render each enabled app's env, force-recreate, re-render Caddy, re-provision the tunnel).
 
-The effective subdomain (operator override → manifest default) is resolved identically by every consumer — `lib/render-caddyfile.sh` (`_effective_subdomain`), `infra/cloudflared-up.sh` (`eff_subdomain`), and the console (`appEffectiveSubdomain`) — and persisted to `state.apps.<slug>.subdomain` by `enable-app.sh`. **Caveat:** `subdomain-per-app` requires each app's web image to serve at a root base path (the `40-base-path.sh` entrypoint rewriting the bundle base to `/`); the same requirement the pre-2026-05-12 design relied on. Apps whose image can't serve at root need an upstream fix — not a workaround in the appliance (per CLAUDE.md "additive, never replacing").
+**As of 2026-10-01**, every hostname is decided in one place and is operator-nameable, so more than one appliance can run under one domain (the reason: a firm with two offices, or a test box beside production, both under one Cloudflare zone — until now every appliance claimed the same `vibe`, `cockpit`, `client`, … names).
+
+- **One resolver.** `lib/vibe_hosts.py` builds the host map from `state.json`, the manifests and `appliance.env`. `lib/render-caddyfile.sh`, `infra/cloudflared-up.sh`, `lib/enable-app.sh`, `doctor.sh`, `lib/secrets.sh`, `bootstrap.sh` and the console all read it (the console by running its CLI). The seven hand-written copies of the rule are gone; adding a consumer means calling the resolver, not re-deriving `<label>.<domain>`.
+- **Hostname tag.** `HOST_TAG` (appliance.env; Settings → Network → "Hostname tag"; `bootstrap.sh --host-tag`) turns every built-in label into `<label>-<tag>`: `vibe-office2`, `tb-office2`, `client-office2`, `cockpit-office2`. Empty (the default) changes nothing.
+- **Per-host labels, used verbatim.** The main host (`state.config.tunnel_subdomain`; `--tunnel-subdomain`; the Network mode panel), the infra hosts (`INFRA_SUBDOMAIN_COCKPIT|PORTAINER|BACKUP`), each app's primary host (`VIBE_APP_SUBDOMAIN`) and each extra surface (`VIBE_APP_SUBDOMAIN_<NAME>`, e.g. `_CLIENT`). An explicit label is never tagged. The main-host default `vibe` counts as "not chosen" and takes the tag.
+- **Admin tools follow a chosen main host label (2026-11-18).** With no tag, a main host label chosen or changed from now on also names the infra hosts: `vibe2` gives `vibe2-cockpit`, `vibe2-portainer`, `vibe2-backup`. The reason: a second appliance told apart only by its main host label (a Vibe Standby box before pairing) otherwise shares the three admin names with the first. `state.config.infra_follow_main_label` records it; bootstrap and the network-mode route set it when the label changes, so an appliance that already had its own label keeps its names on update. App hosts never follow the label, and a main label equal to `cockpit`, `portainer` or `backup` is refused.
+- **Apex ownership.** `APEX_DOMAIN_OWNED=false` (`--no-apex`) drops the `<domain>, www.<domain>` site block and the `@`/`www` DDNS records. Only one appliance per domain can own the apex.
+- **Applied labels.** `enable-app.sh` records the labels it rendered an app's env file for in `state.apps.<slug>.subdomain` and `.subdomains`; the resolver serves those, so Caddy, the tunnel and the app's `ALLOWED_ORIGIN` cannot disagree even if a re-enable fails half-way. A tag change therefore reaches an app when it is re-enabled — the `routing-reconcile` job does that for every enabled app, identity providers first.
+- **Pre-flight.** `vibe_hosts.py validate` rejects a malformed or over-long label, the reserved `www`, and two hosts on one name; bootstrap and the console's save routes call it before anything is written. The renderer independently refuses to emit two site blocks for one hostname.
+- **Cloudflare collision guards** (`lib/cf_guard.py`, `infra/cloudflared-up.sh`). The appliance finds its tunnel by recorded id (`state.config.cloudflare_tunnel_id`, else the id inside the connector token), never by name alone; a tunnel found by name is adopted only if it is empty or already serves one of this appliance's hostnames; and before any ingress push or DNS write every wanted hostname is checked — a CNAME that another live tunnel answers, or a non-tunnel record, stops the run with nothing changed.
+- **Vibe Auth** needs broker ≥ 1.0.9 to be served at anything other than `auth.<domain>` in `subdomain-per-app` mode (older brokers hardcode the label); `lib/identity.sh` refuses the combination rather than registering apps against a hostname nothing serves.
+
+This revises §4.1 below wherever it says `${tunnel_subdomain}.${domain}`: read that as "the main host as resolved by `lib/vibe_hosts.py`".
+
+**As of 2026-10-05**, the console's public landing (the "client portal" at `/`, its `/api/v1/public/*` card list and `/tools/*`) can require a Vibe Auth sign-in: `LANDING_REQUIRE_VIBE_AUTH` (Settings → Landing page). The landing registers with the broker as the edge-only pseudo-product `vibe-portal` (`lib/identity.sh portal-gate`), Caddy puts authentik `forward_auth` inside the console's catch-all `handle` on the main host (`console_handle_lines` in `lib/render-caddyfile.sh`), and the console itself refuses those routes without the outpost's identity header, so the portal fails closed whenever the gate is missing. Vibe Auth accounts are firm accounts (Vibe-Auth D5), so a gated portal is staff-only; the apps' own client portals are not affected. `/admin` keeps HTTP Basic. Not available in Tailscale mode.
+
+The effective subdomain is persisted to `state.apps.<slug>.subdomain` by `enable-app.sh`. **Caveat:** `subdomain-per-app` requires each app's web image to serve at a root base path (the `40-base-path.sh` entrypoint rewriting the bundle base to `/`); the same requirement the pre-2026-05-12 design relied on. Apps whose image can't serve at root need an upstream fix — not a workaround in the appliance (per CLAUDE.md "additive, never replacing").
 
 ### 4.1 Domain mode (`CONFIG_MODE=domain`)
 
@@ -456,7 +487,7 @@ The pre-update DB backup is the safety net. Every novice-broken update I've seen
 
 The five forks-in-the-road from earlier, now resolved:
 
-1. **Vibe-Connect license: ELv2.** Same as Vibe-MyBooks, for consistency. Requires a one-PR change to the Vibe-Connect repo (replace "Proprietary, internal use" wording in the README, add a `LICENSE` file with the Elastic License 2.0 text). This is the only external blocker on the appliance shipping with Vibe-Connect included; the rest of the appliance work doesn't depend on it.
+1. *(Resolved; Vibe-Connect was removed from the appliance 2026-12-06, and Vibe Practice Management (vibe-time-billing) the same day when its development halted. Kept for history.)* **Vibe-Connect license: ELv2.** Same as Vibe-MyBooks, for consistency. Requires a one-PR change to the Vibe-Connect repo (replace "Proprietary, internal use" wording in the README, add a `LICENSE` file with the Elastic License 2.0 text). This is the only external blocker on the appliance shipping with Vibe-Connect included; the rest of the appliance work doesn't depend on it.
 
 2. **HTTP-01 per-subdomain is the default cert path; DNS-01 is opt-in.** Reversed from an earlier draft. The DNS-01 wildcard story required maintaining a custom xcaddy build with the Cloudflare plugin baked in, and that build broke the appliance twice on upstream Go-module drift (`zapslog.HandlerOptions` rename in zap; vanished `caddy:2.8-builder-alpine` tag). The official `caddy:2-alpine` image plus HTTP-01 covers the common case (5–7 subdomains, well under LE rate limits) with zero custom-image maintenance. Operators who genuinely need wildcard certs (firewalled :80, many subdomains) opt into `caddy/Dockerfile.cloudflare` — preserved but not bootstrapped. See §4.1.
 

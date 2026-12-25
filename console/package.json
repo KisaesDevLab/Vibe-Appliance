@@ -1,6 +1,6 @@
 {
   "name": "vibe-appliance-console",
-  "version": "0.2.0",
+  "version": "0.6.0",
   "private": true,
   "description": "Vibe Appliance management console — landing page and admin UI.",
   "license": "PolyForm-Internal-Use-1.0.0",
@@ -15,7 +15,8 @@
     "test:manifests":  "node --test \"../tests/manifests/*.test.js\""
   },
   "dependencies": {
-    "better-sqlite3": "^11.3.0",
+    "@anthropic-ai/sdk": "^1.22.0",
+    "better-sqlite3": "^12.11.1",
     "dockerode": "^4.0.2",
     "express": "^4.21.0",
     "@babel/standalone": "^7.24.0",

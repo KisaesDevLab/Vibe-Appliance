@@ -24,7 +24,10 @@
 #                                   (cockpit/portainer/backup) are NEVER
 #                                   tunnelled and stay LAN/Tailscale-only.
 #
-# Reads domain + tunnel_subdomain + enabled apps from /opt/vibe/state.json.
+# Reads domain + enabled apps from /opt/vibe/state.json. Every hostname
+# (the main host, per-app hosts, extra surfaces) comes from
+# lib/vibe_hosts.py, the resolver the Caddy renderer also uses, so the
+# operator's HOST_TAG and per-host overrides apply here unchanged.
 # CLOUDFLARE_TUNNEL_PUBLISH is informational only in the single-hostname
 # model — every enabled app is reachable under the one tunnel hostname,
 # Caddy splits paths per app (path = slug with the redundant `vibe-`
@@ -33,17 +36,20 @@
 #
 # Side effects:
 #   - one tunnel object created in Cloudflare (idempotent: looked up by name)
-#   - ONE CNAME at `${tunnel_subdomain}.${domain}` pointing at
-#     <tunnel-id>.cfargotunnel.com. Stale per-app CNAMEs left over from
-#     the prior subdomain-per-app model are auto-pruned in section 5b.
+#   - one CNAME per tunnelled hostname pointing at
+#     <tunnel-id>.cfargotunnel.com: the main host, plus (subdomain-per-app
+#     mode, rootServedOnly apps, extra surfaces) one per app host. CNAMEs
+#     that point at this tunnel but are no longer wanted — an app
+#     disabled, a label or the HOST_TAG changed — are pruned in section 5b.
 #   - TUNNEL_TOKEN written to /opt/vibe/env/shared.env (mode 600)
 #   - vibe-cloudflared container brought up via the infra/cloudflared.yml
 #     compose extension
 #
 # Hosts NEVER tunnelled (by design):
 #   - apex (@) and www — separate; the apex Caddyfile redirects to the
-#     tunnel subdomain for accidental hits.
-#   - cockpit.<domain>, portainer.<domain>, backup.<domain> — admin
+#     main host for accidental hits.
+#   - the infra hosts (cockpit.<domain>, portainer.<domain>,
+#     backup.<domain> unless tagged or renamed) — admin
 #     surfaces. They're served by Caddy:443 but never registered with
 #     the tunnel ingress. Reach via split DNS to the host LAN IP or
 #     via Tailscale.
@@ -70,21 +76,36 @@ set -euo pipefail
 # appliance.env — this flag only flips the toggle, never invents the
 # token.
 AUTO_ENABLE=0
+ADOPT_TUNNEL_ID=""
+_prev_arg=""
 for arg in "$@"; do
+  if [[ "$_prev_arg" == "--adopt-tunnel" ]]; then
+    ADOPT_TUNNEL_ID="$arg"; _prev_arg=""; continue
+  fi
   case "$arg" in
     --auto-enable) AUTO_ENABLE=1 ;;
+    --adopt-tunnel) _prev_arg="$arg" ;;
+    --adopt-tunnel=*) ADOPT_TUNNEL_ID="${arg#*=}" ;;
     -h|--help)
       cat <<'HELP'
 infra/cloudflared-up.sh — provision and start the Cloudflare Tunnel.
 
 Usage:
-  sudo bash /opt/vibe/appliance/infra/cloudflared-up.sh [--auto-enable]
+  sudo bash /opt/vibe/appliance/infra/cloudflared-up.sh [--auto-enable] [--adopt-tunnel <id>]
 
 Flags:
   --auto-enable   Force CLOUDFLARE_TUNNEL_ENABLED=true in appliance.env
                   if it isn't already. The four Cloudflare API fields
                   must still be filled in via Settings → Network or
                   by hand-editing appliance.env.
+  --adopt-tunnel <id>
+                  Treat the tunnel with this id as THIS appliance's own
+                  (recorded in state.json once it is confirmed live).
+                  For an appliance that lost track of its tunnel — a
+                  `cloudflared-down.sh --local-only` followed by a
+                  hostname tag change — instead of creating a second
+                  tunnel and orphaning the first. Never adopt a tunnel
+                  another appliance is using.
 
 Reads from /opt/vibe/env/appliance.env:
   CLOUDFLARE_TUNNEL_ENABLED, CLOUDFLARE_TUNNEL_API_TOKEN,
@@ -163,7 +184,8 @@ CF_TUNNEL_API_TOKEN="$(_get_env_value CLOUDFLARE_TUNNEL_API_TOKEN)"
 CF_ACCOUNT_ID="$(_get_env_value CLOUDFLARE_ACCOUNT_ID)"
 CF_ZONE_ID="$(_get_env_value CLOUDFLARE_ZONE_ID)"
 CF_TUNNEL_NAME="$(_get_env_value CLOUDFLARE_TUNNEL_NAME)"
-CF_TUNNEL_NAME="${CF_TUNNEL_NAME:-vibe-appliance}"
+# Empty here means "not configured"; the default is filled in once the
+# domain and hostname tag are known (see "Default tunnel name" below).
 CF_TUNNEL_PUBLISH="$(_get_env_value CLOUDFLARE_TUNNEL_PUBLISH)"
 
 # Trim quotes/whitespace from values that might have been hand-edited
@@ -255,6 +277,26 @@ if (( ${#_missing[@]} > 0 )); then
   die "fill the missing field(s) and re-run."
 fi
 
+# --- Standby mode -----------------------------------------------------
+# A box in standby mode (Vibe Standby) must not run the tunnel: its apps
+# are stopped, and a second connector on the firm's tunnel makes
+# Cloudflare send part of the public traffic to a box that answers 502.
+# Promote starts the tunnel (lib/standby-host.sh tunnel-up) once this box
+# is the live one. Checked before anything is created at Cloudflare.
+if python3 - "${VIBE_STATE_FILE:-${VIBE_DIR:-/opt/vibe}/state.json}" <<'PYEOF' 2>/dev/null
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        sys.exit(0 if json.load(f).get("config", {}).get("standby_mode") is True else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+then
+  die "this box is a standby (Vibe Standby), so the Cloudflare Tunnel is not started or changed here.
+  The tunnel belongs to the live box. It starts on this one when an admin promotes it.
+  Fix: make the change on the primary; or, to make this box live, open Standby in the console and choose Promote."
+fi
+
 # --- Publish list (which apps go public) ------------------------------
 # Empty publish list = abort. No "default to all enabled" fallback —
 # that's how landing/admin/infra surfaces leaked publicly before.
@@ -267,7 +309,7 @@ if [[ -z "$CF_TUNNEL_PUBLISH" ]]; then
              tick at least one app under "Apps to publish", click
              Provision tunnel.
     2. Hand-edit $VIBE_ENV_APPLIANCE (root-only) and add a line like:
-             CLOUDFLARE_TUNNEL_PUBLISH=tb,connect
+             CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks
        Use comma-separated app slugs. Each slug must match a manifest
        in $APPLIANCE_DIR/console/manifests/ AND be enabled in state.json.
 HELP
@@ -297,23 +339,36 @@ try:
 except Exception:
   pass
 " 2>/dev/null || true)"
-TUNNEL_SUBDOMAIN="$(python3 -c "
-import json, sys
-try:
-  s = json.load(open('$VIBE_STATE_FILE'))
-  print((s.get('config') or {}).get('tunnel_subdomain', '') or 'vibe')
-except Exception:
-  print('vibe')
-" 2>/dev/null || echo 'vibe')"
+# The main host label comes from lib/vibe_hosts.py (the single hostname
+# resolver): state.config.tunnel_subdomain, default 'vibe', with the
+# appliance HOST_TAG applied to the default.
+VIBE_HOSTS=(python3 "$APPLIANCE_DIR/lib/vibe_hosts.py"
+            --state "$VIBE_STATE_FILE" --env-dir "$VIBE_ENV_DIR"
+            --manifests "$APPLIANCE_DIR/console/manifests")
+TUNNEL_SUBDOMAIN="$("${VIBE_HOSTS[@]}" get main-label 2>/dev/null || true)"
 
 if [[ -z "$DOMAIN" ]]; then
   die "state.config.domain not set in $VIBE_STATE_FILE. Cloudflare Tunnel needs to know the apex domain. Re-run bootstrap.sh with --mode domain --domain <yours> --email <you@example.com> first."
 fi
 if [[ -z "$TUNNEL_SUBDOMAIN" ]]; then
-  die "state.config.tunnel_subdomain is empty in $VIBE_STATE_FILE. The tunnel needs a single subdomain to route. Re-run bootstrap.sh with --mode domain --tunnel-subdomain <label>."
+  die "could not resolve the main host label (lib/vibe_hosts.py printed nothing). The tunnel needs a single subdomain to route.
+  Common causes: python3 missing, or $APPLIANCE_DIR/lib/vibe_hosts.py missing from a partial checkout.
+  Diagnose: python3 $APPLIANCE_DIR/lib/vibe_hosts.py get main-label
+  Fix: re-run bootstrap.sh with --mode domain --tunnel-subdomain <label>, then re-run this script."
 fi
 
 TUNNEL_FQDN="${TUNNEL_SUBDOMAIN}.${DOMAIN}"
+
+# Tunnel name when CLOUDFLARE_TUNNEL_NAME is unset: the long-standing
+# 'vibe-appliance'. It is deliberately NOT changed to something derived
+# from the domain or tag here — an install that never set a name already
+# has (or half-created) a tunnel called 'vibe-appliance', and a different
+# fallback would strand it and create a second one. The setup wizard is
+# what gives each appliance a unique name (vibe-appliance-<domain>[-<tag>])
+# and writes it to appliance.env; the name only matters until a tunnel id
+# is recorded (section 2), and a name match is never ownership on its own.
+HOST_TAG_VALUE="$("${VIBE_HOSTS[@]}" get tag 2>/dev/null || true)"
+CF_TUNNEL_NAME="${CF_TUNNEL_NAME:-vibe-appliance}"
 
 # Caddy listens on :443 in domain mode and tailscale mode. LAN mode is
 # :80-only, which means the tunnel's https://caddy:443 ingress target
@@ -352,7 +407,11 @@ CF_API="https://api.cloudflare.com/client/v4"
 # stdout — caller parses with python3 (jq isn't a hard dep).
 cf_api() {
   local method="$1" path="$2" body="${3:-}"
-  local args=( -sS -X "$method"
+  # Bounded: without --max-time a stalled connection hangs this script
+  # forever, and the console holds its "Cloudflare tunnel provision" lock
+  # (pausing every app action) for as long as the script is alive. A
+  # timeout returns an empty body, which every caller already reports.
+  local args=( -sS -X "$method" --connect-timeout 10 --max-time 60
     -H "Authorization: Bearer $CF_TUNNEL_API_TOKEN"
     -H "Content-Type: application/json" )
   if [[ -n "$body" ]]; then args+=( --data "$body" ); fi
@@ -473,6 +532,71 @@ fi
 
 # --- 2. Find or create the tunnel -------------------------------------
 
+CF_GUARD=(python3 "$APPLIANCE_DIR/lib/cf_guard.py")
+# shellcheck source=/dev/null
+. "$APPLIANCE_DIR/lib/state.sh"
+
+# The hostnames this appliance wants the tunnel to serve (the same list
+# the ingress config is built from in section 3).
+DESIRED_HOSTS="$("${VIBE_HOSTS[@]}" list tunnel 2>/dev/null || true)"
+[[ -n "$DESIRED_HOSTS" ]] || die "could not resolve the hostnames to publish (lib/vibe_hosts.py printed nothing).
+  Diagnose: python3 $APPLIANCE_DIR/lib/vibe_hosts.py list tunnel
+  Fix: sudo bash $APPLIANCE_DIR/bootstrap.sh, then re-run this script. Nothing has been changed."
+
+# 2a. This appliance's own tunnel, by ID. A name proves nothing —
+# Cloudflare allows duplicates — so once a tunnel has been provisioned
+# its id is the record of ownership: state.config.cloudflare_tunnel_id,
+# or (installs provisioned before that key existed) the id embedded in
+# the connector token in shared.env. Looking it up by id also means a
+# renamed tunnel, a changed CLOUDFLARE_TUNNEL_NAME or a new hostname tag
+# never spawns a second tunnel.
+TUNNEL_ID=""
+PREVIOUS_TUNNEL_ID=""
+RECORDED_TUNNEL_ID="$(state_get_config_kv cloudflare_tunnel_id 2>/dev/null || true)"
+if [[ -z "$RECORDED_TUNNEL_ID" ]]; then
+  RECORDED_TUNNEL_ID="$("${CF_GUARD[@]}" token-tunnel-id "$VIBE_ENV_SHARED" 2>/dev/null || true)"
+fi
+if [[ -n "$ADOPT_TUNNEL_ID" ]]; then
+  [[ "$ADOPT_TUNNEL_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
+    || die "--adopt-tunnel: '$ADOPT_TUNNEL_ID' is not a tunnel id (a UUID). Find it under https://one.dash.cloudflare.com/${CF_ACCOUNT_ID}/networks/tunnels. Nothing has been changed."
+  log_warn "adopting tunnel $ADOPT_TUNNEL_ID as this appliance's own (--adopt-tunnel)" ${RECORDED_TUNNEL_ID:+previously_recorded="$RECORDED_TUNNEL_ID"}
+  RECORDED_TUNNEL_ID="$ADOPT_TUNNEL_ID"
+fi
+if [[ -n "$RECORDED_TUNNEL_ID" ]]; then
+  log_step "looking up this appliance's tunnel by id" id="$RECORDED_TUNNEL_ID"
+  _own_resp="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$RECORDED_TUNNEL_ID")"
+  _own_state=""; _own_name=""
+  read -r _own_state _own_name <<<"$(printf '%s' "$_own_resp" | "${CF_GUARD[@]}" tunnel-state 2>/dev/null || echo unknown)" || true
+  case "$_own_state" in
+    live)
+      TUNNEL_ID="$RECORDED_TUNNEL_ID"
+      [[ -n "$_own_name" ]] && CF_TUNNEL_NAME="$_own_name"
+      log_info "tunnel exists; reusing" id="$TUNNEL_ID" name="$CF_TUNNEL_NAME"
+      ;;
+    gone)
+      log_warn "this appliance's tunnel $RECORDED_TUNNEL_ID was deleted at Cloudflare; a new one will be created and its DNS records repointed"
+      PREVIOUS_TUNNEL_ID="$RECORDED_TUNNEL_ID"
+      ;;
+    *)
+      die "could not confirm this appliance's tunnel ($RECORDED_TUNNEL_ID) at Cloudflare. Refusing to continue: looking it up by name instead could adopt another appliance's tunnel or create a duplicate. Nothing has been changed.
+
+  Common causes:
+    - A transient Cloudflare API failure or rate limit.
+    - The API token lost Account.Cloudflare Tunnel:Edit, or CLOUDFLARE_ACCOUNT_ID changed.
+    - The tunnel was removed from the account entirely.
+  Diagnose:
+    curl -sS -H 'Authorization: Bearer <token>' '${CF_API}/accounts/${CF_ACCOUNT_ID}/cfd_tunnel/${RECORDED_TUNNEL_ID}' | python3 -m json.tool
+  Fix:
+    Re-run in a minute. If the tunnel really no longer exists, forget it on
+    this host and provision a fresh one:
+      sudo bash $APPLIANCE_DIR/infra/cloudflared-down.sh --local-only
+      sudo bash $APPLIANCE_DIR/infra/cloudflared-up.sh"
+      ;;
+  esac
+fi
+
+# 2b. No tunnel of our own yet: look one up by name, else create it.
+if [[ -z "$TUNNEL_ID" ]]; then
 log_step "looking up tunnel '$CF_TUNNEL_NAME'"
 tunnel_search="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel?name=$CF_TUNNEL_NAME&is_deleted=false")"
 # A parse failure or an API error (success:false — a 429, a 5xx, a
@@ -532,6 +656,17 @@ except (KeyError, TypeError) as e:
     die "tunnel create returned no id; see stderr above"
   fi
   log_ok "tunnel created" id="$TUNNEL_ID"
+  # Claim it at once. The CNAME pre-flight (3b) can still abort this run,
+  # and a tunnel with NO ingress reads as "unclaimed" to the by-name
+  # adoption below — so a second appliance left at the same default
+  # tunnel name would take this one over, and the two would then rewrite
+  # each other's ingress on every re-run. A placeholder rule for the main
+  # host is harmless (no DNS points here yet) and is replaced wholesale by
+  # section 4. Best effort: the id is recorded in state below regardless.
+  _claim_resp="$(cf_api PUT "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" \
+    "{\"config\":{\"ingress\":[{\"hostname\":\"$TUNNEL_FQDN\",\"service\":\"https://caddy:443\",\"originRequest\":{\"noTLSVerify\":true,\"originServerName\":\"$TUNNEL_FQDN\"}},{\"service\":\"http_status:404\"}]}}")"
+  cf_check_success "$_claim_resp" "tunnel configurations PUT (claim)" \
+    || log_warn "could not write the placeholder ingress to the new tunnel; until section 4 succeeds it looks unclaimed to another appliance using the same tunnel name" id="$TUNNEL_ID"
 else
   # Reusing a tunnel found BY NAME. Cloudflare allows duplicate tunnel
   # names and this lookup takes the first match, so "same name" does not
@@ -543,61 +678,72 @@ else
   # 1016 in a zone this script never touches.
   #
   # Guard: read the tunnel's current ingress. If it already carries
-  # hostnames and NONE of them belong to our domain, it is someone
-  # else's tunnel — refuse rather than adopt it. A tunnel with no
-  # hostnames yet (freshly created, or never configured) is unclaimed
-  # and safe to take.
+  # hostnames and NONE of them is a hostname this appliance serves, it
+  # is someone else's tunnel — refuse rather than adopt it. "Some
+  # hostname under the same domain" is not ownership: that is exactly
+  # what a second appliance on the domain looks like. A tunnel with no
+  # hostnames yet (never configured) is unclaimed and safe to take; a
+  # tunnel this script created carries a placeholder rule from the
+  # moment it exists, so it never reads as unclaimed.
   #
-  # Fail-open if the config can't be read: same reasoning as the zone
-  # probe above — never brick a correctly-scoped token on a diagnostic.
-  log_step "confirming tunnel '$CF_TUNNEL_NAME' belongs to $DOMAIN"
+  # Fail CLOSED if the config can't be read. Section 4 PUTs this
+  # appliance's whole ingress over whatever tunnel is adopted here, and
+  # the DNS pre-flight in 3b only inspects records at THIS appliance's
+  # hostnames — it cannot protect the other appliance's ingress. An
+  # unreadable config is "may be someone's": refuse, as 2a and 3b do.
+  log_step "confirming tunnel '$CF_TUNNEL_NAME' belongs to this appliance"
   existing_cfg="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations")"
-  foreign_hosts="$(python3 - "$existing_cfg" "$DOMAIN" <<'PYEOF' || true
-import json, sys
-raw, domain = sys.argv[1], sys.argv[2]
-try:
-    d = json.loads(raw)
-except Exception:
-    sys.exit(0)          # unreadable -> fail open, print nothing
-if not d.get("success"):
-    sys.exit(0)
-cfg = ((d.get("result") or {}).get("config") or {})
-hosts = [r.get("hostname") for r in (cfg.get("ingress") or []) if r.get("hostname")]
-if not hosts:
-    sys.exit(0)          # unconfigured tunnel -> unclaimed
-# "Belongs to us" = at least one ingress hostname is the domain itself
-# or sits under it. Anything else is another appliance's tunnel.
-if any(h == domain or h.endswith("." + domain) for h in hosts):
-    sys.exit(0)
-print(",".join(sorted(set(hosts))))
-PYEOF
-)"
+  cf_check_success "$existing_cfg" "tunnel configurations GET" \
+    || die "could not read the configuration of tunnel '$CF_TUNNEL_NAME' ($TUNNEL_ID), so this run cannot tell whether it belongs to this appliance. Refusing to adopt a tunnel found only by name. Nothing has been changed.
+  Common causes: a transient Cloudflare API failure or rate limit; the token lost Account.Cloudflare Tunnel:Edit.
+  Diagnose: curl -sS -H 'Authorization: Bearer <token>' '${CF_API}/accounts/${CF_ACCOUNT_ID}/cfd_tunnel/${TUNNEL_ID}/configurations' | python3 -m json.tool
+  Fix: re-run in a minute: sudo bash $APPLIANCE_DIR/infra/cloudflared-up.sh (idempotent)"
+  # shellcheck disable=SC2086  # DESIRED_HOSTS is a newline list of hostnames
+  foreign_hosts="$(printf '%s' "$existing_cfg" | "${CF_GUARD[@]}" foreign-hosts $DESIRED_HOSTS 2>/dev/null)" \
+    || die "lib/cf_guard.py could not classify tunnel '$CF_TUNNEL_NAME' ($TUNNEL_ID) from its configuration response. Refusing to adopt a tunnel found only by name. Nothing has been changed.
+  Diagnose: curl -sS -H 'Authorization: Bearer <token>' '${CF_API}/accounts/${CF_ACCOUNT_ID}/cfd_tunnel/${TUNNEL_ID}/configurations' | python3 $APPLIANCE_DIR/lib/cf_guard.py foreign-hosts $(printf '%s' "$DESIRED_HOSTS" | paste -sd' ' -)
+  Fix: re-run in a minute: sudo bash $APPLIANCE_DIR/infra/cloudflared-up.sh (idempotent)"
   if [[ -n "$foreign_hosts" ]]; then
-    die "a tunnel named '$CF_TUNNEL_NAME' already exists in this Cloudflare account, but it serves a DIFFERENT domain.
+    die "a tunnel named '$CF_TUNNEL_NAME' already exists in this Cloudflare account, but it belongs to a DIFFERENT appliance.
 
-  Tunnel id:        $TUNNEL_ID
-  Its ingress:      $foreign_hosts
-  This appliance:   $DOMAIN
+  Tunnel id:               $TUNNEL_ID
+  Its hostnames:           $foreign_hosts
+  This appliance serves:   $(printf '%s' "$DESIRED_HOSTS" | paste -sd, -)
 
   Refusing to continue. Reusing it would overwrite that tunnel's routing
-  and take the other domain's apps offline, and tearing down here would
+  and take the other appliance's apps offline, and tearing down here would
   delete it out from under them. Nothing has been changed.
 
-  This happens when two appliances share one Cloudflare account and both
-  keep the default tunnel name.
-
-  Fix — give this appliance its own tunnel name:
-    1. UI:   Configuration → Network → Cloudflare Tunnel → Set up →
-             change 'Tunnel name' (e.g. vibe-appliance-${DOMAIN//./-}).
-    2. Or:   set CLOUDFLARE_TUNNEL_NAME=vibe-appliance-${DOMAIN//./-}
-             in $VIBE_ENV_APPLIANCE and re-run this script.
-
-  Existing tunnels: https://one.dash.cloudflare.com/${CF_ACCOUNT_ID}/networks/tunnels"
+  Common causes:
+    - Two appliances share one Cloudflare account and the same tunnel name.
+    - This appliance's hostnames were all renamed at once (a new hostname
+      tag) and it lost track of its tunnel.
+  Diagnose: https://one.dash.cloudflare.com/${CF_ACCOUNT_ID}/networks/tunnels
+  Fix (any one):
+    1. Give this appliance its own tunnel name.
+       UI:   Configuration → Network → Cloudflare Tunnel → Set up →
+             change 'Tunnel name' (e.g. vibe-appliance-${DOMAIN//./-}${HOST_TAG_VALUE:+-${HOST_TAG_VALUE}}-2).
+       Or:   set CLOUDFLARE_TUNNEL_NAME in $VIBE_ENV_APPLIANCE.
+    2. If that tunnel IS this appliance's — its hostnames above are the
+       ones this appliance used to serve (a --local-only teardown, then a
+       hostname tag or label change) — take it back instead of leaving it
+       and its DNS records orphaned beside a new one:
+             sudo bash $APPLIANCE_DIR/infra/cloudflared-up.sh --adopt-tunnel $TUNNEL_ID
+       Only if no other appliance is using it.
+  Then re-run: sudo bash $APPLIANCE_DIR/infra/cloudflared-up.sh (idempotent)"
   fi
   log_info "tunnel exists; reusing" id="$TUNNEL_ID"
 fi
+fi  # 2b: no tunnel of our own yet
 
 TARGET_CONTENT="${TUNNEL_ID}.cfargotunnel.com"
+
+# Record the tunnel as this appliance's. Every later run — and
+# cloudflared-down.sh — finds it by this id instead of by name.
+state_set_config_kv cloudflare_tunnel_id "$TUNNEL_ID" \
+  || log_warn "could not record the tunnel id in $VIBE_STATE_FILE; the next run falls back to the id in the connector token" \
+       "diagnose:sudo python3 -m json.tool $VIBE_STATE_FILE" \
+       "fix:add \"cloudflare_tunnel_id\": \"$TUNNEL_ID\" under \"config\" in $VIBE_STATE_FILE as root, or re-run this script once the file is writable"
 
 # --- 3. Sanity-check the publish list, then build single-host ingress -
 
@@ -689,9 +835,12 @@ fi
 # aborts with "tls: internal error" (commit 06e962a). The catch-all
 # 404 at the end is required by Cloudflare Tunnel.
 log_step "building tunnel ingress config" host="$TUNNEL_FQDN" routing="$ROUTING_MODE"
-INGRESS_JSON="$(python3 - "$TUNNEL_FQDN" "$DOMAIN" "$VIBE_STATE_FILE" "$APPLIANCE_DIR/console/manifests" "$ROUTING_MODE" <<'PYEOF' || true
-import json, os, sys
-fqdn, domain, state_path, manifests_dir, routing_mode = sys.argv[1:6]
+INGRESS_JSON="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${APPLIANCE_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}" python3 - "$VIBE_STATE_FILE" "$APPLIANCE_DIR/console/manifests" "$VIBE_ENV_APPLIANCE" <<'PYEOF' || true
+import json, sys
+
+import vibe_hosts
+
+state_path, manifests_dir, appliance_env_path = sys.argv[1:4]
 
 def caddy_rule(host):
   return {
@@ -703,104 +852,45 @@ def caddy_rule(host):
     },
   }
 
-# The tunnel subdomain (`${TUNNEL_SUBDOMAIN}.${DOMAIN}`) is always the
-# first rule. In single-host mode it fronts every app (Caddy splits
-# paths behind it); in subdomain-per-app mode it fronts the console
-# (landing + admin) while each app gets its own rule below. Every rule
-# forwards to caddy:443 inside vibe_net; noTLSVerify lets Caddy serve
-# its self-signed internal cert (Cloudflare's edge does the public TLS).
-# originServerName=<hostname> makes cloudflared send SNI for the
-# requested host so Caddy's named site block matches — without this, SNI
-# defaults to "caddy" and Caddy aborts with "tls: internal error"
+# Which hostnames the tunnel publishes is decided by lib/vibe_hosts.py —
+# the same host map lib/render-caddyfile.sh renders vhosts from, so the
+# tunnel exposes exactly what Caddy serves:
+#   - the main host, always first. In single-host mode it fronts every
+#     app (Caddy splits paths behind it); in subdomain-per-app mode it
+#     fronts the console (landing + admin).
+#   - each enabled app's PRIMARY host, in subdomain-per-app mode and for
+#     rootServedOnly apps in either mode (Caddy gives those their own
+#     vhost even in single-host — they can't be path-mounted). Skipped
+#     when the app has no operator surface (userFacing:false and no
+#     subdomains[]) or its primary subdomains[] entry is internal:true.
+#   - one rule per extra surface (a non-primary, non-internal
+#     subdomains[] entry such as vibe-connect's client portal), in both
+#     modes. `userFacing: false` blocks every extra.
+#   - never another orchestrator's units (runtime != "appliance"):
+#     Sentinel runs its own cloudflared, and a CNAME written here would
+#     fight its provisioner over the record on every re-run.
+#   - never the apex, www or the infra hosts (cockpit/portainer/backup).
+# Hostnames carry the operator's labels: the appliance HOST_TAG and any
+# per-host override are already applied.
+#
+# Every rule forwards to caddy:443 inside vibe_net; noTLSVerify lets
+# Caddy serve its self-signed internal cert (Cloudflare's edge does the
+# public TLS). originServerName=<hostname> makes cloudflared send SNI for
+# the requested host so Caddy's named site block matches — without this,
+# SNI defaults to "caddy" and Caddy aborts with "tls: internal error"
 # (commit 06e962a). The catch-all 404 at the end is required by
 # Cloudflare Tunnel.
-ingress = [caddy_rule(fqdn)]
-
-try:
-  with open(state_path) as f:
-    state = json.load(f)
-except (FileNotFoundError, ValueError):
+state = vibe_hosts.load_json(state_path, {})
+if not isinstance(state, dict):
   state = {}
-
-def eff_subdomain(manifest, entry):
-  # Operator override (state.apps.<slug>.subdomain, from
-  # VIBE_APP_SUBDOMAIN) wins; else the manifest's built-in subdomain.
-  # Mirrors render-caddyfile.sh's _effective_subdomain().
-  s = (entry.get("subdomain") or "").strip()
-  return s or manifest.get("subdomain", "")
-
-seen_hosts = {fqdn}
-for slug, entry in (state.get("apps") or {}).items():
-  if not entry.get("enabled"):
-    continue
-  man_path = os.path.join(manifests_dir, f"{slug}.json")
-  try:
-    with open(man_path) as f:
-      manifest = json.load(f)
-  except (FileNotFoundError, ValueError):
-    continue
-  # Another orchestrator owns this unit's ingress. Sentinel runs its own
-  # cloudflared with its own Access policies, gRPC (http2Origin) origins and
-  # ACME DNS-01 wildcard; adding its hostnames to THIS tunnel would create a
-  # second route to the same name, and the CNAME would point at this tunnel
-  # rather than Sentinel's - so Sentinel's own provisioner would then fight
-  # this one over the record on every re-run. Mirrors the skip in
-  # lib/render-caddyfile.sh::list_enabled_apps.
-  if manifest.get("runtime", "appliance") != "appliance":
-    continue
-  subdomains = manifest.get("subdomains") or []
-  primary = manifest.get("subdomain", "")
-
-  # subdomain-per-app: add the app's PRIMARY effective subdomain as its
-  # own ingress rule + CNAME. Mirrors render_per_app_subdomain_vhosts'
-  # skip gates so the tunnel exposes exactly what Caddy serves:
-  #   (a) userFacing:false AND no subdomains[] → fully internal; skip.
-  #   (b) the primary subdomains[] entry marked internal:true → skip.
-  #
-  # rootServedOnly apps need the same rule in SINGLE-HOST mode too:
-  # lib/render-caddyfile.sh::render_root_served_vhosts gives them their
-  # own vhost there (they can't be path-mounted), so without a matching
-  # ingress rule + CNAME the hostname Caddy serves would 404 at the
-  # Cloudflare edge.
-  if routing_mode == "subdomain-per-app" or manifest.get("rootServedOnly") is True:
-    primary_internal = any(
-      s.get("name") == primary and s.get("internal") is True for s in subdomains
-    )
-    fully_internal = manifest.get("userFacing") is False and not subdomains
-    if not primary_internal and not fully_internal:
-      sub = eff_subdomain(manifest, entry)
-      if sub:
-        host = f"{sub}.{domain}"
-        if host not in seen_hosts:
-          seen_hosts.add(host)
-          ingress.append(caddy_rule(host))
-
-  # Both modes: one rule per non-primary, non-internal subdomains[]
-  # entry (vibe-connect's client portal at client.<domain>; vibe-shield
-  # keeps gateway.shield internal so it's skipped).
-  #
-  # `userFacing: false` blocks EVERY secondary subdomain unconditionally,
-  # mirroring lib/render-caddyfile.sh::render_extra_subdomain_vhosts,
-  # which does the same. The gate used to read
-  # `userFacing is False and not subdomains`, which diverged from Caddy:
-  # an app with userFacing:false AND a non-primary subdomain got a
-  # proxied CNAME + ingress rule pointing at a hostname Caddy emits no
-  # site block for, so the edge fails the TLS handshake. The primary
-  # rule above keeps its own (looser) gate on purpose — userFacing:false
-  # no longer hides an app's PRIMARY surface, only its extras.
-  if manifest.get("userFacing") is False:
-    continue
-  for sub in subdomains:
-    name = sub.get("name")
-    if not name or name == primary:
-      continue
-    if sub.get("internal") is True:
-      continue
-    host = f"{name}.{domain}"
-    if host in seen_hosts:
-      continue
-    seen_hosts.add(host)
-    ingress.append(caddy_rule(host))
+hosts = vibe_hosts.resolve(state, vibe_hosts.load_manifests(manifests_dir),
+                           vibe_hosts.read_env(appliance_env_path))
+tunnel_hosts = [h["fqdn"] for h in vibe_hosts.hosts_for(hosts, "tunnel")]
+if not tunnel_hosts:
+  print("[cloudflared-up] ERROR: no tunnel hostnames resolved - state.json "
+        "must be in domain mode with a domain set.", file=sys.stderr)
+  sys.exit(2)
+ingress = [caddy_rule(h) for h in tunnel_hosts]
 
 ingress.append({ "service": "http_status:404" })
 print(json.dumps({ "config": { "ingress": ingress } }))
@@ -808,6 +898,112 @@ PYEOF
 )"
 if [[ -z "$INGRESS_JSON" ]]; then
   die "ingress build failed; check that python3 is installed."
+fi
+
+# --- 3b. Pre-flight: every hostname must be free to use ----------------
+#
+# Read-only, and BEFORE the ingress push and any DNS write. Section 5
+# repoints an existing CNAME at this tunnel; that is right when the record
+# is a leftover (nothing there, a deleted tunnel, this appliance's own
+# previous tunnel) and destructive when another appliance's live tunnel
+# answers that name — its app goes dark, and nothing on that appliance
+# says why. So: classify every record first, and if any hostname belongs
+# to someone else, stop with nothing changed.
+#
+# Fail closed: a lookup that cannot be read counts as a conflict. The
+# alternative is overwriting a record we could not inspect.
+# Every hostname must be a valid DNS name before anything is pushed. A
+# corrupted label (seen live: applied labels recorded as `"auth"`) produced
+# ingress rules for `"auth".vcpa.app`, every CNAME create failed, and the
+# stale-record sweep then deleted the working records for those apps.
+# Nothing has been written to Cloudflare yet at this point.
+_bad_hosts="$(python3 -c "
+import json, re, sys
+d = json.loads(sys.argv[1])
+ok = re.compile(r'^(?=.{1,253}\$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\$')
+for e in d['config']['ingress']:
+    h = e.get('hostname')
+    if h and not ok.match(h):
+        print(h)
+" "$INGRESS_JSON")"
+if [[ -n "$_bad_hosts" ]]; then
+  die "refusing to publish invalid hostname(s): $(tr '\n' ' ' <<<"$_bad_hosts")— nothing was changed at Cloudflare." \
+      "Common cause: an app label recorded with quotes or other characters a hostname cannot hold. Diagnose: python3 ${APPLIANCE_DIR}/lib/vibe_hosts.py list tunnel ; sudo grep -H '^VIBE_APP_SUBDOMAIN' ${VIBE_DIR:-/opt/vibe}/env/*.env. Fix: update the appliance (Settings → Maintenance → Update the appliance; its resolver discards such labels), then re-run: sudo bash ${APPLIANCE_DIR}/infra/cloudflared-up.sh"
+fi
+
+log_step "checking the tunnel hostnames are free to use"
+CNAME_CONFLICTS=()
+declare -A _other_tunnel_state=()
+while IFS= read -r _fqdn; do
+  [[ -z "$_fqdn" ]] && continue
+  _recs="$(cf_api GET "/zones/$CF_ZONE_ID/dns_records?name=$_fqdn")"
+  _act=""; _detail=""
+  read -r _act _detail <<<"$(printf '%s' "$_recs" | "${CF_GUARD[@]}" record-action "$_fqdn" "$TARGET_CONTENT" "$TUNNEL_ID" "$PREVIOUS_TUNNEL_ID" 2>/dev/null || echo 'error lib/cf_guard.py could not run')" || true
+  case "$_act" in
+    ok|create|update)
+      ;;
+    check)
+      # A CNAME at another tunnel. Dead tunnel -> a leftover we may
+      # replace. Live, or not visible to this token -> not ours to take.
+      # (An empty id would be a fatal 'bad array subscript' below;
+      # cf_guard refuses malformed targets, this is the belt to it.)
+      if [[ -z "$_detail" ]]; then
+        CNAME_CONFLICTS+=("$_fqdn  ->  a Cloudflare Tunnel CNAME with no readable tunnel id")
+        continue
+      fi
+      if [[ -z "${_other_tunnel_state[$_detail]:-}" ]]; then
+        _oresp="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$_detail")"
+        _other_tunnel_state[$_detail]="$(printf '%s' "$_oresp" | "${CF_GUARD[@]}" tunnel-state 2>/dev/null || echo unknown)"
+      fi
+      case "${_other_tunnel_state[$_detail]}" in
+        gone)
+          log_info "replacing a CNAME left behind by a deleted tunnel" host="$_fqdn" was="${_detail}.cfargotunnel.com"
+          ;;
+        live*)
+          CNAME_CONFLICTS+=("$_fqdn  ->  ${_detail}.cfargotunnel.com  (live tunnel '${_other_tunnel_state[$_detail]#live }')")
+          ;;
+        *)
+          CNAME_CONFLICTS+=("$_fqdn  ->  ${_detail}.cfargotunnel.com  (a tunnel this token cannot see; assumed live)")
+          ;;
+      esac
+      ;;
+    refuse)
+      CNAME_CONFLICTS+=("$_fqdn  is  $_detail")
+      ;;
+    *)
+      CNAME_CONFLICTS+=("$_fqdn  could not be checked: ${_detail:-no response}")
+      ;;
+  esac
+done <<<"$DESIRED_HOSTS"
+
+if (( ${#CNAME_CONFLICTS[@]} > 0 )); then
+  die "${#CNAME_CONFLICTS[@]} hostname(s) this appliance wants already belong to something else — refusing to take them over.
+
+$(printf '    %s\n' "${CNAME_CONFLICTS[@]}")
+  This appliance's tunnel: ${TARGET_CONTENT}
+
+  No ingress was pushed and no DNS record was written, so whatever answers
+  those names today keeps working. (If this run created the tunnel object
+  '$CF_TUNNEL_NAME', its id is recorded in state.json and it is reused on
+  the next run; it carries only a placeholder route that nothing points at.)
+
+  Common causes:
+    - Another appliance under $DOMAIN uses the same hostnames. Each
+      appliance after the first needs its own hostname tag.
+    - A previous install of this appliance was not torn down, and its
+      tunnel is still alive.
+    - The name is already used for something else in this DNS zone.
+  Diagnose:
+    DNS records:  https://dash.cloudflare.com  ->  $DOMAIN  ->  DNS
+    Tunnels:      https://one.dash.cloudflare.com/${CF_ACCOUNT_ID}/networks/tunnels
+  Fix (any one):
+    1. Give this appliance unique hostnames: Configuration → Network →
+       Hostname tag (or: sudo bash $APPLIANCE_DIR/bootstrap.sh --host-tag <tag> --no-apex).
+    2. If the other tunnel is an old one you no longer use, delete it (and
+       its DNS records) in the Cloudflare dashboard.
+    3. If the record is something else you no longer need, delete it in
+       the Cloudflare dashboard.
+  Then re-run: sudo bash $APPLIANCE_DIR/infra/cloudflared-up.sh (idempotent)"
 fi
 
 # --- 4. Push ingress config to the tunnel -----------------------------
@@ -927,6 +1123,15 @@ done
 # tunnel's hostname and whose name is NOT in the current publish
 # list, then delete them.
 log_step "removing stale CNAMEs no longer in publish list"
+# Only when every record in the publish list was written. A failed create or
+# update means this run's view of the publish list is suspect (a bad label, a
+# Cloudflare error), and deleting "stale" records on that basis removed the
+# working CNAMEs of every affected app. Keeping a stale record is harmless.
+if (( ${#CNAME_FAILED_HOSTS[@]} > 0 )); then
+  log_warn "skipping stale-CNAME cleanup: ${#CNAME_FAILED_HOSTS[@]} record(s) failed to write this run, so no existing record is deleted" \
+    "fix:resolve the DNS failures reported above, then re-run: sudo bash ${APPLIANCE_DIR}/infra/cloudflared-up.sh"
+  SKIP_STALE_CLEANUP=1
+fi
 current_fqdns="$(python3 -c "
 import json, sys
 d = json.loads(sys.argv[1])
@@ -961,9 +1166,12 @@ while :; do
   # Emits "<total_pages>" on line 1, then "<id> <name>" per stale
   # record. Exits non-zero when the page could not be understood, so a
   # broken enumeration is loud instead of an empty result set.
-  page_out="$(_CURRENT="$current_fqdns" python3 - "$existing" "$TARGET_CONTENT" "$_page" <<'PYEOF'
+  page_out="$(_CURRENT="$current_fqdns" python3 - "$existing" "$TARGET_CONTENT" "$_page" "${PREVIOUS_TUNNEL_ID:+${PREVIOUS_TUNNEL_ID}.cfargotunnel.com}" <<'PYEOF'
 import json, os, sys
 data, target, page = sys.argv[1], sys.argv[2], sys.argv[3]
+# Ours = this tunnel, plus this appliance's previous tunnel when it was
+# found deleted this run (its leftovers point at nothing).
+targets = {target} | ({sys.argv[4]} if len(sys.argv) > 4 and sys.argv[4] else set())
 current = set(s for s in os.environ.get('_CURRENT', '').strip().split('\n') if s)
 try:
   d = json.loads(data)
@@ -978,7 +1186,7 @@ if not d.get("success"):
   sys.exit(1)
 print((d.get("result_info") or {}).get("total_pages", 1))
 for r in (d.get('result') or []):
-  if r.get('content') == target and r.get('name') not in current:
+  if r.get('content') in targets and r.get('name') not in current:
     print(r.get('id', ''), r.get('name', ''))
 PYEOF
 )" || { _prune_ok=0; break; }
@@ -1003,6 +1211,8 @@ if (( _prune_ok == 0 )); then
 elif (( _hit_cap == 1 )); then
   log_warn "hit the ${CF_DNS_PAGE_LIMIT}-page cap while enumerating CNAMEs; records beyond the first $(( CF_DNS_PAGE_LIMIT * CF_DNS_PAGE_SIZE )) were not checked for staleness"
 fi
+# See the guard above: with any write failed this run, delete nothing.
+[[ "${SKIP_STALE_CLEANUP:-0}" == "1" ]] && stale_pairs=""
 while IFS=' ' read -r rid rname; do
   if [[ -z "$rid" ]]; then continue; fi
   r="$(cf_api DELETE "/zones/$CF_ZONE_ID/dns_records/$rid")"
@@ -1154,15 +1364,19 @@ log_ok "Cloudflare Tunnel is up" tunnel_id="$TUNNEL_ID" tunnel_name="$CF_TUNNEL_
 # The single-host line is enough for staff-only apps; client-facing
 # apps like vibe-connect need both surfaced or operators wind up
 # sharing the staff URL with clients and hitting the auth wall.
-PUBLISHED_LINES="$(python3 - "$PUBLISHED_SLUGS_JSON" "$TUNNEL_FQDN" "$DOMAIN" "$APPLIANCE_DIR/console/manifests" "$ROUTING_MODE" "$VIBE_STATE_FILE" <<'PYEOF'
-import json, os, sys
+PUBLISHED_LINES="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${APPLIANCE_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}" python3 - "$PUBLISHED_SLUGS_JSON" "$APPLIANCE_DIR/console/manifests" "$VIBE_STATE_FILE" "$VIBE_ENV_APPLIANCE" <<'PYEOF'
+import json, sys
+
+import vibe_hosts
+
 items = json.loads(sys.argv[1])
-host, domain, manifests_dir = sys.argv[2], sys.argv[3], sys.argv[4]
-routing_mode, state_path = sys.argv[5], sys.argv[6]
-try:
-  state_apps = (json.load(open(state_path)).get("apps") or {})
-except Exception:
-  state_apps = {}
+manifests_dir, state_path, appliance_env_path = sys.argv[2:5]
+manifests = vibe_hosts.load_manifests(manifests_dir)
+state = vibe_hosts.load_json(state_path, {})
+if not isinstance(state, dict):
+  state = {}
+hosts = vibe_hosts.resolve(state, manifests, vibe_hosts.read_env(appliance_env_path))
+main_host = hosts["main"]["fqdn"]
 # URL path prefix mirrors lib/render-caddyfile.sh's _path_prefix():
 # the manifest's explicit `pathPrefix` if it declares one, else the slug
 # with the redundant leading `vibe-` stripped (so vibe-tb → tb). This is
@@ -1170,40 +1384,24 @@ except Exception:
 # Caddy actually routes.
 for it in items:
   slug = it['slug']
-  man_path = os.path.join(manifests_dir, f"{slug}.json")
-  try:
-    with open(man_path) as f:
-      manifest = json.load(f)
-  except (FileNotFoundError, ValueError):
-    manifest = {}
+  manifest = manifests.get(slug) or {}
+  app = (hosts["apps"].get(slug) or {"primary": {"served": False}, "extras": []})
   prefix = (manifest.get('pathPrefix') or '').strip() or (
     slug[len('vibe-'):] if slug.startswith('vibe-') else slug)
-  if routing_mode == "subdomain-per-app" or manifest.get("rootServedOnly") is True:
-    # Each app at its own subdomain root. Effective subdomain =
-    # operator override (state) → manifest. rootServedOnly apps land
-    # here in single-host mode too — that's where Caddy serves them.
-    entry = state_apps.get(slug) or {}
-    sub = (entry.get("subdomain") or "").strip() or manifest.get("subdomain", "")
-    print(f"  https://{sub}.{domain}/  ({it['label']})")
+  if app["primary"]["served"]:
+    # The app owns a hostname and serves at its root: subdomain-per-app
+    # mode, or a rootServedOnly app in either mode.
+    print(f"  https://{app['primary']['fqdn']}/  ({it['label']})")
   else:
-    # Single-host: path prefix under the tunnel hostname.
-    print(f"  https://{host}/{prefix}/  ({it['label']})")
-  # Surface each extra (non-primary) subdomain on its own line so the
-  # operator sees the public URL to share with clients — same in both
-  # routing modes. userFacing:false apps are already absent from `items`
-  # per the PUBLISHED_SLUGS_JSON build, so we don't need to re-filter.
-  primary = manifest.get("subdomain", "")
-  for sd in (manifest.get("subdomains") or []):
-    name = sd.get("name") or ""
-    if not name or name == primary:
-      continue
-    # `internal: true` subdomains aren't routed publicly — don't print
-    # a URL the operator can't actually reach.
-    if sd.get("internal") is True:
-      continue
+    # Single-host: path prefix under the main host.
+    print(f"  https://{main_host}/{prefix}/  ({it['label']})")
+  # Surface each extra surface on its own line so the operator sees the
+  # public URL to share with clients — same in both routing modes.
+  # Internal and userFacing:false surfaces are not in the host map.
+  for sd in app["extras"]:
     audience = sd.get("audience") or ""
     label_suffix = f" - {audience}" if audience else ""
-    print(f"      `-> https://{name}.{domain}/  ({it['label']}{label_suffix})")
+    print(f"      `-> https://{sd['fqdn']}/  ({it['label']}{label_suffix})")
 PYEOF
 2>/dev/null || true)"
 
@@ -1225,8 +1423,12 @@ else
 fi
 printf '\n'
 printf 'NOT published (LAN/Tailscale-only by design):\n'
-printf '  %s, www.%s, cockpit.%s, portainer.%s, backup.%s\n' \
-  "$DOMAIN" "$DOMAIN" "$DOMAIN" "$DOMAIN" "$DOMAIN"
+# Everything Caddy serves that the tunnel does not publish: the apex +
+# www (when this appliance owns them) and the infra hosts.
+_not_published="$(comm -23 <("${VIBE_HOSTS[@]}" list caddy 2>/dev/null | sort) \
+                           <("${VIBE_HOSTS[@]}" list tunnel 2>/dev/null | sort) \
+                   | paste -sd, - | sed 's/,/, /g' || true)"
+printf '  %s\n' "${_not_published:-(none)}"
 printf '\n'
 printf 'Verify from a network OUTSIDE your LAN (e.g. cellular):\n'
 printf '  curl -sI https://%s/ — 200/302/401 means the tunnel is working.\n' "$TUNNEL_FQDN"

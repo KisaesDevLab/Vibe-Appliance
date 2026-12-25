@@ -1,7 +1,7 @@
 # Install the Vibe Appliance
 
 The Vibe Appliance is a single Linux server that runs your firm's
-Vibe stack — Trial Balance, MyBooks, Connect, Tax-Research, Payroll &
+Vibe stack — Trial Balance, MyBooks, 1040, Tax-Research, Payroll &
 Time, Transactions Converter, Calculators, 1099, and the AI Router —
 plus the supporting infrastructure (database, cache, TLS, backup,
 monitoring).
@@ -152,7 +152,7 @@ Settings → AI, so it costs you API credit rather than server RAM.
 | --- | --- | --- |
 | `s-1vcpu-2gb` | $12 | Pre-flight passes; fine for the appliance plus 2–3 apps. Tight with all eight. |
 | **`s-2vcpu-4gb`** | **$24** | **All eight apps with headroom. Recommended default.** |
-| `s-4vcpu-8gb` (Premium) | ~$56 | Multi-user shop with heavy concurrent TB / MyBooks / Connect traffic. |
+| `s-4vcpu-8gb` (Premium) | ~$56 | Multi-user shop with heavy concurrent TB / MyBooks / 1040 traffic. |
 
 Idle component breakdown for the recommended tier (rough): infra
 (Caddy, Postgres, Redis, console, Portainer, Duplicati, emergency
@@ -492,7 +492,11 @@ Setup:
    `https://api.ipify.org` — paste that as a placeholder.
 
    If you chose a different `--tunnel-subdomain` (e.g. `apps`), replace
-   the `vibe` row's Host value with that label. Apps don't get
+   the `vibe` row's Host value with that label, and (unless you also
+   set a hostname tag) the three admin rows with `apps-cockpit`,
+   `apps-portainer` and `apps-backup`. The **Hostnames this appliance
+   serves** list under **Configuration → Network** shows the exact
+   names. Apps don't get
    per-subdomain records anymore — they all live under
    `vibe.firm.com/<app>/` (e.g. `/tb/`, `/mybooks/`).
 
@@ -722,12 +726,90 @@ Repeat for the other apps you want enabled. On a 2 GiB droplet, two or
 three apps running comfortably is realistic. For all eight, plan on at
 least 4 GiB RAM (`s-2vcpu-4gb`) — see the droplet-sizing table in §1.
 
+**If a card says "needs GitHub access".** That app's image is private.
+Your vendor sends you a GitHub token (it starts with `ghp_`). Open
+**Configuration → System → GitHub access**, paste it, and click
+**Save & verify**. The panel shows whose token it is and which app images
+it can pull; the cards update within a few seconds. The token is never
+shown again and is not included in backups, so keep the vendor's message:
+after restoring the appliance from a backup you paste it again. If the
+vendor revokes the token, apps that are already running keep running;
+only installs and updates of private apps stop.
+
 Every app card also links a printable **Setup guide (PDF)** for that
 app — the enable steps, where to sign in, and the settings that app
 needs — and the Apps section header links the appliance-wide guide.
 Print them or hand them to whoever operates the box.
 
 ---
+
+## 7a. Vibe Sentinel on a fresh server — walkthrough
+
+Sentinel (security monitoring and compliance) is installed from the console
+by its own installer. It needs more of the server than any Vibe app (4 cores
+and 8 GB free for its core alone), so many firms run it on a second server;
+the steps are the same either way. On a fresh Ubuntu 24.04 server:
+
+1. **Install the appliance** (sections 1–6), in **domain mode**. Sentinel's
+   sign-in needs an https address.
+2. **Install Vibe Auth** (Apps → Vibe Auth → Enable), or have the address of
+   the Vibe Auth you run on another server. Check it in a browser: both
+   `https://<host>/auth/-/health/live/` and `https://<host>/vibe-auth/health`
+   must load. `sudo vibe doctor` shows the same check as
+   "Identity routes · vibe-auth".
+3. **Have ready** the Cloudflare API token (the next step lists exactly which
+   permissions your modules need), the SMTP relay's host, port, username,
+   password and From address, and the office subnets (for example
+   `192.168.1.0/24`).
+4. **Apps → Security & Compliance → Set up Sentinel…** The first screen checks
+   the prerequisites:
+   - **Vibe Auth** is checked live. Pick this appliance's, or "I run Vibe Auth
+     on another host", type its address and press Check. The message says
+     which half is missing (Authentik at `/auth/` or the broker at
+     `/vibe-auth/`).
+   - **auditd** is reported only. If it is missing, the Sentinel installer
+     installs it.
+   - **Cloudflare token**: the permissions are read from the Sentinel
+     installer itself. Tick the box once your token has them.
+   - **SMTP**: tick the box once you have the details.
+
+   **Continue** opens the setup form once Vibe Auth answers and both boxes
+   are ticked.
+5. **Fill in the form.** The Vibe Auth address is filled in from the first
+   screen. Subnets are checked as you type (an entry like `192.168.1.5/24`
+   offers its network, `192.168.1.0/24`). A Security Six module you leave out
+   (mesh, keys, pulse, print) needs a sentence saying what the firm uses
+   instead, for example "Firm uses 1Password Business with enforced MFA".
+6. **Install Sentinel now.** It takes 15–30 minutes and the transcript streams
+   into the card. At the end it prints a **one-time break-glass credential**:
+   put it in the firm's password manager, then press "I saved the credential —
+   clear transcript".
+7. **If it fails**, the card shows what failed and the step for each problem,
+   with **Copy details** for a support message. The full transcript is
+   `sudo cat /opt/vibe/logs/host-actions/<id>.log`. After fixing, check the
+   saved answers without changing anything:
+   `sudo bash /opt/vibe-sentinel-installer/install.sh --preflight-only`,
+   then press Set up Sentinel again. (If the cards offer Enable by then,
+   the install got far enough to count as installed: finish it with
+   `sudo bash /opt/vibe-sentinel-installer/install.sh`, which reuses the
+   saved answers.)
+
+8. **Turn on single sign-on for Sentinel** (when Vibe Auth runs on this
+   server): the admin page's **Single sign-on (Vibe Auth)** section → Sentinel Core →
+   **Register**. It takes a few minutes (Sentinel's API restarts) and shows
+   Sentinel's **break-glass** password once: put it in the firm's password
+   manager. Then sign in once at `https://sentinel.<your domain>` through
+   Vibe Auth to check it. Leave the mode at **both** until that works; switch
+   to **oidc_only** only after signing in once with the break-glass account
+   at `https://sentinel.<your domain>/api/auth/break-glass` (username
+   `vibe-breakglass`; Sentinel raises alert SENT-V-SENT-001 for every use,
+   which is expected).
+   With Vibe Auth on another server, register Sentinel by hand (Vibe-Sentinel
+   docs/sso.md).
+
+After the install, each Sentinel card has its own Enable and Disable. Before
+it, the cards show "Not installed" and offer nothing: the one Set up button
+does the install.
 
 ## 8. Configure backups
 
@@ -783,6 +865,66 @@ configured as the whole-tree net until the release notes say otherwise.
 Every admin action has a corresponding `vibe ...` CLI command if you
 prefer the terminal — see `vibe --help`.
 
+### Docker commands: always `sudo docker …`
+
+Every Docker command in this guide, in the troubleshooting guide, and in the
+"Diagnose:" and "Fix:" lines the appliance prints starts with `sudo`, for
+example `sudo docker logs vibe-caddy --tail 50`. Type it that way.
+
+Do **not** add your login to the `docker` group to drop the `sudo`. Membership
+of that group is root on the server without a password prompt or a log line:
+anyone who can run `docker` can start a container that mounts `/` and edits
+any file, including `/opt/vibe/CREDENTIALS.txt` and every app's secrets.
+The appliance never adds anyone to it, and `sudo` keeps each use in the
+system's auth log. If someone already did, undo it with
+`sudo gpasswd -d <your-login> docker` and log in again.
+
+### Managing it from the server itself (no browser)
+
+The server has no desktop, but you can manage the appliance over SSH
+without typing commands. Run:
+
+```bash
+vibe menu
+```
+
+A full-screen menu opens. Use the arrow keys and Enter, and Esc or
+**Back** to go back. From it you can:
+
+- turn apps on and off, update them (one app or every app with an
+  update), undo an update, restart an app, check its health and watch
+  its log live;
+- see the core services (web server, database, console, Vibe Standby)
+  and start one again. The main screen warns when one is down; if the
+  web server (Caddy) is down, no app address works;
+- run the health check;
+- update the appliance, see how the last update went and how to undo it;
+- see Vibe Standby and Cloudflare Tunnel status, and switch session
+  cookies for the emergency ports;
+- diagnose slow or failing downloads (Network → Diagnose);
+- see disk space and remove images no app uses;
+- see passwords, including each app's emergency login;
+- check single sign-on, backups, logs, and network and firewall settings.
+
+Anything that changes the system asks you to confirm first. Changes that
+are hard to undo, such as editing settings files or rotating secrets,
+are shown as commands to copy and are never run from the menu.
+
+To have the menu open every time an administrator logs in over SSH, go
+to **Advanced → Open this menu when I log in**. Choosing **Exit** gives
+you the normal command line.
+
+Two commands are handy on their own:
+
+| Command | What it does |
+| --- | --- |
+| `vibe apps` | Lists every app, its status and whether an update is waiting. |
+| `vibe services` | Lists the core services and why one is not running. |
+| `sudo vibe restart <service or app>` | Restarts one, or starts a stopped core service again, then checks it came back. |
+| `sudo vibe netcheck` | Explains slow or failing downloads: this server vs inside Docker, DNS, registries, MTU, Tailscale exit node. Changes nothing. |
+| `vibe disk` | Disk space and what Docker uses. |
+| `sudo vibe self-update` | Updates the appliance and shows its progress. It keeps running if your SSH session drops; `sudo vibe self-update --status` shows how it went. |
+
 ---
 
 ## 10. Common questions
@@ -808,15 +950,68 @@ The appliance auto-rewrites every enabled app's env file (so
 The old CNAME at Cloudflare is auto-pruned; the new one is created.
 About 1 minute end-to-end.
 
-Or do it through the admin UI: **Configuration → Network**, change
-the `tunnel_subdomain` field, **Save**, then click **Provision tunnel
-now**. Same outcome.
+Or do it through the admin UI: **Configuration → Network → Network
+mode**. With **Public domain** selected, change **Main host label** and
+click **Apply changes**. The tunnel is re-provisioned for you when it is
+on. Same outcome.
+
+Choosing or changing the label also renames the admin tools, unless a
+hostname tag is set: `--tunnel-subdomain vibe2` gives
+`vibe2-cockpit.firm.com`, `vibe2-portainer.firm.com` and
+`vibe2-backup.firm.com`. That keeps a second appliance on the same
+domain (for example a Vibe Standby box before it is paired) from
+sharing those names with the first.
+
+- An appliance that already had a label of its own before this rule
+  keeps `cockpit`, `portainer` and `backup` until its label is changed.
+- App hosts (`files.firm.com`, `1040.firm.com`) do not follow the
+  label. For those use `--host-tag` or the app's own Subdomain setting;
+  a hostname tag is still the way to rename every host at once.
+- The admin tools are never published through the Cloudflare Tunnel.
+  Create a DNS record for each new name (the DNS table above lists
+  `cockpit`, `portainer` and `backup`; use the new names instead).
+- After the change re-run `sudo /opt/vibe/appliance/bootstrap.sh` so
+  Cockpit accepts its new name.
 
 **How do I add a new app subdomain?**
-You don't — apps don't get their own subdomains anymore. Enabling an
-app from the admin **Apps** tab is the whole flow. The app appears
-at `https://vibe.firm.com/<app>/` (e.g. `/tb/`) immediately. No DNS
-work, no Caddy edit, no Cloudflare re-provision.
+In the default layout (single host) you don't: enabling an app from the
+admin **Apps** tab is the whole flow, and it appears at
+`https://vibe.firm.com/<app>/` (e.g. `/tb/`) immediately. A few apps
+cannot be served under a path and get their own hostname automatically
+(`1040.firm.com`, `files.firm.com` for Vibe Portal); if the
+Cloudflare Tunnel is on, click **Re-provision** on its card after
+enabling one. To give every app its own hostname, set **App routing
+layout** to *Subdomain per app* under Configuration → Network.
+
+**Can I run two appliances under one domain?**
+Yes. Every appliance after the first needs its own *hostname tag* and
+must leave the bare domain to the first one. On the second appliance:
+
+```
+sudo /opt/vibe/appliance/bootstrap.sh \
+  --mode domain \
+  --domain firm.com \
+  --email admin@firm.com \
+  --host-tag office2 \
+  --no-apex
+```
+
+Its hostnames become `vibe-office2.firm.com`, `client-office2.firm.com`,
+`cockpit-office2.firm.com` and so on; the first appliance keeps
+`vibe.firm.com` and `firm.com`. The same two settings are in the admin
+UI under **Configuration → Network** (*Hostname tag* and *This appliance
+owns the bare domain*), and the **Hostnames this appliance serves** list
+there shows exactly what you get before you touch DNS. A name you set
+yourself (Main host label, an app's Subdomain, an infra host label) is
+used as written and never tagged.
+
+If you forget the tag, the Cloudflare Tunnel setup refuses to run and
+tells you which hostnames already belong to the other appliance. Nothing
+is overwritten.
+
+To undo it: `sudo /opt/vibe/appliance/bootstrap.sh --host-tag '' --apex`
+(or clear the field in the admin UI and Save), then re-provision the
+tunnel.
 
 **We run several servers, with Vibe Sentinel on its own box. How do the
 others connect to it?**

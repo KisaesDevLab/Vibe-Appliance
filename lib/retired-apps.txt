@@ -1,0 +1,17 @@
+# Apps this appliance used to ship and no longer does: one slug per line,
+# then whitespace (a TAB) and a short note for the log. Read by bootstrap.sh
+# (_retire_removed_apps). Blank lines and # comments are ignored.
+#
+# A box that still has one of these marked enabled in state.json gets it
+# marked disabled (enabled=false, status "stopped", plus a "retired" note) on its next bootstrap, so bootstrap,
+# doctor, update and Vibe Standby stop trying to run an app whose manifest
+# and compose overlay are gone. Its containers are then removed by the
+# orphan sweep (lib/prune-orphans.sh). Its data is never touched: the data
+# folder (/opt/vibe/data/apps/<slug>), its env file (/opt/vibe/env/<slug>.env)
+# and its database stay where they are, so the app can be brought back by
+# reinstalling an appliance release that still ships it.
+#
+# Only list an app here when its manifest is deleted. A slug listed here
+# whose manifest still exists is left alone.
+vibe-connect	removed from the appliance 2026-12-06
+vibe-time-billing	Vibe Practice Management, development halted; removed from the appliance 2026-12-06

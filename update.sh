@@ -45,11 +45,37 @@ VIBE_ENV_SHARED="${VIBE_ENV_SHARED:-${VIBE_ENV_DIR}/shared.env}"
 # shellcheck source=/dev/null
 . "${APPLIANCE_DIR}/lib/log.sh"
 . "${APPLIANCE_DIR}/lib/compose-files.sh"
+# Private app images: pulls use the stored GitHub token, if any.
+registry_auth_env
 # shellcheck source=/dev/null
 . "${APPLIANCE_DIR}/lib/health-probe.sh"
 log_init
 
 # ---- helpers -----------------------------------------------------------
+
+# A box in standby mode (Vibe Standby) holds a copy of the firm's data and
+# must not run apps or Redis. Updating or rolling back an app here would
+# run its migrations against that copy and start it (and Redis, through
+# depends_on). The primary is updated; the standby follows at its next
+# sync. An unreadable state file reads as "not a standby", so a damaged
+# file never blocks updates on a live box.
+_standby_mode() {
+  python3 - "$VIBE_STATE_FILE" <<'PYEOF' 2>/dev/null
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        sys.exit(0 if json.load(f).get("config", {}).get("standby_mode") is True else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+}
+
+_refuse_on_standby() { # <what>
+  if _standby_mode; then
+    die "refusing to $1: this box is a standby (Vibe Standby), so its apps stay stopped." \
+      "Update the app on the primary; this box follows at its next sync. To make this box live instead, open Standby in the console and choose Promote."
+  fi
+}
 
 _manifest_path() {
   printf '%s' "${APPLIANCE_DIR}/console/manifests/${1}.json"
@@ -186,7 +212,12 @@ os.replace(tmp, path)
 PYEOF
 }
 
-# Get the GHCR registry digest for <image>:<tag> using the public anon token.
+# Get the GHCR registry digest for <image>:<tag>. Anonymous first; with
+# the stored GitHub token (Configuration → System → GitHub access) when
+# the image is private. lib/ghcr_access.py does the token exchange and
+# reads the credential from the Docker config file — the token never
+# reaches argv or this script's environment. Prints nothing (rc 1) when
+# the digest cannot be read; the caller reports check_failed.
 _remote_digest() {
   local image="$1" tag="$2"
   # Only ghcr.io is supported in the auto-check path. Other registries
@@ -195,20 +226,8 @@ _remote_digest() {
     ghcr.io/*) ;;
     *) return 1 ;;
   esac
-  local repo="${image#ghcr.io/}"
-  local token
-  token="$(curl -fsS --connect-timeout 3 --max-time 8 "https://ghcr.io/token?scope=repository:${repo}:pull" \
-    | python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("token",""))
-except: pass' 2>/dev/null || true)"
-  [[ -n "$token" ]] || return 1
-
-  local accept='application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.index.v1+json'
-  curl -fsSI --connect-timeout 3 --max-time 8 \
-    -H "Authorization: Bearer ${token}" \
-    -H "Accept: ${accept}" \
-    "https://ghcr.io/v2/${repo}/manifests/${tag}" 2>/dev/null \
-    | awk -F': ' '/^[Dd]ocker-[Cc]ontent-[Dd]igest/ {gsub(/\r/,"",$2); print $2; exit}'
+  python3 "${APPLIANCE_DIR}/lib/ghcr_access.py" digest "$image" "$tag" \
+    --docker-config "${VIBE_DIR:-/opt/vibe}/docker" 2>/dev/null
 }
 
 # Get the local digest of <image>:<tag>. Returns empty if not pulled yet.
@@ -426,6 +445,7 @@ for slug, e in (s.get('apps',{}) or {}).items():
 cmd_update() {
   local slug="$1"
   local manifest="$(_manifest_path "$slug")"
+  _refuse_on_standby "update $slug"
 
   [[ -f "$manifest" ]] || die "manifest not found: $manifest"
   # Units another orchestrator installs are not ours to update. A Sentinel
@@ -469,6 +489,11 @@ cmd_update() {
     fi
     if [[ -n "$_sso_both" ]]; then
       log_info "single sign-on will be down while $slug updates; these products keep working with local passwords: ${_sso_both}" slug="$slug"
+    fi
+    # The client portal, when it requires Vibe Auth, has no local fallback:
+    # it is closed (the console answers 503) until sign-in is back.
+    if [[ "$(sed -n 's/^LANDING_REQUIRE_VIBE_AUTH=//p' "${VIBE_ENV_DIR:-/opt/vibe/env}/appliance.env" 2>/dev/null | tail -n 1 | tr -d "\"'[:space:]" | tr 'A-Z' 'a-z')" == "true" ]]; then
+      log_warn "the client portal requires Vibe Auth, so it is CLOSED to everyone while $slug updates; it reopens on its own once sign-in is healthy again. To keep it open during maintenance, turn 'Require Vibe Auth for the client portal' off in Settings → Landing page first." slug="$slug"
     fi
   fi
 
@@ -544,10 +569,22 @@ cmd_update() {
 
   # Step 2: pull the new image(s).
   log_step "pulling new images for $slug"
-  if ! _do_pull "$slug" "$default_tag"; then
-    _state_app_set "$slug" status failed update_error "pull failed"
+  local _pull_rc=0
+  _do_pull "$slug" "$default_tag" || _pull_rc=$?
+  if (( _pull_rc != 0 )); then
+    local _hint
+    if (( _pull_rc == 3 )); then
+      # Nothing was pulled: the manifest's routing names no compose
+      # service. A registry hint here would send the operator chasing
+      # their network for a manifest bug.
+      _hint="no compose services could be derived from console/manifests/${slug}.json (routing.default_upstream / routing.matchers[].upstream); the manifest needs fixing, not the network."
+    else
+      _hint="$(pull_failure_hint "${_PULL_OUT:-}")"
+    fi
+    _state_app_set "$slug" status failed update_error "pull failed: ${_hint}"
     _state_app_history_append "$slug" "failed" "$current_tag" "$default_tag" "pull failed"
-    die "Could not pull new images for $slug. See $VIBE_LOG_FILE."
+    die "Could not pull new images for $slug: ${_hint}" \
+        "Diagnose: sudo grep -iE 'denied|unauthorized|manifest|error' $VIBE_LOG_FILE | tail -20. The running version is untouched; retry the update."
   fi
 
   # Step 3: pre-update DB backup (only if the manifest has a database).
@@ -688,6 +725,7 @@ cmd_rollback() {
   esac
   local manifest="$(_manifest_path "$slug")"
   [[ -f "$manifest" ]] || die "manifest not found: $manifest"
+  _refuse_on_standby "roll back $slug"
   # Units another orchestrator installs are not ours to update. A Sentinel
   # module's images live in versions/manifest.json on that side, and five
   # families are gated on a detection-harness run with deliberately no
@@ -769,7 +807,7 @@ cmd_rollback() {
 
   if [[ "$with_db" == "--with-db" ]]; then
     log_step "restoring DB from $chosen_backup"
-    if ! _pg_restore_for_app "$slug" "$db_name" "$chosen_backup"; then
+    if ! _pg_restore_for_app "$slug" "$db_name" "$chosen_backup" "$manifest"; then
       _state_app_set "$slug" db_dirty true
       die "DB restore from $chosen_backup failed — see $VIBE_LOG_FILE. Containers are stopped; fix the cause, then re-run: sudo bash /opt/vibe/appliance/update.sh $slug --rollback --with-db"
     fi
@@ -795,6 +833,7 @@ cmd_rollback() {
   _state_app_set "$slug" status running image_tag "vibe-rollback-${slug}" swap_dirty false
   _state_app_history_append "$slug" "rolled-back" "?" "vibe-rollback-${slug}" "manual rollback"
   log_ok "rollback complete for $slug"
+  [[ "$with_db" == "--with-db" ]] && _identity_recheck_after_restore "$slug" "update --rollback --with-db"
   if [[ "$with_db" != "--with-db" ]]; then
     # The image is back but the database is whatever the update left —
     # if the update ran migrations, old code is now running against the
@@ -820,15 +859,32 @@ _do_pull() {
   # blast radius to images we genuinely expect to be on a registry.
   local manifest="$(_manifest_path "$slug")"
   local services
+  # Cleared first so a caller classifying THIS failure never reads the
+  # output of a previous slug's pull.
+  _PULL_OUT=""
   services="$(_app_services "$manifest")"
   # Empty list -> whole-project pull, which fails on build-only services.
+  # Exit 3 (not 1): nothing was pulled, so the caller must not classify
+  # the failure as a registry problem.
   if [[ -z "$services" ]]; then
     log_error "could not derive compose services for $slug from its manifest routing — refusing a whole-project pull."
     log_error "Fix routing.default_upstream / routing.matchers[].upstream in console/manifests/${slug}.json, then retry."
-    return 1
+    return 3
   fi
-  ( cd "$APPLIANCE_DIR" && \
-    compose_files "$slug" && docker compose "${COMPOSE_FILES[@]}" pull $services ) >>"$VIBE_LOG_FILE" 2>&1
+  # Captured as well as logged so the caller can classify a failure
+  # (pull_failure_hint). The file is overwritten on every pull.
+  _PULL_OUT="${VIBE_LOG_DIR:-/opt/vibe/logs}/.last-pull.out"
+  local rc=0
+  # pull_watched (lib/compose-files.sh) stops and retries a download that
+  # stops making progress; rc 124 = stalled on every try.
+  _update_pull() {
+    local s="$1"; shift
+    cd "$APPLIANCE_DIR" && compose_files "$s" && docker compose "${COMPOSE_FILES[@]}" pull "$@"
+  }
+  # shellcheck disable=SC2086
+  pull_watched "$_PULL_OUT" _update_pull "$slug" $services || rc=$?
+  cat "$_PULL_OUT" >>"$VIBE_LOG_FILE" 2>/dev/null || true
+  return "$rc"
 }
 
 _tag_rollback() {
@@ -1077,7 +1133,7 @@ _rollback_and_die() {
 # INCOMPLETE and the caller must not tell the operator "Rolled back."
 _do_rollback() {
   local slug="$1" manifest="$2" backup_path="$3" reason="$4"
-  local rc=0
+  local rc=0 _db_restored=0
   local services
   services="$(_app_services "$manifest")"
   if [[ -z "$services" ]]; then
@@ -1105,7 +1161,7 @@ _do_rollback() {
     log_step "restoring DB from $backup_path"
     local db_name
     db_name="$(_manifest_field "$manifest" 'data["database"]["name"]')"
-    if ! _pg_restore_for_app "$slug" "$db_name" "$backup_path"; then
+    if ! _pg_restore_for_app "$slug" "$db_name" "$backup_path" "$manifest"; then
       rc=1
       _state_app_set "$slug" db_dirty true
       log_error "DB restore FAILED — the database may still hold the NEW (migrated) schema while the OLD image is about to start."
@@ -1116,6 +1172,7 @@ _do_rollback() {
       log_error "  sudo bash /opt/vibe/appliance/update.sh $slug --rollback --with-db=$backup_path"
     else
       _state_app_set "$slug" db_dirty false
+      _db_restored=1
     fi
   fi
 
@@ -1137,6 +1194,8 @@ _do_rollback() {
     # green-badges the app, and the retry update is refused as "nothing
     # to update" while the app silently stays on the old version.
     _state_app_set "$slug" image_tag "vibe-rollback-${slug}" swap_dirty false
+    # Only after the old image is up: the check runs inside the product.
+    (( _db_restored == 1 )) && _identity_recheck_after_restore "$slug" "the automatic database restore of a failed update"
   else
     _state_app_set "$slug" swap_dirty true
   fi
@@ -1150,15 +1209,54 @@ _do_rollback() {
   return $rc
 }
 
+# D33 (owner 2026-12-06): a restored product database can silently break the
+# stored break-glass password / account pair. A product already in
+# oidc_only never passes the mode guard again, so re-test it now. Never
+# changes the mode and never fails the rollback: a product that is not
+# `verified` gets a red alert (console, `vibe identity status`) and an
+# error line here.
+_identity_recheck_after_restore() {
+  local slug="$1" reason="$2" env="${VIBE_ENV_DIR}/$1.env"
+  [[ -f "${APPLIANCE_DIR}/lib/identity.sh" && -f "$env" ]] || return 0
+  [[ "$(sed -n 's/^VIBE_AUTH_MODE=//p' "$env" | tail -n 1 | tr -d "\"'[:space:]")" == "oidc_only" ]] || return 0
+  log_step "re-testing ${slug}'s break-glass account after ${reason} (it is in oidc_only)"
+  bash "${APPLIANCE_DIR}/lib/identity.sh" recheck-breakglass "$slug" "$reason"     || log_warn "the break-glass re-check for ${slug} could not run. Run it by hand: sudo vibe identity recheck-breakglass ${slug}" slug="$slug"
+}
+
+# The dump carries the tables' owners and grants, but nothing about the
+# database itself: who owns it and who may connect. Those are set again here
+# to what lib/db-bootstrap.sh sets on every enable. Without that, the
+# superuser owned the restored database, so until the next enable the app's
+# own role could not create a table (the next update's migrations failed) and
+# every other app's role could connect.
 _pg_restore_for_app() {
-  local slug="$1" db_name="$2" backup_path="$3"
+  local slug="$1" db_name="$2" backup_path="$3" manifest="$4"
+  local role owner="" connect=""
+  # Read before anything is dropped. A role that does not exist is left out:
+  # CREATE DATABASE would fail on it with the old database already gone.
+  for role in $(_manifest_field "$manifest" '" ".join(r for r in (data.get("database",{}).get(k) for k in ("user","appUser")) if r)'); do
+    [[ "$role" =~ ^[a-z][a-z0-9_]*$ ]] || continue
+    [[ "$(docker exec -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
+      psql -U "${POSTGRES_USER:-postgres}" -d postgres -tAc "SELECT 1 FROM pg_roles WHERE rolname = '${role}';" 2>>"$VIBE_LOG_FILE")" == "1" ]] || continue
+    [[ -n "$owner" ]] || owner="$role"
+    connect+="${connect:+, }\"${role}\""
+  done
   # Drop and recreate the database, then pipe the gz dump in.
   docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
     -c "DROP DATABASE IF EXISTS \"${db_name}\" WITH (FORCE);" >>"$VIBE_LOG_FILE" 2>&1 || return 1
   docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
-    -c "CREATE DATABASE \"${db_name}\";" >>"$VIBE_LOG_FILE" 2>&1 || return 1
+    -c "CREATE DATABASE \"${db_name}\"${owner:+ OWNER \"${owner}\"};" >>"$VIBE_LOG_FILE" 2>&1 || return 1
+  if [[ -n "$connect" ]]; then
+    docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
+      psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
+      -c "GRANT CONNECT ON DATABASE \"${db_name}\" TO ${connect};" \
+      -c "REVOKE CONNECT ON DATABASE \"${db_name}\" FROM PUBLIC;" >>"$VIBE_LOG_FILE" 2>&1 || return 1
+  else
+    log_warn "the database role for $slug was not found, so the restored database has no owner of its own" \
+      "fix:sudo bash ${APPLIANCE_DIR}/lib/enable-app.sh $slug"
+  fi
   gunzip -c "$backup_path" | docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "$db_name" \
     >>"$VIBE_LOG_FILE" 2>&1
