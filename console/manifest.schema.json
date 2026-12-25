@@ -303,6 +303,12 @@
       }
     },
 
+    "summaryReader": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]*$",
+      "description": "The app's own env var that holds the key with which it reads GET http://vibe-console:3009/api/qms-summary: which apps are on, how the appliance is reached, when it was updated, the standby copy, and which outside services have a key. Declare the variable in env with from: generated:hex32. vibe-qms is the one reader."
+    },
+
     "provides": {
       "type": "array",
       "items": { "type": "string", "enum": ["identity"] },
@@ -700,6 +706,7 @@
             { "pattern": "^shared:[A-Z][A-Z0-9_]*$" },
             { "pattern": "^appliance:[A-Z][A-Z0-9_]*$" },
             { "pattern": "^generated:[a-z0-9-]+$" },
+            { "pattern": "^app:[a-z][a-z0-9-]+:[A-Z][A-Z0-9_]*$" },
             { "const": "subdomain-url" },
             { "const": "database-url" },
             { "const": "redis-url" },

@@ -1156,6 +1156,7 @@ app.use(require('./lib/cross-site-guard').crossSiteGuard);
 
 // ----- console-proxied internal apps (BK-10a) --------------------------
 const { HEADER: CONSOLE_KEY_HEADER, consoleKeyHeaders } = require('./lib/console-key');
+const qmsSummary = require('./lib/qms-summary');
 const consoleKeyFor = (m) => consoleKeyHeaders(m, (slug) => parseEnvFile(path.join(ENV_DIR, `${slug}.env`)));
 
 // An appliance-runtime app with `userFacing: false` and no subdomains[]
@@ -8597,6 +8598,29 @@ const server = http.createServer(app);
 server.listen(PORT, '0.0.0.0', () => {
   log('info', 'console listening', { port: PORT, vibe_dir: VIBE_DIR });
 });
+
+// What this appliance tells Vibe QMS, on a port of its own (lib/qms-summary.js).
+const summaryServer = qmsSummary.createSummaryServer({
+  manifests: MANIFESTS,
+  version: require('./package.json').version,
+  log,
+  readState,
+  readEnv: (name) => parseEnvFile(path.join(ENV_DIR, `${name}.env`)),
+  tunnelRunning: async () => {
+    try {
+      const { State } = await docker.getContainer('vibe-cloudflared').inspect();
+      return State.Running === true && State.Paused !== true;
+    } catch (err) {
+      if (err.statusCode === 404) return false;
+      throw new Error('the state of the Cloudflare Tunnel could not be read');
+    }
+  },
+  tailscaleStatus: () => tsHost('status', '--json'),
+  standbyStatus: () => internalStatus(STANDBY_UPSTREAM),
+});
+// The console matters more than this: a port in use must not take it down.
+summaryServer.on('error', (err) => log('error', 'qms summary address not available', { port: qmsSummary.PORT, err: err.message }));
+summaryServer.listen(qmsSummary.PORT, '0.0.0.0');
 
 process.on('SIGTERM', shutdown('SIGTERM'));
 process.on('SIGINT',  shutdown('SIGINT'));

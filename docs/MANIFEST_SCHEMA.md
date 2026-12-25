@@ -544,6 +544,17 @@ without it (all but its health check). Declare the variable in `env` with
 `"from": "generated:hex32"`. While the app's env file has no value, the console
 sends nothing, so an install from before the key works as it did.
 
+### `summaryReader` (top level)
+
+`"summaryReader": "LINK_APPLIANCE_KEY"` lets an app read
+`GET http://vibe-console:3009/api/qms-summary` with `Authorization: Bearer <key>`.
+It names the app's own env var that holds the key, declared with
+`"from": "generated:hex32"`. The answer holds counts, dates, yes or no, and
+names from fixed lists (`console/lib/qms-summary.js`). The port serves nothing
+else and is on `vibe_net` only. If one fact cannot be read the answer is a 503,
+never a guess. Vibe QMS is the one reader, and its
+`docs/wisp/OTHER-APPS.md` holds the form of the answer.
+
 ### `routing.logSkip`
 
 ```jsonc
@@ -755,6 +766,7 @@ check this.
 | `generated:hex32`             | Generate a fresh 64-char hex value once, then preserve   |
 | `generated:hex16`             | Same, 32-char hex                                        |
 | `generated:base64-32bytes`    | Generate 32 random bytes as base64 once, then preserve   |
+| `app:<slug>:<KEY>`            | Copy the value from that app's `/opt/vibe/env/<slug>.env`, for calling it |
 | `subdomain-url`               | `https://<slug-subdomain>.<domain>` (or LAN equivalent)  |
 | `database-url`                | `postgresql://<user>:<pass>@postgres:5432/<dbname>`      |
 | `redis-url`                   | `redis://:<password>@redis:6379/<db_index>`              |
@@ -763,7 +775,7 @@ check this.
 Optional entries are exposed in the admin "Env files" panel so the
 operator knows what they can set, without surfacing them as required.
 
-**`generated:*` is the one `from` value the renderer actually acts on.**
+**`generated:*` and `app:*` are the two `from` values the renderer acts on.**
 Everything else in the table above is descriptive metadata: `_render_app_env`
 does literal `@MARKER@` substitution against the env template, so a
 `shared:JWT_SECRET` entry documents where `@JWT_SECRET@` comes from but
@@ -778,6 +790,11 @@ client join key and its `STORAGE_ENCRYPTION_KEY` unwraps every stored page
 image — and regenerating one during a routine re-enable would silently
 orphan every record already written under it. If you add a shape, add it
 to the `case` in `_render_app_env` and keep the same read-first contract.
+
+An `app:<slug>:<KEY>` entry fills `@<NAME>@` with the other app's value. It
+is copied on every render and never preserved, because the other app's file is
+where the key is made. While that app is off the value is blank, so nothing
+fails, and `vibe doctor` says when a copy is missing or out of date.
 
 A few older markers (`MASTER_KEY`, `ROUTER_ADMIN_PASSWORD`,
 `VIBE1099_ADMIN_PASSWORD`) are still filled by hand-written blocks in the
