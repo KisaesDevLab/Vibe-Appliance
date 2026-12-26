@@ -3181,5 +3181,7 @@ Append to this list as phases complete. Format:
   - **Verified.** Linux container: the console suite passes. With throwaway
     containers and the scripts in `lib/` and `update.sh`: enable, disable,
     update, both kinds of rollback, and a restore to a clean server.
-  - **Not verified.** No fresh Ubuntu host, real Vibe Auth or Cloudflare. The
-    image is not published yet, so do not release this before it is.
+  - **Its links (2026-12-26).** The manifest names `summaryReader`, and the env
+    template has the addresses and keys to read `GET /api/qms-summary` from
+    Vibe Backup and the console. QMS 0.2.0 uses them. 0.1.2 ignores them.
+  - **Not verified.** No fresh Ubuntu host, real Vibe Auth or Cloudflare.

@@ -38,6 +38,8 @@
     "appUser": "vibeqms_app"
   },
   "migrations": { "command": ["node", "server/dist/migrate.mjs"] },
+  "summaryReader": "LINK_APPLIANCE_KEY",
+
   "env": {
     "required": [
       { "name": "NODE_ENV", "from": "static:production" },
@@ -76,6 +78,20 @@
         "from": "generated:base64-32bytes",
         "secret": true,
         "doc": "Encrypts concerns people raise. Back it up with the database: without it, nobody can read them again."
+      },
+      { "name": "LINK_BACKUP_URL", "from": "static:http://vibe-backup:4001/api/qms-summary" },
+      {
+        "name": "LINK_BACKUP_KEY",
+        "from": "app:vibe-backup:VIBE_BACKUP_SUMMARY_KEY",
+        "secret": true,
+        "doc": "Reads counts and dates from Vibe Backup, and nothing else. Blank while Vibe Backup is off."
+      },
+      { "name": "LINK_APPLIANCE_URL", "from": "static:http://vibe-console:3009/api/qms-summary" },
+      {
+        "name": "LINK_APPLIANCE_KEY",
+        "from": "generated:hex32",
+        "secret": true,
+        "doc": "Reads what the console tells about the appliance (summaryReader), and nothing else."
       }
     ],
     "optional": [
