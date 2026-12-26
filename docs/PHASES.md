@@ -3171,3 +3171,17 @@ Append to this list as phases complete. Format:
     (`<public URL>/api/auth/break-glass`), not "/login/local".
   - Q-A6 (keep `sentinel-core`) and Q-A7 (accept the logout gap) decided.
   - **Not verified.** Stand-ins only, as for Q-A2.
+- **2026-12-24 — Vibe QMS joins the catalog (feat).**
+  - **Change.** `console/manifests/vibe-qms.json`, `apps/vibe-qms.yml` and
+    `env-templates/per-app/vibe-qms.env.tmpl`, copied from `appliance/` in the
+    Vibe-QMS repo. No console code. It is the first app to use
+    `database.appUser` and `routing.logSkip`, so it needs both.
+  - **Its own Claude key.** The env template has a blank `ANTHROPIC_API_KEY`
+    line on purpose: it keeps the shared key in `appliance.env` out of this app.
+  - **Verified.** Linux container: the console suite passes. With throwaway
+    containers and the scripts in `lib/` and `update.sh`: enable, disable,
+    update, both kinds of rollback, and a restore to a clean server.
+  - **Its links (2026-12-26).** The manifest names `summaryReader`, and the env
+    template has the addresses and keys to read `GET /api/qms-summary` from
+    Vibe Backup and the console. QMS 0.2.0 uses them. 0.1.2 ignores them.
+  - **Not verified.** No fresh Ubuntu host, real Vibe Auth or Cloudflare.
