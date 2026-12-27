@@ -112,12 +112,12 @@
       {
         "name": "ANTHROPIC_API_KEY",
         "secret": true,
-        "doc": "This app's own Claude key, never the shared one, so its use and cost stay separate. Blank turns AI off; everything else works. A partner also sets a monthly limit in the app.",
+        "doc": "This app's own Claude key, never the shared one, so its use and cost stay separate. From 0.3.0 the key can also be saved in the app itself, and that one is used instead of this one. With neither, AI is off and everything else works. A partner also sets a monthly limit in the app.",
         "ui": {
           "tier": 1,
           "category": "AI",
           "label": "Claude API key for Vibe QMS",
-          "helpText": "Optional. Use a key made only for this app. The key set under Settings, AI is not used here.",
+          "helpText": "Optional. From version 0.3.0 you can enter the key in the app instead, and a key saved there is used in place of this one. Use a key made only for this app. The key set here under Settings, AI is not used by Vibe QMS.",
           "input": "password",
           "appliance": "per-app",
           "validate": "anthropic-api-key"

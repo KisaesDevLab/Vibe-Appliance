@@ -3210,4 +3210,7 @@ Append to this list as phases complete. Format:
   - **Its links (2026-12-26).** The manifest names `summaryReader`, and the env
     template has the addresses and keys to read `GET /api/qms-summary` from
     Vibe Backup and the console. QMS 0.2.0 uses them. 0.1.2 ignores them.
+  - **Its key text (2026-12-27).** From QMS 0.3.0 the Claude key can be saved in
+    the app, which then ignores the one set here. The manifest now says so. Text
+    only.
   - **Not verified.** No fresh Ubuntu host, real Vibe Auth or Cloudflare.
