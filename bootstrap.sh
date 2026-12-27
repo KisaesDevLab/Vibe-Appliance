@@ -993,6 +993,13 @@ phase_core_up() {
     if [[ "$health" == "healthy" ]]; then
       log_ok "console healthy"
       _check_core_image_drift
+      # TCP: while a new Postgres sets itself up, it answers on its socket only.
+      local _pg_try
+      for _pg_try in $(seq 1 60); do
+        docker exec vibe-postgres pg_isready -q -h 127.0.0.1 >/dev/null 2>&1 && break
+        sleep 1
+      done
+      db_fix_search_path || log_warn "$_DB_SEARCH_PATH_HINT"
       state_set_phase core ok
       return 0
     fi

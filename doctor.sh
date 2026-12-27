@@ -57,6 +57,8 @@ VIBE_DISK_HISTORY="${VIBE_DISK_HISTORY:-${VIBE_DIR}/data/.disk-history}"
 . "${APPLIANCE_DIR}/lib/identity-check.sh"
 # shellcheck source=/dev/null
 . "${APPLIANCE_DIR}/lib/tailscale-serve.sh"
+# shellcheck source=/dev/null
+. "${APPLIANCE_DIR}/lib/db-bootstrap.sh"
 log_init
 
 DOCTOR_JSON=0
@@ -489,6 +491,22 @@ Fix: restore the docker-compose.yml default
     _check_warn "missing extension(s):$missing (image: $image)" \
       "Some apps will refuse to enable. Use ParadeDB or another distribution
 that includes these:$missing"
+  fi
+}
+
+check_postgres_functions() {
+  _check_begin "Postgres extension functions have a fixed search path"
+  local loose
+  if ! loose="$(db_loose_functions)"; then
+    _check_warn "could not look at the functions in every database" \
+      "Diagnose: sudo docker exec vibe-postgres psql -U postgres -l"
+  elif [[ -z "$loose" ]]; then
+    _check_pass "none is left without one"
+  else
+    _check_warn "without one: $(printf '%s' "$loose" | tr '\n' ';' | sed 's/;/; /g')" \
+      "Apps keep working, but one app's database login could reach further than it should.
+Fix: run bootstrap again, or disable and enable any app. If it is still listed
+     after that, the Postgres image has a new function: report it."
   fi
 }
 
@@ -1377,6 +1395,7 @@ check_core_container vibe-console  "Console"
 
 check_postgres_connectivity
 check_postgres_extensions
+check_postgres_functions
 check_redis_connectivity
 check_console_health
 

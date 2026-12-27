@@ -2838,6 +2838,32 @@ Append to this list as phases complete. Format:
     held no secret.
   - **Not verified.** No fresh Ubuntu host. Lines logged before the update
     stay in Docker's log for `vibe-caddy` (TROUBLESHOOTING.md, "Logs").
+- **2026-12-26 — A ParadeDB function gets a fixed search path in every database
+  (hardening).** It runs with the superuser's rights and had none.
+  - `db_fix_search_path` (`lib/db-bootstrap.sh`) runs in bootstrap once the core
+    is up, on every enable, and after an update or a database restore, because
+    a restore makes the function again as it is shipped. Search works as before.
+  - `doctor.sh` lists any such function that is left, also one that a later
+    ParadeDB version may add.
+  - **Left.** Vibe Backup and Vibe Standby restore databases by themselves: run
+    bootstrap, or enable an app, after one. `doctor.sh` says when it is needed.
+  - **Not verified.** An Ubuntu host.
+- **2026-12-26 — App databases on the ParadeDB image: Vibe QMS can start, and a
+  database rollback works (fix).** The image fills `template1`, which every new
+  database is copied from, with extensions, tables and schemas open to all.
+  - **Vibe QMS never started.** Its restricted role could create things in
+    `paradedb`, so it refused to run. An app with `database.appUser` now gets an
+    empty database (`template0`). One made before is replaced on the next
+    enable, only if it holds no table, view, sequence or function of its own.
+  - **Every app's database rollback failed.** `update.sh` dropped the database
+    and then stopped at `schema "paradedb" already exists`, in the automatic
+    rollback and in `--rollback --with-db`. The backup file was kept. It now
+    restores into `template0`, as Vibe Standby already did.
+  - **Misleading message.** Registering an app that is not running said its
+    image had no Vibe Auth support. It now says the app is not running.
+  - **Why it was missed.** Both were tested on postgres:16-alpine.
+    `tests/enable/app-database.docker.sh` uses the real image, and runs in CI.
+  - **Not verified.** An Ubuntu host.
 - **2026-12-25 — Vibe Standby checked against every app (fix).**
   - **Drill reached live files.** A named volume over a host folder (`o: bind`,
     as Vibe QMS will use) was passed to the practice drill unchanged, so the

@@ -78,6 +78,48 @@ for (const [exists, verb] of [['', 'CREATE'], ['1', 'ALTER']]) {
   });
 }
 
+// Against the real Postgres image: app-database.docker.sh.
+function bootstrap({ exists, copied = '', objects = '', clean = 'clean', dropFails = false }) {
+  return run(`${FAKE}
+docker() {
+  printf '%s\\n' "ARGV $*" >>"$D/sql"
+  case "$*" in
+    *"FROM pg_roles"*) echo 1 ;;
+    *"FROM pg_database"*) printf '%s' "${exists}" ;;
+    *"FROM pg_extension"*) printf '%s' "${copied}" ;;
+    *"SELECT count(*)"*) printf '%s' "${objects}" ;;
+    *"DROP DATABASE"*) return ${dropFails ? 1 : 0} ;;
+    *"ps --filter"*) echo id ;;
+  esac
+}
+( db_bootstrap_for_app vibe-x vibe_x vibex pw ${clean} ) 2>&1`);
+}
+
+test('an app with a restricted role gets an empty database; every other app keeps the image extras', () => {
+  assert.match(bootstrap({ exists: '' }).sql, /CREATE DATABASE "vibe_x" OWNER "vibex" TEMPLATE template0;/);
+  assert.match(bootstrap({ exists: '', clean: '' }).sql, /CREATE DATABASE "vibe_x" OWNER "vibex";/);
+});
+
+test('an existing database is replaced only when it is known to hold nothing', () => {
+  const unused = bootstrap({ exists: 1, copied: 1, objects: 0 });
+  assert.equal(unused.code, 0, unused.out);
+  assert.match(unused.sql, /DROP DATABASE "vibe_x";[\s\S]*TEMPLATE template0/);
+  for (const [why, o] of Object.entries({
+    'it has data': { objects: 3 },
+    'the count failed': { objects: '' },
+    'it is already clean': { copied: '', objects: 0 },
+    'the app has no restricted role': { objects: 0, clean: '' },
+  })) {
+    const r = bootstrap({ exists: 1, copied: 1, ...o });
+    assert.equal(r.code, 0, why);
+    assert.doesNotMatch(r.sql, /DROP DATABASE/, why);
+  }
+  const busy = bootstrap({ exists: 1, copied: 1, objects: 0, dropFails: true });
+  assert.notEqual(busy.code, 0);
+  assert.match(busy.out, /may still be connected/);
+  assert.doesNotMatch(busy.sql, /CREATE DATABASE/);
+});
+
 test('the owner or the superuser is refused as appUser, before any SQL', () => {
   for (const bad of ['vibeqms', 'postgres']) {
     const r = run(`${FAKE}\nEXISTS=1\n( db_bootstrap_app_role vibe-qms vibe_qms vibeqms ${bad} s3cret ) 2>&1`);

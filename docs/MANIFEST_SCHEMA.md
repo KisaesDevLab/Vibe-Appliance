@@ -960,7 +960,10 @@ own records (signed statements, an audit trail) declares a second role:
 ```
 
 The appliance creates `appUser` with permission to connect and nothing else,
-and re-applies that on every enable. The app does the rest:
+and re-applies that on every enable. The database itself starts empty, without
+the extensions and open schemas the ParadeDB image adds to every other app's,
+so an app that also needs an extension creates it in its own migration (only
+one its owner role may create, such as `vector`). The app does the rest:
 
 - Its env template carries both `DATABASE_URL=@DATABASE_URL@` (the owner) and
   `APP_DATABASE_URL=@APP_DATABASE_URL@` (the restricted role).

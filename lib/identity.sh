@@ -226,6 +226,13 @@ _id_probe_body() {
   docker exec vibe-console curl -s --max-time 5 "$1" 2>/dev/null || true
 }
 
+# 0 when something speaks HTTP at host:port $1, whatever the status.
+_id_answers_http() {
+  local code
+  code="$(docker exec vibe-console curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$1/auth/status" 2>/dev/null)" || true
+  [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]
+}
+
 # Runtime detection. A product can gain SSO in a release before the appliance
 # ships the matching manifest: every product embedding @kisaesdevlab/vibe-auth
 # answers GET /auth/status (public, unprefixed — Caddy strips the prefix and so
@@ -1369,6 +1376,12 @@ id_register() {
       _id_sso_detected "$slug" && { _seen=true; break; }
       sleep "${VIBE_IDENTITY_PROBE_SLEEP:-3}"
     done
+    # No answer at all is an app that is not up, not an image without support:
+    # updating it, which the message below advises, would not help.
+    if [[ "$_seen" != true ]] && ! _id_answers_http "$(_id_auth_upstream "$slug")"; then
+      die "${slug} is not running, or not answering yet, so it cannot be registered for single sign-on. Nothing was changed." \
+        "Diagnose: sudo docker ps -a --filter name=${slug} ; sudo docker logs $(_id_breakglass_container "$slug") --tail 50 (and the log of any ${slug} container shown as Exited) ; Fix: enable ${slug} again (sudo vibe enable ${slug}), which registers it once it is up."
+    fi
     [[ "$_seen" == true ]] || die "${slug} declares single sign-on in its manifest but its running image does not answer /auth/status, so it has no Vibe Auth support yet. Nothing was changed." \
       "Diagnose: sudo docker exec vibe-console curl -s -o /dev/null -w '%{http_code}\n' http://$(_id_auth_upstream "$slug")/auth/status ; Fix: update ${slug} from the console's Updates panel (or: sudo vibe update ${slug}), then Register it again."
   fi
