@@ -29,6 +29,7 @@ function restore(database, roles, failOn = 'NEVER') {
 set -uo pipefail
 D="${fwd(dir)}"; APPLIANCE_DIR=/x; POSTGRES_PASSWORD=pw; VIBE_LOG_FILE="$D/log"
 log_warn() { printf 'WARN %s\\n' "$*"; }
+db_fix_search_path() { :; }
 eval "$(sed -n '/^_manifest_field() {/,/^}/p; /^_pg_restore_for_app() {/,/^}/p' "${fwd(path.join(REPO, 'update.sh'))}")"
 docker() {
   local all="$*"

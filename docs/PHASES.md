@@ -2838,6 +2838,16 @@ Append to this list as phases complete. Format:
     held no secret.
   - **Not verified.** No fresh Ubuntu host. Lines logged before the update
     stay in Docker's log for `vibe-caddy` (TROUBLESHOOTING.md, "Logs").
+- **2026-12-26 — A ParadeDB function gets a fixed search path in every database
+  (hardening).** It runs with the superuser's rights and had none.
+  - `db_fix_search_path` (`lib/db-bootstrap.sh`) runs in bootstrap once the core
+    is up, on every enable, and after an update or a database restore, because
+    a restore makes the function again as it is shipped. Search works as before.
+  - `doctor.sh` lists any such function that is left, also one that a later
+    ParadeDB version may add.
+  - **Left.** Vibe Backup and Vibe Standby restore databases by themselves: run
+    bootstrap, or enable an app, after one. `doctor.sh` says when it is needed.
+  - **Not verified.** An Ubuntu host.
 - **2026-12-26 — App databases on the ParadeDB image: Vibe QMS can start, and a
   database rollback works (fix).** The image fills `template1`, which every new
   database is copied from, with extensions, tables and schemas open to all.

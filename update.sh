@@ -49,6 +49,8 @@ VIBE_ENV_SHARED="${VIBE_ENV_SHARED:-${VIBE_ENV_DIR}/shared.env}"
 registry_auth_env
 # shellcheck source=/dev/null
 . "${APPLIANCE_DIR}/lib/health-probe.sh"
+# shellcheck source=/dev/null
+. "${APPLIANCE_DIR}/lib/db-bootstrap.sh"
 log_init
 
 # ---- helpers -----------------------------------------------------------
@@ -658,6 +660,9 @@ cmd_update() {
   _run_app_seed_if_needed "$slug" "$manifest" \
     || log_warn "seed for $slug did not complete; check container logs and re-run manually if login fails" slug="$slug"
 
+  # The app's migrations may have upgraded the extension.
+  db_fix_search_path || log_warn "$_DB_SEARCH_PATH_HINT"
+
   _state_app_set "$slug" status running update_available false image_tag "$default_tag" db_dirty false swap_dirty false
   _state_app_history_append "$slug" "succeeded" "$current_tag" "$default_tag" ""
   log_ok "update succeeded for $slug" tag="$default_tag"
@@ -1262,7 +1267,9 @@ _pg_restore_for_app() {
   fi
   gunzip -c "$backup_path" | docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "$db_name" \
-    >>"$VIBE_LOG_FILE" 2>&1
+    >>"$VIBE_LOG_FILE" 2>&1 || return 1
+  # The dump makes the extension's functions again as they are shipped.
+  db_fix_search_path || log_warn "$_DB_SEARCH_PATH_HINT"
 }
 
 # ---- main --------------------------------------------------------------

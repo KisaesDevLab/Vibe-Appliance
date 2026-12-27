@@ -50,6 +50,17 @@ check "the restore succeeds" quiet _pg_restore_for_app plain plain "$dump" "$T/p
 check "the data is back" [ "$(q plain 'SELECT count(*) FROM t' )" = 1 ]
 check "its role can still change it" as plain pw plain "INSERT INTO t (v) VALUES ('[1,1,1]'); CREATE TABLE later (id int)"
 
+check "after it, no function is left without a search path" [ -z "$(db_loose_functions || echo unknown)" ]
+q plain "ALTER FUNCTION paradedb._save_typmod(text[]) RESET search_path" >/dev/null
+check "one without it is noticed" [ "$(db_loose_functions)" = "plain: paradedb._save_typmod(text[])" ]
+q plain "ALTER FUNCTION paradedb._save_typmod(text[]) SET search_path = pg_catalog" >/dev/null
+db_fix_search_path; check "one that has a path is left alone" [ "$(q plain "SELECT proconfig FROM pg_proc WHERE proname = '_save_typmod'")" = '{search_path=pg_catalog}' ]
+q plain "ALTER FUNCTION paradedb._save_typmod(text[]) RESET search_path" >/dev/null
+check "and is fixed again" quiet db_fix_search_path; check "in every database" [ -z "$(db_loose_functions || echo unknown)" ]
+as plain pw plain "CREATE TABLE words (id int PRIMARY KEY, body text); INSERT INTO words VALUES (1, 'quick brown fox'), (2, 'slow dog');
+  CREATE INDEX ON words USING bm25 (id, (body::pdb.simple('alias=b'))) WITH (key_field='id')"
+check "search with its own word rules still works" [ "$(q plain "SELECT id FROM words WHERE body::pdb.simple('alias=b') ||| 'fox'")" = 1 ]
+
 echo "== an app with a restricted second role (database.appUser)"
 manifest strict '{"name":"strict","user":"strict","appUser":"strict_app"}'
 strict() { quiet db_bootstrap_for_app strict strict strict pw clean && quiet db_bootstrap_app_role strict strict strict strict_app apw; }
