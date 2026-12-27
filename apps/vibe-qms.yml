@@ -1,0 +1,72 @@
+# Vibe QMS on Vibe Appliance. Goes to apps/vibe-qms.yml there.
+#
+# One image, two services. vibe-qms-migrate updates the database as its owner and stops. vibe-qms is
+# the app, and connects as a second role that owns nothing, so it cannot change a signed record.
+#
+# Neither loads shared.env: it has the PostgreSQL superuser's password.
+
+name: vibe
+
+services:
+  vibe-qms-migrate:
+    image: ghcr.io/kisaesdevlab/vibe-qms:${APP_TAG:-latest}
+    container_name: vibe-qms-migrate
+    restart: 'no'
+    init: true
+    command: ['node', 'server/dist/migrate.mjs']
+    env_file:
+      - /opt/vibe/env/vibe-qms.env
+    volumes:
+      # Not used by the migration. The appliance makes a folder it finds on a line like this and
+      # gives it to the image's user, and the volume below needs it to exist.
+      - /opt/vibe/data/apps/vibe-qms/files:/data/files:ro
+    networks:
+      - vibe_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  vibe-qms:
+    image: ghcr.io/kisaesdevlab/vibe-qms:${APP_TAG:-latest}
+    container_name: vibe-qms
+    restart: unless-stopped
+    init: true
+    env_file:
+      # appliance.env has the email settings.
+      - /opt/vibe/env/appliance.env
+      - /opt/vibe/env/vibe-qms.env
+    environment:
+      # The owner's address is in the same env file. The app refuses to start if it can see it.
+      DATABASE_URL: ''
+    volumes:
+      - vibe-qms-files:/data/files
+    networks:
+      - vibe_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      vibe-qms-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:8250/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+
+# Uploaded files. A named volume, so Vibe Backup saves it, whose contents are in the app's data
+# folder, so Vibe Standby copies it (decision A13).
+volumes:
+  vibe-qms-files:
+    name: vibe-qms-files
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/vibe/data/apps/vibe-qms/files
