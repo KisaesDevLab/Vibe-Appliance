@@ -1,6 +1,6 @@
 # .github/workflows/console.yml — console unit tests + image smoke test.
 #
-# Two gates, both required before merge:
+# Three gates, all required before merge:
 #
 #   test   — runs the whole tests/ suite the way console/package.json
 #            does (`node --test ../tests/**/*.test.js`). Needs bash and
@@ -12,6 +12,10 @@
 #            container still crash-looped on MODULE_NOT_FOUND, which
 #            aborted bootstrap on every fresh host. On timeout the job
 #            fails and dumps the container logs.
+#
+#   database — makes, backs up and restores app databases on the Postgres
+#            image the appliance uses, which differs from plain Postgres in
+#            ways that broke an app and every database rollback.
 #
 # The console talks to the docker socket and /opt/vibe lazily (per
 # request), so a bare `docker run` with a scratch VIBE_DIR is enough for
@@ -27,6 +31,8 @@ on:
       - 'tests/**'
       - 'lib/**'
       - 'caddy/**'
+      - 'update.sh'
+      - 'docker-compose.yml'
       - '.github/workflows/console.yml'
   pull_request:
     paths:
@@ -34,6 +40,8 @@ on:
       - 'tests/**'
       - 'lib/**'
       - 'caddy/**'
+      - 'update.sh'
+      - 'docker-compose.yml'
       - '.github/workflows/console.yml'
   workflow_dispatch:
 
@@ -95,3 +103,13 @@ jobs:
       - name: Cleanup
         if: always()
         run: docker rm -f vibe-console-ci || true
+
+  database:
+    name: app databases on the real Postgres image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash tests/enable/app-database.docker.sh
+        env:
+          # A fixed release, so a new one cannot fail an unrelated change.
+          QMS_IMAGE: ghcr.io/kisaesdevlab/vibe-qms:0.2.0

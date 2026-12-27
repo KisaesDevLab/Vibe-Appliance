@@ -1241,13 +1241,16 @@ _pg_restore_for_app() {
     [[ -n "$owner" ]] || owner="$role"
     connect+="${connect:+, }\"${role}\""
   done
-  # Drop and recreate the database, then pipe the gz dump in.
+  # Drop and recreate the database, then pipe the gz dump in. From template0,
+  # as pg_dump expects: template1 already holds the extensions and schemas the
+  # ParadeDB image adds, and the dump creates them itself, so the restore
+  # stopped at "schema already exists" with the old database gone.
   docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
     -c "DROP DATABASE IF EXISTS \"${db_name}\" WITH (FORCE);" >>"$VIBE_LOG_FILE" 2>&1 || return 1
   docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
-    -c "CREATE DATABASE \"${db_name}\"${owner:+ OWNER \"${owner}\"};" >>"$VIBE_LOG_FILE" 2>&1 || return 1
+    -c "CREATE DATABASE \"${db_name}\"${owner:+ OWNER \"${owner}\"} TEMPLATE template0;" >>"$VIBE_LOG_FILE" 2>&1 || return 1
   if [[ -n "$connect" ]]; then
     docker exec -i -e PGPASSWORD="$POSTGRES_PASSWORD" vibe-postgres \
       psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \

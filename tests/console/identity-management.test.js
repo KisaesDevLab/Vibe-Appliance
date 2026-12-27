@@ -224,6 +224,7 @@ test('register refuses a declared app whose running image has no SSO, before wri
   const out = run(`
 _id_require_va() { :; }
 probe_health_200() { return 1; }
+_id_answers_http() { return 0; }
 _id_api() { echo "API CALLED" >> "$VIBE_ENV_DIR/api"; echo '{"version":"1.0.6"}'; }
 ( id_register mail ) 2>&1 || true
 [[ -f "$VIBE_ENV_DIR/api" ]] && echo "API WAS CALLED" || echo "no api call"
@@ -232,6 +233,17 @@ grep -c VIBE_OIDC "$VIBE_ENV_DIR/mail.env" || true`);
   assert.match(out, /Fix: update mail/);
   assert.match(out, /no api call/);
   assert.match(out, /^0$/m, 'no VIBE_OIDC_* written');
+});
+
+test('register says an app that is not up is not up, instead of advising an update', () => {
+  const out = run(`
+_id_require_va() { :; }
+probe_health_200() { return 1; }
+docker() { case "$*" in *http_code*) printf 000; return 7 ;; esac; }
+( id_register mail ) 2>&1 || true`);
+  assert.match(out, /mail is not running, or not answering yet/);
+  assert.match(out, /Fix: enable mail again/);
+  assert.doesNotMatch(out, /does not answer \/auth\/status, so it has no/);
 });
 
 test('register tells the truth about break-glass: verified, or NOT READY with the reason', () => {

@@ -222,13 +222,15 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
   if [[ -n "$db_name" && -n "$db_user" ]]; then
     db_pass="$(_extract_db_password "$env_out")"
     [[ -n "$db_pass" ]] || die "could not extract per-app DB password from $env_out"
-    db_bootstrap_for_app "$slug" "$db_name" "$db_user" "$db_pass" \
+    # An app with a restricted second role gets a database without the
+    # Postgres image's extras: those let every role create things.
+    local app_db_user app_db_pass
+    app_db_user="$(_manifest_field "$manifest" 'data.get("database",{}).get("appUser","")')"
+    db_bootstrap_for_app "$slug" "$db_name" "$db_user" "$db_pass" ${app_db_user:+clean} \
       || { _state_app_set "$slug" status failed error "db bootstrap failed"; \
            die "DB bootstrap failed for $slug. See $VIBE_LOG_FILE."; }
 
     # Optional second role for the running app (manifest database.appUser).
-    local app_db_user app_db_pass
-    app_db_user="$(_manifest_field "$manifest" 'data.get("database",{}).get("appUser","")')"
     if [[ -n "$app_db_user" ]]; then
       app_db_pass="$(_extract_app_db_password "$env_out")"
       [[ -n "$app_db_pass" ]] || die "could not extract the restricted role's DB password from $env_out" \

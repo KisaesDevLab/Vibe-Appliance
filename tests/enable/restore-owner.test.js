@@ -52,7 +52,7 @@ test('the app\'s role owns the restored database, and PUBLIC may not connect', (
   assert.equal(r.code, 0, r.err);
   assert.deepEqual(r.sql, [
     '-c DROP DATABASE IF EXISTS "vibe_x" WITH (FORCE);',
-    '-c CREATE DATABASE "vibe_x" OWNER "vibex";',
+    '-c CREATE DATABASE "vibe_x" OWNER "vibex" TEMPLATE template0;',
     '-c GRANT CONNECT ON DATABASE "vibe_x" TO "vibex"; -c REVOKE CONNECT ON DATABASE "vibe_x" FROM PUBLIC;',
     'LOAD SELECT 1;',
   ]);
@@ -61,14 +61,14 @@ test('the app\'s role owns the restored database, and PUBLIC may not connect', (
 test('a restricted second role (database.appUser) can still connect', () => {
   const r = restore({ name: 'vibe_x', user: 'vibex', appUser: 'vibex_app' }, ['vibex', 'vibex_app']);
   assert.equal(r.code, 0, r.err);
-  assert.match(r.sql[1], /OWNER "vibex";$/);
+  assert.match(r.sql[1], /OWNER "vibex" TEMPLATE template0;$/);
   assert.match(r.sql[2], /TO "vibex", "vibex_app";/);
 });
 
 test('a missing role never stops a restore after the drop: it warns and says what to run', () => {
   const r = restore({ name: 'vibe_x', user: 'vibex' }, []);
   assert.equal(r.code, 0, r.err);
-  assert.equal(r.sql[1], '-c CREATE DATABASE "vibe_x";');
+  assert.equal(r.sql[1], '-c CREATE DATABASE "vibe_x" TEMPLATE template0;');
   assert.match(r.out, /WARN .*enable-app\.sh vibe-x/);
   assert.equal(r.sql.at(-1), 'LOAD SELECT 1;');
 });

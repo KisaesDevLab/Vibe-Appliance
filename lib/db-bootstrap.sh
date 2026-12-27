@@ -9,7 +9,10 @@
 #   That is deliberate — destroying app data must be explicit.
 #
 # Entry points:
-#   db_bootstrap_for_app      SLUG DBNAME DBUSER DBPASSWORD
+#   db_bootstrap_for_app      SLUG DBNAME DBUSER DBPASSWORD [clean]
+#     `clean` (a manifest with database.appUser): the database starts truly
+#     empty. By default Postgres copies template1, which the ParadeDB image
+#     fills with extensions, tables and schemas every role may create in.
 #   db_bootstrap_app_role     SLUG DBNAME DBUSER APPUSER APPPASSWORD
 #     Only for a manifest with database.appUser: a second login role that
 #     owns nothing, for an app whose running server must not be able to
@@ -84,9 +87,36 @@ _pg_wait_ready() {
   return 1
 }
 
-# db_bootstrap_for_app <slug> <db_name> <db_user> <db_password>
+# How many tables, views, sequences and functions in database $1 are not part
+# of an extension. 0 = no app has set it up yet. Prints nothing on failure.
+_pg_app_object_count() {
+  docker exec -i \
+    -e PGPASSWORD="${POSTGRES_PASSWORD:-}" \
+    "$VIBE_PG_CONTAINER" \
+    psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "$1" -tA -c "
+      SELECT count(*) FROM (
+        SELECT 'pg_class'::regclass AS cat, oid, relnamespace AS ns FROM pg_class
+          WHERE relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+        UNION ALL SELECT 'pg_proc'::regclass, oid, pronamespace FROM pg_proc) o
+      JOIN pg_namespace n ON n.oid = o.ns
+      WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d
+          WHERE d.classid = o.cat AND d.objid = o.oid AND d.deptype = 'e');"
+}
+
+# 0 when database $1 holds extensions copied from template1 (plpgsql is in
+# every database).
+_pg_has_copied_extensions() {
+  docker exec -i \
+    -e PGPASSWORD="${POSTGRES_PASSWORD:-}" \
+    "$VIBE_PG_CONTAINER" \
+    psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "$1" -tA \
+         -c "SELECT 1 FROM pg_extension WHERE extname <> 'plpgsql' LIMIT 1;" | grep -q 1
+}
+
+# db_bootstrap_for_app <slug> <db_name> <db_user> <db_password> [clean]
 db_bootstrap_for_app() {
-  local slug="$1" db="$2" user="$3" pass="$4"
+  local slug="$1" db="$2" user="$3" pass="$4" clean="${5:-}"
 
   if [[ -z "$slug" || -z "$db" || -z "$user" || -z "$pass" ]]; then
     die "db_bootstrap_for_app: missing argument (slug=$slug db=$db user=$user)"
@@ -123,9 +153,25 @@ db_bootstrap_for_app() {
   # so check pg_database first.
   local db_exists
   db_exists="$(_pg_query "SELECT 1 FROM pg_database WHERE datname = '$(_pg_escape "$db")';" || true)"
+  # A database made before `clean` existed: its app refused to set it up, so
+  # it holds nothing. Only then is it replaced. No FORCE: a database someone
+  # is connected to stays.
+  if [[ -n "$db_exists" && "$clean" == "clean" ]] && _pg_has_copied_extensions "$db" 2>>"$VIBE_LOG_FILE"; then
+    if [[ "$(_pg_app_object_count "$db" 2>>"$VIBE_LOG_FILE")" == "0" ]]; then
+      log_step "replacing the unused database for $slug with an empty one" db="$db"
+      _pg_exec "DROP DATABASE \"$(_pg_escape "$db")\";" >>"$VIBE_LOG_FILE" 2>&1 \
+        || die "Could not replace the unused database '$db'. Something may still be connected to it." \
+               "Diagnose: sudo tail -20 $VIBE_LOG_FILE. Fix: sudo docker stop $slug, then enable $slug again."
+      db_exists=""
+    else
+      log_warn "database $db holds extensions the Postgres image added, and data, so it was left as it is. If $slug refuses to start, this is the likely reason" db="$db"
+    fi
+  fi
   if [[ -z "$db_exists" ]]; then
     log_step "creating postgres database for $slug" db="$db" owner="$user"
-    _pg_exec "CREATE DATABASE \"$(_pg_escape "$db")\" OWNER \"$(_pg_escape "$user")\";" >>"$VIBE_LOG_FILE" 2>&1 \
+    local template=""
+    [[ "$clean" == "clean" ]] && template=" TEMPLATE template0"
+    _pg_exec "CREATE DATABASE \"$(_pg_escape "$db")\" OWNER \"$(_pg_escape "$user")\"${template};" >>"$VIBE_LOG_FILE" 2>&1 \
       || die "Could not create database '$db'. See $VIBE_LOG_FILE."
   else
     log_info "postgres database already exists" db="$db"
