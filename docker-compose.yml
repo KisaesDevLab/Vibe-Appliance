@@ -365,7 +365,7 @@ services:
     # `depends_on: []` is deliberate: emergency-proxy must come up even
     # if Caddy or any app is broken, and must keep running if they
     # crash. That's the whole point.
-    image: haproxy:2.9-alpine
+    image: haproxy:3.2-alpine
     container_name: vibe-emergency-proxy
     restart: unless-stopped
     ports:

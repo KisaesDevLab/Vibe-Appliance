@@ -75,6 +75,15 @@ test('a broker that does not answer /vibe-auth/health is named', () => {
   assert.deepEqual(out, ['the broker did not answer http://vibe-auth:8080/vibe-auth/health (HTTP 502)']);
 });
 
+test('a healthy broker that lacks only the shared address is told to update, not to re-render', () => {
+  const out = problems(ROUTED, { 'http://vibe-auth:8080/vibe-auth/health': '404' });
+  assert.equal(out.length, 1);
+  assert.match(out[0], /healthy but too old .*Update Vibe Auth/);
+  // Down altogether is still reported as down.
+  assert.deepEqual(problems(ROUTED, { 'http://vibe-auth:8080/vibe-auth/health': '404', 'http://vibe-auth:8080/health': '503' }),
+    ['the broker did not answer http://vibe-auth:8080/vibe-auth/health (HTTP 404)']);
+});
+
 test('Authentik not live is named', () => {
   const out = problems(ROUTED, { 'http://vibe-auth-authentik-server:9000/auth/-/health/live/': '503' });
   assert.deepEqual(out, ['Authentik did not answer http://vibe-auth-authentik-server:9000/auth/-/health/live/ (HTTP 503)']);

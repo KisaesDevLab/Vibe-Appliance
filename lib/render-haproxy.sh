@@ -14,7 +14,7 @@
 # Output:
 #   /opt/vibe/data/emergency-proxy/haproxy.cfg
 #
-# Validation: when haproxy:2.9-alpine is locally available, the rendered
+# Validation: when haproxy:3.2-alpine is locally available, the rendered
 # file is validated via `docker run --rm` before installation. Validation
 # failure aborts the render with the live file untouched.
 #
@@ -30,7 +30,7 @@ VIBE_DIR="${VIBE_DIR:-/opt/vibe}"
 VIBE_HAPROXY_DIR="${VIBE_HAPROXY_DIR:-${VIBE_DIR}/data/emergency-proxy}"
 VIBE_HAPROXY_CFG="${VIBE_HAPROXY_CFG:-${VIBE_HAPROXY_DIR}/haproxy.cfg}"
 VIBE_HAPROXY_503="${VIBE_HAPROXY_503:-${VIBE_HAPROXY_DIR}/503.http}"
-VIBE_HAPROXY_IMAGE="${VIBE_HAPROXY_IMAGE:-haproxy:2.9-alpine}"
+VIBE_HAPROXY_IMAGE="${VIBE_HAPROXY_IMAGE:-haproxy:3.2-alpine}"
 VIBE_HAPROXY_CONTAINER="${VIBE_HAPROXY_CONTAINER:-vibe-emergency-proxy}"
 VIBE_STATE_FILE="${VIBE_STATE_FILE:-${VIBE_DIR}/state.json}"
 
@@ -107,7 +107,7 @@ STUB
   local tmp
   tmp="$(mktemp "${VIBE_HAPROXY_CFG}.XXXXXX")"
   # mktemp defaults to mode 600 (owner-only). The downstream validation
-  # step bind-mounts this file into a one-shot haproxy:2.9-alpine
+  # step bind-mounts this file into a one-shot haproxy:3.2-alpine
   # container that runs as the unprivileged `haproxy` user — which
   # cannot read mode-600 root-owned files. Flipping to 644 (matching
   # the eventual final-file mode) lets validation actually work.
@@ -356,7 +356,7 @@ lines.append("global")
 lines.append("  daemon")
 lines.append("  maxconn 200")
 lines.append("  log stdout format raw local0")
-# /tmp not /var/run: haproxy:2.9-alpine runs as the unprivileged
+# /tmp not /var/run: haproxy:3.2-alpine runs as the unprivileged
 # `haproxy` user (uid 99), which can't write to /var/run (root-owned).
 # /tmp is always writable by all users. The socket is currently only
 # referenced for ad-hoc diagnostics ("docker exec ... socat - /tmp/...");

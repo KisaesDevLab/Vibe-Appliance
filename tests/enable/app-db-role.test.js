@@ -83,6 +83,8 @@ function bootstrap({ exists, copied = '', objects = '', clean = 'clean', dropFai
   return run(`${FAKE}
 docker() {
   printf '%s\\n' "ARGV $*" >>"$D/sql"
+  # Read what is piped in, as psql does: otherwise the writer now and then dies of SIGPIPE.
+  case "$*" in *"-f -"*) cat >>"$D/sql" ;; esac
   case "$*" in
     *"FROM pg_roles"*) echo 1 ;;
     *"FROM pg_database"*) printf '%s' "${exists}" ;;

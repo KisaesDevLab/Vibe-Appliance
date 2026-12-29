@@ -20,6 +20,7 @@ const path        = require('path');
 const crypto      = require('crypto');
 const http        = require('http');
 const { spawn, spawnSync, execFileSync } = require('child_process');
+const { pipeline } = require('stream');
 const Docker      = require('dockerode');
 const Database    = require('better-sqlite3');
 // Landing-page card ordering. Required at the top (not beside its
@@ -93,6 +94,15 @@ const LOG_NAMES = new Set([
 function logNameAllowed(name) {
   if (LOG_NAMES.has(name)) return true;
   return name.endsWith('.1') && LOG_NAMES.has(name.slice(0, -2));
+}
+// The log pages ask for "bootstrap" / "bootstrap.1", not "bootstrap.log":
+// security filters in front of a site commonly refuse any URL naming a .log
+// file, and the admin then sees only a 403 the console never sent. Full file
+// names still work. Returns the file name, or null when not allowlisted.
+function logFileFor(id) {
+  if (logNameAllowed(id)) return id;
+  const name = id.endsWith('.1') ? `${id.slice(0, -2)}.log.1` : `${id}.log`;
+  return logNameAllowed(name) ? name : null;
 }
 
 // Slug pattern: must match manifest.schema.json's slug constraint. Used
@@ -680,36 +690,45 @@ const HOST_IP_REFRESH_INTERVAL_MS = 5 * 60 * 1000;   // 5 min
 const HOST_IP_REFRESH_WARMUP_MS   = 60 * 1000;       // first check 60s after boot
 const HOST_IP_DETECTOR_IMAGE      = 'alpine:latest';
 
-function detectHostLanIp() {
+// Run the docker CLI and collect its output. Always answers: a docker daemon
+// that hangs would otherwise leave the caller waiting for good, and with it
+// every request that needs the answer (/api/v1/apps is one).
+// Resolves { code, stdout, stderr }; code -1 = could not start, or timed out.
+function dockerCapture(args, timeoutMs) {
+  return new Promise((resolve) => {
+    let stdout = ''; let stderr = ''; let timer = null; let settled = false;
+    const done = (r) => { if (settled) return; settled = true; clearTimeout(timer); resolve(r); };
+    const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.on('error', (err) => done({ code: -1, stdout: '', stderr: 'spawn failed: ' + err.message }));
+    child.on('close', (code) => done({ code: code === null ? -1 : code, stdout, stderr }));
+    timer = setTimeout(() => {
+      done({ code: -1, stdout, stderr: `${stderr}\ndocker did not answer within ${Math.round(timeoutMs / 1000)}s. Diagnose on the server: sudo systemctl status docker`.trim() });
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 5000).unref();
+    }, timeoutMs);
+  });
+}
+
+async function detectHostLanIp() {
   // Spawn `docker run --rm --network=host …` via the host's docker CLI
   // (the console image bundles docker-ce-cli — see console/Dockerfile)
   // because dockerode would require streaming stdout off an exec
   // session, which is more bookkeeping for the same answer.
-  return new Promise((resolve) => {
-    const ipCmd =
-      "ip -4 -o route get 1.1.1.1 2>/dev/null " +
-      "| awk '{for(i=1;i<=NF;i++) if($i==\"src\"){print $(i+1); exit}}' " +
-      "|| hostname -I 2>/dev/null | awk '{print $1}'";
-    const child = spawn('docker', [
-      'run', '--rm', '--network=host', HOST_IP_DETECTOR_IMAGE,
-      'sh', '-c', ipCmd,
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    let err = '';
-    child.stdout.on('data', (d) => { out += d.toString(); });
-    child.stderr.on('data', (d) => { err += d.toString(); });
-    child.on('error', (e) => resolve({ ok: false, error: e.message }));
-    child.on('exit', (code) => {
-      if (code !== 0) {
-        return resolve({ ok: false, error: `docker exit ${code}: ${(err || out).trim().slice(0, 200)}` });
-      }
-      const ip = out.trim();
-      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
-        return resolve({ ok: false, error: 'docker output did not contain an IPv4: ' + (out || '(empty)').slice(0, 200) });
-      }
-      resolve({ ok: true, ip });
-    });
-  });
+  const ipCmd =
+    "ip -4 -o route get 1.1.1.1 2>/dev/null " +
+    "| awk '{for(i=1;i<=NF;i++) if($i==\"src\"){print $(i+1); exit}}' " +
+    "|| hostname -I 2>/dev/null | awk '{print $1}'";
+  const r = await dockerCapture(['run', '--rm', '--network=host', HOST_IP_DETECTOR_IMAGE, 'sh', '-c', ipCmd], 60 * 1000);
+  if (r.code !== 0) {
+    return { ok: false, error: `docker exit ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 200)}` };
+  }
+  const ip = r.stdout.trim();
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    return { ok: false, error: 'docker output did not contain an IPv4: ' + (r.stdout || '(empty)').slice(0, 200) };
+  }
+  return { ok: true, ip };
 }
 
 async function refreshHostIp(force = false) {
@@ -1036,9 +1055,27 @@ function verifyHashedPassword(plain, stored) {
 // effect on the next request without restarting the console (which
 // would otherwise log the operator out mid-session).
 let adminPasswordOverride = null;
+function rememberEnvPassword() {
+  db.prepare(`
+    INSERT INTO meta (key, value) VALUES ('admin_password_env', ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).run(hashPassword(ADMIN_PASS_BOOT));
+}
 try {
   const row = db.prepare("SELECT value FROM meta WHERE key = 'admin_password_hash'").get();
   if (row && row.value) adminPasswordOverride = row.value;
+  // Forgotten password: `bootstrap.sh --reset-env` puts a new
+  // CONSOLE_ADMIN_PASSWORD in shared.env. That has to win over the one saved
+  // here, so the row remembers (hashed) which env password it replaced.
+  if (adminPasswordOverride) {
+    const base = db.prepare("SELECT value FROM meta WHERE key = 'admin_password_env'").get();
+    if (!base) rememberEnvPassword(); // changed before this was recorded
+    else if (!verifyHashedPassword(ADMIN_PASS_BOOT, base.value)) {
+      db.prepare("DELETE FROM meta WHERE key IN ('admin_password_hash', 'admin_password_env')").run();
+      adminPasswordOverride = null;
+      log('warn', 'the admin password was reset on the server; the one set in the console no longer applies (see CREDENTIALS.txt)');
+    }
+  }
 } catch (err) {
   log('warn', 'meta lookup for admin override failed', { err: err.message });
 }
@@ -1140,6 +1177,17 @@ function adminChallenge(res) {
 
 const app = express();
 app.disable('x-powered-by');
+// Express 4 ignores the promise an async handler returns: one that throws
+// never answers its request, and keeps the operation lock it holds. Hand the
+// error to Express instead, which ends in the error handler at the bottom.
+for (const method of ['get', 'post', 'put', 'patch', 'delete', 'use']) {
+  const register = app[method].bind(app);
+  app[method] = (first, ...rest) => {
+    const wrap = (h) => (typeof h === 'function' && h.constructor.name === 'AsyncFunction'
+      ? (req, res, next) => h(req, res, next).catch(next) : h);
+    return register(wrap(first), ...rest.map((h) => (Array.isArray(h) ? h.map(wrap) : wrap(h))));
+  };
+}
 // One trusted hop: Caddy. Without this, req.ip is Caddy's container
 // address for every request, so testRateLimit bucketed all clients
 // together — one operator's Save attempts could 429 another's. Caddy
@@ -1210,9 +1258,13 @@ function proxyToInternal(req, res, { upstream, mount, name, container, extraHead
     { host: upHost, port: Number(upPort) || 80, method: req.method, path: req.url, headers },
     (ur) => {
       res.writeHead(ur.statusCode || 502, ur.headers);
-      ur.pipe(res);
+      // pipeline, not pipe: an app that dies halfway must end the visitor's
+      // response too, not leave the page loading for good.
+      pipeline(ur, res, () => {});
     },
   );
+  // The visitor went away: stop the app's work on it as well.
+  res.on('close', () => { if (!res.writableFinished) up.destroy(); });
   up.setTimeout(120000, () => up.destroy(new Error('upstream timeout')));
   up.on('error', (err) => {
     if (!res.headersSent) {
@@ -1225,6 +1277,7 @@ function proxyToInternal(req, res, { upstream, mount, name, container, extraHead
       res.destroy();
     }
   });
+  req.on('error', () => up.destroy());
   req.pipe(up);
 }
 
@@ -3075,10 +3128,11 @@ app.post('/api/v1/admin/cloudflare/discover', requireAdmin, testRateLimit, async
   const verify = await _testFetch('https://api.cloudflare.com/client/v4/user/tokens/verify', {
     headers: cfHeaders,
   });
-  if (verify.error || !verify.ok) {
+  // Only a failed connection. A bad token answers HTTP 400/401 with the reason in the body, handled below.
+  if (verify.error) {
     return res.json({
       ok: false,
-      error: 'Cloudflare API unreachable: ' + (verify.error || `HTTP ${verify.status}`),
+      error: 'Cloudflare API unreachable: ' + verify.error,
     });
   }
   const verifyJson = parseCfJson(verify.body, 'verify token', verify.status);
@@ -3276,11 +3330,11 @@ app.post('/api/v1/admin/cloudflare/rotate-token', requireAdmin, testRateLimit, g
 
   // Verify the new token is valid at all.
   const verify = await _testFetch('https://api.cloudflare.com/client/v4/user/tokens/verify', { headers: cfHeaders });
-  if (verify.error || !verify.ok) {
+  if (verify.error) {
     return res.json({
       ok: false,
       context: 'verify token',
-      error: 'Cloudflare API unreachable while verifying replacement token: ' + (verify.error || `HTTP ${verify.status}`),
+      error: 'Cloudflare API unreachable while verifying replacement token: ' + verify.error,
     });
   }
   const verifyJson = parseCfJson(verify.body, 'verify rotate token', verify.status);
@@ -3642,7 +3696,8 @@ app.post('/api/v1/admin/cloudflare/enable', requireAdmin, testRateLimit, async (
   }
   const { container, info } = found;
   const state = info.State || {};
-  if (state.Running) {
+  // Docker reports a paused container as Running AND Paused.
+  if (state.Running && !state.Paused) {
     return res.json({ ok: true, status: 'already-running' });
   }
 
@@ -3683,7 +3738,7 @@ app.post('/api/v1/admin/cloudflare/enable', requireAdmin, testRateLimit, async (
     for (let attempt = 0; attempt < 50; attempt++) {
       try {
         const info2 = await container.inspect();
-        if (info2.State && info2.State.Running) { running = true; break; }
+        if (info2.State && info2.State.Running && !info2.State.Paused) { running = true; break; }
       } catch (_inspectErr) {
         break;
       }
@@ -3769,10 +3824,10 @@ app.get('/api/v1/admin/cloudflare/status', requireAdmin, async (_req, res) => {
     // each to a different UI state.
     if (!info.State) {
       containerStatus = 'unknown';
+    } else if (info.State.Paused) { // before Running: a paused container reports both
+      containerStatus = 'paused';
     } else if (info.State.Running) {
       containerStatus = 'running';
-    } else if (info.State.Paused) {
-      containerStatus = 'paused';
     } else {
       containerStatus = 'stopped';
     }
@@ -3874,25 +3929,22 @@ const TAILSCALE_SOCK = '/var/run/tailscale/tailscaled.sock';
 // resolved object; never streamed (the operations we run finish in
 // under a minute).
 //
-// Returns: Promise<{ code, stdout, stderr }>. Never throws; spawn
-// errors land as { code: -1, stderr: 'spawn failed: ...' }.
-function runOnHost(shellCommand) {
-  return new Promise((resolve) => {
-    const child = spawn('docker', [
+// Returns: Promise<{ code, stdout, stderr }>. Never throws; spawn errors and
+// timeouts land as code -1. The default time allows for a package install
+// on a slow line; status probes pass a short one.
+function runOnHost(shellCommand, timeoutMs = 15 * 60 * 1000) {
+  // Single quotes: the container's own shell reads this first, and inside
+  // double quotes it would fill in $2, $(…) and backticks before the host
+  // ever saw them.
+  const quoted = "'" + shellCommand.replace(/'/g, "'\\''") + "'";
+  return dockerCapture([
       'run', '--rm',
       '--privileged', '--pid=host', '--network=host',
       'alpine:latest',
       'sh', '-c',
       'apk add --no-cache util-linux >/dev/null 2>&1 && ' +
-      'nsenter --target 1 --mount --uts --ipc --net --pid sh -c ' +
-      JSON.stringify(shellCommand),
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = ''; let stderr = '';
-    child.stdout.on('data', d => { stdout += d.toString(); });
-    child.stderr.on('data', d => { stderr += d.toString(); });
-    child.on('exit', code => resolve({ code, stdout, stderr }));
-    child.on('error', err => resolve({ code: -1, stdout: '', stderr: 'spawn failed: ' + err.message }));
-  });
+      'nsenter --target 1 --mount --uts --ipc --net --pid sh -c ' + quoted,
+    ], timeoutMs);
 }
 
 // 10-second in-memory cache for tailscale daemon state. Used by
@@ -3985,7 +4037,7 @@ async function _cachedAptAvailable() {
     return _aptCache.value;
   }
   const result = await runOnHost(
-    "apt-cache policy tailscale 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true"
+    "apt-cache policy tailscale 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true", 60 * 1000
   );
   _aptCache = { value: result, ts: Date.now() };
   return result;
@@ -4030,20 +4082,15 @@ app.post('/api/v1/admin/tailscale/install', requireAdmin, testRateLimit, async (
 // distinction from runOnHost: this hits the daemon (socket bind);
 // runOnHost runs arbitrary commands in the host's namespaces.
 function tsHost(...args) {
-  return new Promise((resolve) => {
-    const child = spawn('docker', [
+  // Status answers at once or not at all; `up` and `serve` may wait on the network.
+  const timeoutMs = args.includes('status') ? 30 * 1000 : 3 * 60 * 1000;
+  return dockerCapture([
       'run', '--rm', '--network=host',
       '--mount', `type=bind,source=${TAILSCALE_SOCK},target=${TAILSCALE_SOCK}`,
       '--entrypoint=/usr/local/bin/tailscale',
       'tailscale/tailscale',
       ...args,
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = ''; let stderr = '';
-    child.stdout.on('data', d => { stdout += d.toString(); });
-    child.stderr.on('data', d => { stderr += d.toString(); });
-    child.on('exit', code => resolve({ code, stdout, stderr }));
-    child.on('error', err => resolve({ code: -1, stdout: '', stderr: 'spawn failed: ' + err.message }));
-  });
+    ], timeoutMs);
 }
 
 // setStateConfigKey — atomic, lock-serialised update of a single key
@@ -4330,7 +4377,7 @@ app.get('/api/v1/admin/tailscale/status', requireAdmin, async (_req, res) => {
   // (which happens after every panel action) hammers apt for no gain.
   const [probe, verResult, aptResult, serveResult] = await Promise.all([
     tsHost('status', '--json'),
-    runOnHost('tailscale version 2>/dev/null | head -1 || true'),
+    runOnHost('tailscale version 2>/dev/null | head -1 || true', 60 * 1000),
     _cachedAptAvailable(),
     tsHost('serve', 'status', '--json'),
   ]);
@@ -4576,9 +4623,12 @@ app.post('/api/v1/admin/network-mode/switch', requireAdmin, testRateLimit, globa
   // every subsequent compose call (this handler, enable-app.sh,
   // update.sh, bootstrap re-runs). Owner is the console's runtime
   // user; permissions 644.
+  const composeEnvPath = path.join(APPLIANCE_DIR, '.env');
+  let composeEnvBefore = null; // null = there was none
+  try { composeEnvBefore = fs.readFileSync(composeEnvPath, 'utf8'); } catch { /* none yet */ }
   try {
     const bind = mode === 'tailscale' ? '127.0.0.1' : '0.0.0.0';
-    const envPath = path.join(APPLIANCE_DIR, '.env');
+    const envPath = composeEnvPath;
     const envBody = [
       '# Generated by /api/v1/admin/network-mode/switch. Do not hand-edit;',
       '# the next bootstrap or mode change will overwrite.',
@@ -4844,7 +4894,9 @@ app.post('/api/v1/admin/network-mode/switch', requireAdmin, testRateLimit, globa
     }
 
     if (mode === 'domain') {
-      warnings.push(`Apps live at https://${mainHostLabel(state.config)}.${domain}/<app>/ (e.g. /tb, /mybooks). The bare apex (https://${domain}) redirects to that host.`);
+      warnings.push(applianceRoutingMode() === 'subdomain-per-app'
+        ? `Each app lives at its own address, https://<app>.${domain}/ (e.g. tb.${domain}); the app cards show them. The landing page is https://${mainHostLabel(state.config)}.${domain}/.`
+        : `Apps live at https://${mainHostLabel(state.config)}.${domain}/<app>/ (e.g. /tb, /mybooks). The bare apex (https://${domain}) redirects to that host.`);
       warnings.push('On the first request Caddy will spend 10–30s issuing a Let\'s Encrypt cert. Subsequent requests are instant.');
       warnings.push('If port 80 isn\'t reachable from the public internet, cert issuance will fail. Use Cloudflare Tunnel or fix DNS first.');
     }
@@ -4890,6 +4942,10 @@ app.post('/api/v1/admin/network-mode/switch', requireAdmin, testRateLimit, globa
       fs.copyFileSync(caddyBak, caddyRestoreTmp);
       fs.renameSync(caddyRestoreTmp, caddyfile);
     }
+    // The bind address as well. Left on the new mode's, the next compose
+    // call would publish a tailnet-only box on its public address.
+    if (composeEnvBefore === null) fs.rmSync(composeEnvPath, { force: true });
+    else fs.writeFileSync(composeEnvPath, composeEnvBefore, { mode: 0o644 });
   } catch (err) { rollbackErr = 'restore failed: ' + err.message; }
 
   const rollbackReload = await new Promise((resolve) => {
@@ -4937,10 +4993,10 @@ app.post('/api/v1/admin/network/exit-domain-mode', requireAdmin, testRateLimit, 
 // Inline admin-password rotation. Persists a scrypt hash to the meta
 // table and updates the in-memory comparator immediately, so the next
 // request re-prompts for basic auth and the new password is the one
-// that works. Does NOT touch /opt/vibe/env/shared.env — the boot-time
-// password stays as a recovery backstop until the operator re-runs
-// `bootstrap.sh --reset-env` (rotates everything) or hand-edits
-// shared.env. The override wins until then.
+// that works. Does NOT touch /opt/vibe/env/shared.env. The way back in
+// after a forgotten password is to change CONSOLE_ADMIN_PASSWORD there
+// (`bootstrap.sh --reset-env`, which rotates everything, or by hand) and
+// restart the console: a changed env password drops this one at startup.
 app.post('/api/v1/admin/change-admin-password', requireAdmin, testRateLimit, (req, res) => {
   const body = req.body || {};
   const current = typeof body.currentPassword === 'string' ? body.currentPassword : '';
@@ -4966,6 +5022,7 @@ app.post('/api/v1/admin/change-admin-password', requireAdmin, testRateLimit, (re
       INSERT INTO meta (key, value) VALUES ('admin_password_hash', ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `).run(hash);
+    rememberEnvPassword();
   } catch (err) {
     log('error', 'admin password persist failed', { err: err.message });
     return res.status(500).json({ ok: false, error: 'could not persist new password' });
@@ -7363,12 +7420,14 @@ app.get('/api/v1/first-login', requireAdmin, async (_req, res) => {
   // account) had a card pointing at a password this panel never showed.
   const vibeAuthEnv = parseEnvFile(path.join(ENV_DIR, 'vibe-auth.env'));
   const { breakglassFor } = require('./lib/breakglass-creds');
+  // Same live Tailscale state the app cards use, so the addresses agree.
+  const live = await _liveTailscaleState();
   const items = Object.values(MANIFESTS)
     .filter(m => m.firstLogin)
     .map(m => {
       const s = stateApps[m.slug] || {};
       const fl = m.firstLogin;
-      const baseUrl = appPublicUrl(m, state.config || {});
+      const baseUrl = appPublicUrl(m, state.config || {}, live);
       let appUrl = baseUrl;
       if (appUrl.startsWith('http') && fl.url) {
         appUrl = appUrl.replace(/\/$/, '') + fl.url;
@@ -7704,8 +7763,8 @@ function globalOp(action) {
   };
 }
 
-// A throw inside an async route handler that already acquired a lock is
-// outside Express's error pipeline; without this, Node >= 15 crashes the
+// Route handlers' rejections go to Express (see `const app`). For everything
+// else that rejects unhandled: without this, Node >= 15 crashes the
 // whole console (killing every in-flight lifecycle child) on the first
 // unhandled rejection. Log and keep serving — a lock orphaned by such a
 // throw clears via globalLockHeld()'s 45-minute self-expiry, which the
@@ -7905,7 +7964,8 @@ function appPathPrefix(manifest) {
 function applianceRoutingMode() {
   try {
     const env = parseEnvFile(path.join(ENV_DIR, 'appliance.env'));
-    return (env.DOMAIN_ROUTING_MODE || '').trim() === 'subdomain-per-app'
+    // Quotes are stripped, as vibe_hosts.py and the Caddy renderer do.
+    return (env.DOMAIN_ROUTING_MODE || '').replace(/[\s"']/g, '') === 'subdomain-per-app'
       ? 'subdomain-per-app'
       : 'single-host';
   } catch (_e) {
@@ -8472,8 +8532,8 @@ app.get('/api/v1/logs', requireAdmin, (_req, res) => {
 });
 
 app.get('/api/v1/logs/:name', requireAdmin, (req, res) => {
-  const name = req.params.name;
-  if (!logNameAllowed(name)) {
+  const name = logFileFor(req.params.name);
+  if (!name) {
     return res.status(404).type('text/plain').send('Unknown log\n');
   }
   const full = path.join(LOGS_DIR, name);
@@ -8593,6 +8653,20 @@ function shutdown(signal) {
     setTimeout(() => process.exit(1), 5000).unref();
   };
 }
+
+// Last: whatever a route threw. The answer also ends the response, which
+// releases the operation lock the route held.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) log('error', 'request failed', { method: req.method, path: req.path, err: err.message });
+  return res.status(status).json({
+    ok: false,
+    error: status === 500
+      ? `The console hit an unexpected error: ${err.message}. Try again; if it repeats, run on the server: sudo docker logs vibe-console --tail 50`
+      : err.message,
+  });
+});
 
 const server = http.createServer(app);
 server.listen(PORT, '0.0.0.0', () => {

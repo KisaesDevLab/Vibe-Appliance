@@ -3548,7 +3548,8 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
         // under the tunnel FQDN — list them that way so the paused
         // screen agrees with the UP screen.
         const pausedDom = wiz.domain || '<your-domain>';
-        const targets = wiz.enabledApps.map(a => a.rootServedOnly
+        const pausedPerApp = !!(wiz.hosts && wiz.hosts.routingMode === 'subdomain-per-app');
+        const targets = wiz.enabledApps.map(a => a.rootServedOnly || pausedPerApp
           ? (a.effectiveSubdomain || a.subdomain) + '.' + pausedDom
           : '/' + pathPrefix(a) + '/').join(', ');
         section.appendChild(el('p', { class: 'help', style: 'margin-top:0.2rem;color:var(--text-muted);' }, [
@@ -5467,9 +5468,10 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
     // values), keep them — only filter against the active tab's fields.
     // Apps tab: pull from perApp schema for the active slug, not the
     // appliance map (which is empty for 'Apps').
-    let activeFields;
+    let activeFields, activeScope = 'appliance';
     if (state.activeTab === 'Apps' && state.activeAppSlug) {
       const slugMap = (state.schema.perApp || {})[state.activeAppSlug] || {};
+      activeScope = 'per-app:' + state.activeAppSlug;
       activeFields = new Set(Object.values(slugMap).flat().map(f => f.key));
     } else {
       activeFields = new Set(
@@ -5479,7 +5481,9 @@ const SETTINGS_JS_VERSION = '2026-09-19-wizard-refusal-detail';
 
     const changes = [];
     for (const [, d] of state.dirty) {
-      if (activeFields.has(d.key) && !visibleKeys.has(d.key)) continue;
+      // Scope as well as key: Email's SMTP_HOST and an app's own SMTP_HOST
+      // are two fields, and hiding one must not drop an edit to the other.
+      if (d.scope === activeScope && activeFields.has(d.key) && !visibleKeys.has(d.key)) continue;
       changes.push({
         scope:    d.scope,
         key:      d.key,

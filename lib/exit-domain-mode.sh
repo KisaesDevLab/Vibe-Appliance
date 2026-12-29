@@ -97,8 +97,12 @@ import json, os, sys
 p = sys.argv[1]
 try:
   s = json.load(open(p))
-except Exception:
+except FileNotFoundError:
   s = {}
+except ValueError as e:
+  # Same rule as lib/state.sh: an empty default here would forget every app.
+  print("state.json is MALFORMED (%s) - refusing to replace it. Back it up and fix the JSON (sudo python3 -m json.tool %s), or restore a known-good copy, then re-run." % (e, p), file=sys.stderr)
+  sys.exit(1)
 cfg = s.get("config") or {}
 cfg["mode"] = "lan"
 cfg.pop("domain", None)

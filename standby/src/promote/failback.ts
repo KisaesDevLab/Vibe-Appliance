@@ -189,9 +189,11 @@ export async function cancelSwitchover(d: SwitchoverDeps, actor: string, opts: {
   // Withdrawing the announcement is best effort when forced: the standby
   // may be the thing that is down.
   if (opts.force) await d.announce(null).catch(() => {}); else await d.announce(null);
+  // Before the apps start, not after: starting them can take minutes, and the
+  // standby reads this to decide that it may take over without a warning.
+  d.store.unset("switchover");
   await d.appliance.startApps();
   await d.appliance.startTunnel().catch(() => {});
-  d.store.unset("switchover");
   d.store.unset("operation");
   d.store.audit("switchover-cancel", actor, true, { forced: !!opts.force });
 }

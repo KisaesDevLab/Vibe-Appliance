@@ -40,6 +40,8 @@ set -euo pipefail
 
 APPLIANCE_DIR="${APPLIANCE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 COMPOSE_FILE="${APPLIANCE_DIR}/docker-compose.yml"
+# The apps are not orphans; do not advise deleting them (see lib/log.sh).
+export COMPOSE_IGNORE_ORPHANS=1
 
 # --- Pre-flight -------------------------------------------------------
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then

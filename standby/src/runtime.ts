@@ -81,6 +81,7 @@ export class Runtime {
   #bootHoldBusy = false;
   /** Aborted when a promote starts during a drill. */
   #drillAbort: AbortController | null = null;
+  #syncAbort: AbortController | null = null;
   /** A hands-on drill this process opened (and so keeps the time limit of). */
   #handsOnOwned = false;
   /** Result of the last promote attempt, for the wizard to show. */
@@ -388,7 +389,8 @@ export class Runtime {
   busy(): string | null { return this.#busy; }
   async #exclusive<T>(what: string, fn: () => Promise<T>): Promise<T> {
     if (this.#busy) throw new Error(`A ${this.#busy} is already running on this box.`);
-    if (this.#interrupting || activePromote(this.store)) throw new Error("A promote is in progress on this box.");
+    // promoteRunning covers the time between stopping what ran and the promote's own record.
+    if (this.#interrupting || this.promoteRunning || activePromote(this.store)) throw new Error("A promote is in progress on this box.");
     this.#busy = what;
     try { return await fn(); } finally { this.#busy = null; }
   }
@@ -414,7 +416,12 @@ export class Runtime {
 
   async syncNow(): Promise<SyncOutcome> {
     if (this.store.role !== "standby") return { status: "skipped", reason: `this box is "${this.store.role}", not a standby` };
-    return this.#exclusive("sync", async () => runSync(await this.#syncDeps()));
+    return this.#exclusive("sync", async () => {
+      const abort = new AbortController();
+      this.#syncAbort = abort;
+      try { return await runSync({ ...(await this.#syncDeps()), signal: abort.signal }); }
+      finally { this.#syncAbort = null; }
+    });
   }
 
   // ---- practice drill (standby) ----------------------------------------------------
@@ -528,6 +535,8 @@ export class Runtime {
         await this.appliance.cancelDrill().catch(() => { /* place clears any drill itself */ });
         this.#drillAbort?.abort("a promote started");
       }
+      // An image download or a checksum is no child process: it is aborted, the rest is killed.
+      this.#syncAbort?.abort(new Error("stopped because a promote started"));
       try {
         for (let i = 0; this.#busy && i < 600; i++) { killRunning(); await new Promise((r) => setTimeout(r, 200)); }
       } finally { this.#interrupting = false; }
@@ -543,7 +552,11 @@ export class Runtime {
     const runId = activePromote(this.store) ?? this.store.get<string>("lastPromoteRunId");
     return { inProgress: !!activePromote(this.store), running: this.promoteRunning, steps: runId ? this.store.wizardSteps("promote", runId) : [], result: this.promoteResult };
   }
-  async promoteCancel(actor: string): Promise<void> { await cancelPromote({ store: this.store, appliance: this.appliance, returnLease: () => this.#returnLease() }, actor); }
+  async promoteCancel(actor: string): Promise<void> {
+    // Cancelling under a running promote would clear its record while it goes on and goes live.
+    if (this.promoteRunning) throw new Error("The promote is running right now, so it cannot be cancelled. If it stops at a step, you can cancel it then.");
+    await cancelPromote({ store: this.store, appliance: this.appliance, returnLease: () => this.#returnLease() }, actor);
+  }
   /** The admin has read the Done screen. */
   promoteDismiss(): void { if (!this.promoteRunning) this.promoteResult = null; }
 

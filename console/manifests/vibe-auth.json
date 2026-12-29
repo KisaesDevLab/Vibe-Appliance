@@ -167,7 +167,7 @@
   "firstLogin": {
     "type": "setup-wizard",
     "username": "(chosen in the wizard)",
-    "url": "/vibe-auth/setup",
+    "url": "/setup",
     "note": "First visit runs a setup wizard gated by a one-time token. The console's Identity panel shows the link and token (also printed to the broker log: docker logs vibe-auth). The wizard creates the firm's first identity administrator; no default password exists (D13)."
   },
   "health": "/health",

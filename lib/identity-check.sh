@@ -79,6 +79,10 @@ PYEOF
   code="$(probe_http_code "http://${broker}${IDENTITY_BROKER_HEALTH}")"
   if [[ -z "$code" ]]; then
     echo "could not probe the broker: vibe-console is not running"
+  elif [[ "$code" == "404" && "$(probe_http_code "http://${broker}/health")" == "200" ]]; then
+    # Up, but served at the root of its own subdomain by a broker that only
+    # knows the address it is mounted at. Re-rendering Caddy cannot help.
+    echo "the broker is healthy but too old to answer ${IDENTITY_BROKER_HEALTH} on its own subdomain. Sign-in is not affected; installing Vibe Sentinel needs it. Update Vibe Auth, then run doctor again"
   elif [[ "$code" != "200" ]]; then
     echo "the broker did not answer http://${broker}${IDENTITY_BROKER_HEALTH} (HTTP ${code})"
   fi

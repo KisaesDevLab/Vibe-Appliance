@@ -75,6 +75,7 @@ export function computeStatus(store: Store, config: Pick<Config, "staleAfterHour
   const since = lastCapture ? Date.parse(lastCapture.at) : Date.parse(pairing.pairedAt);
   if (now.getTime() - since > staleMs) return out("stale", `No nightly copy has been taken in over ${config.staleAfterHours} hours.`);
   if (pairing.mode === "bucket") return out("healthy", "Nightly copies are being sent. In bucket mode the standby's own health is shown only on the standby.");
+  if (!report && now.getTime() - Date.parse(pairing.pairedAt) <= staleMs) return out("healthy", "Paired. Waiting for the standby's first report.");
   if (!report || now.getTime() - Date.parse(report.at) > staleMs) return out("stale", `The standby has not reported in over ${config.staleAfterHours} hours.`);
   if (report.health === "failed") return out("failed", "The standby reported a failed sync.");
   if (report.health !== "healthy") return out("degraded", `The standby reports: ${report.health}.`);

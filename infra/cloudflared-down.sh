@@ -121,12 +121,12 @@ cf_api() {
   # with no diagnosis — teardown must always reach step 5/6 so the
   # local state gets cleaned up even when Cloudflare is unreachable
   # (see _cf_side_skipped above for how a failed lookup gets there).
+  # The token goes in on stdin: arguments are visible to every user in `ps`.
   # Bounded, like cloudflared-up.sh: a stalled connection must not hang
   # teardown (and the console's lock) forever.
   curl -sS -X "$method" --connect-timeout 10 --max-time 60 \
-    -H "Authorization: Bearer $CF_TUNNEL_API_TOKEN" \
-    -H "Content-Type: application/json" \
-    "$CF_API$path" || true
+    -H @- -H "Content-Type: application/json" \
+    "$CF_API$path" <<<"Authorization: Bearer $CF_TUNNEL_API_TOKEN" || true
 }
 
 # --- 1. Stop the container ---------------------------------------------
@@ -237,7 +237,32 @@ if (( CF_SIDE_SKIPPED == 1 )); then
 elif [[ -z "$TUNNEL_ID" ]]; then
   log_info "no tunnel named '$CF_TUNNEL_NAME' found at Cloudflare; nothing to delete on that side"
 else
-  log_info "tunnel found" id="$TUNNEL_ID"
+  # A name proves nothing (Cloudflare allows duplicates, and two appliances
+  # can share an account). The same check cloudflared-up.sh makes before it
+  # adopts a tunnel by name, here before one is deleted.
+  _own_hosts="$(python3 "$APPLIANCE_DIR/lib/vibe_hosts.py" --state "$VIBE_STATE_FILE" --env-dir "$VIBE_ENV_DIR" list tunnel 2>/dev/null || true)"
+  _named_cfg="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations")"
+  # shellcheck disable=SC2086  # a newline list of hostnames
+  if ! _foreign="$(printf '%s' "$_named_cfg" | "${CF_GUARD[@]}" foreign-hosts $_own_hosts 2>/dev/null)"; then
+    _foreign="(its hostnames could not be read)"
+  fi
+  if [[ -n "$_foreign" ]]; then
+    _named_id="$TUNNEL_ID"
+    TUNNEL_ID=""
+    _cf_side_skipped "a tunnel named '$CF_TUNNEL_NAME' exists at Cloudflare, but this box has no record that it is its own, and it may belong to another appliance. It was NOT deleted, and neither were its DNS records. The host side is cleaned up below.
+
+  Tunnel id:             $_named_id
+  Its hostnames:         $_foreign
+  This box's hostnames:  $(printf '%s' "$_own_hosts" | paste -sd, -)
+
+  Common causes: this box's tunnel was already deleted by an earlier Tear down; two appliances share the Cloudflare account.
+  Diagnose: https://one.dash.cloudflare.com/${CF_ACCOUNT_ID}/networks/tunnels
+  Fix: if it belongs to another appliance, nothing more is needed here:
+       sudo bash $APPLIANCE_DIR/infra/cloudflared-down.sh --local-only
+       If it IS this box's, delete it and its CNAMEs in the dashboard."
+  else
+    log_info "tunnel found" id="$TUNNEL_ID"
+  fi
 fi
 fi  # by-name fallback (no recorded tunnel id)
 

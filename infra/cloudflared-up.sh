@@ -412,13 +412,12 @@ cf_api() {
   # (pausing every app action) for as long as the script is alive. A
   # timeout returns an empty body, which every caller already reports.
   local args=( -sS -X "$method" --connect-timeout 10 --max-time 60
-    -H "Authorization: Bearer $CF_TUNNEL_API_TOKEN"
-    -H "Content-Type: application/json" )
+    -H @- -H "Content-Type: application/json" )   # token on stdin: arguments show in `ps`
   if [[ -n "$body" ]]; then args+=( --data "$body" ); fi
   # `|| true` so a transport failure (DNS, TLS, connection refused)
   # returns an empty body for the caller's cf_check_success to report,
   # rather than aborting the script under `set -e` with no diagnosis.
-  curl "${args[@]}" "$CF_API$path" || true
+  curl "${args[@]}" "$CF_API$path" <<<"Authorization: Bearer $CF_TUNNEL_API_TOKEN" || true
 }
 
 # Returns 0 if the response's success=true, 1 otherwise. Logs the
@@ -1225,16 +1224,20 @@ done <<< "$stale_pairs"
 
 log_step "fetching connector token"
 token_resp="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/token")"
-TUNNEL_TOKEN="$(python3 -c "
+# On stdin, and only Cloudflare's error texts are ever printed: the response
+# holds the connector token.
+TUNNEL_TOKEN="$(printf '%s' "$token_resp" | python3 -c "
 import json, sys
 try:
-    d = json.loads(sys.argv[1])
-except Exception as e:
-    print(f'[cloudflared-up] JSON parse failed for connector-token response: {e}; body excerpt: {sys.argv[1][:200]!r}', file=sys.stderr)
+    d = json.load(sys.stdin)
+except Exception:
+    print('[cloudflared-up] the connector-token response is not JSON', file=sys.stderr)
     sys.exit(1)
-print(d.get('result', '') if d.get('success') else '')
-" "$token_resp" || true)"
-[[ -n "$TUNNEL_TOKEN" ]] || die "could not fetch connector token; raw response: $token_resp"
+for e in d.get('errors') or []:
+    print('[cloudflared-up] Cloudflare: %s %s' % (e.get('code'), e.get('message')), file=sys.stderr)
+print((d.get('result') or '') if d.get('success') else '')
+" || true)"
+[[ -n "$TUNNEL_TOKEN" ]] || die "could not fetch the connector token from Cloudflare (its answer is above). Common causes: a transient API failure; the token lost Account.Cloudflare Tunnel:Edit. Fix: re-run in a minute: sudo bash $APPLIANCE_DIR/infra/cloudflared-up.sh (idempotent)"
 
 # Atomic update of shared.env: filter out any prior TUNNEL_TOKEN line,
 # append the new one, rename into place mode 600.

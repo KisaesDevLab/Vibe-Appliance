@@ -96,7 +96,7 @@ export interface Repository {
    * old content stay intact.
    */
   restore(snapshotId: string, targetDir: string, opts?: RestoreOptions): Promise<void>;
-  /** Drop every snapshot not listed, and reclaim its space. */
+  /** Drop every snapshot older than the newest listed one, except those listed, and reclaim its space. Never drops a newer one. */
   prune(keepIds: string[]): Promise<void>;
   /** Structural integrity check of the repository. */
   check(): Promise<void>;

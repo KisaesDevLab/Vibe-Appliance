@@ -141,6 +141,38 @@ test('place is restartable: interrupted before bootstrap, a second run converges
   assert.equal(JSON.parse(b.read('state.json')).config.host_ip, '10.0.0.52');
 });
 
+test('place: Continue after a failed bootstrap never puts the old copy over work entered since', () => {
+  // The hint after a failed bootstrap says to run bootstrap by hand. That
+  // brings the apps up, and staff work in them before anyone presses Continue.
+  const b = box();
+  b.ready();
+  const boot = path.join(b.root, 'appliance/bootstrap.sh');
+  fs.writeFileSync(boot, '#!/usr/bin/env bash\nexit 1\n', { mode: 0o755 });
+  assert.notEqual(b.run('place').status, 0);
+  const uploads = path.join(b.vibe, 'data/apps/vibe-tb/uploads');
+  fs.writeFileSync(path.join(uploads, 'new-upload.pdf'), 'entered after going live');
+  fs.writeFileSync(boot, '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  const again = b.run('place');
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(fs.readFileSync(path.join(uploads, 'new-upload.pdf'), 'utf8'), 'entered after going live');
+  assert.equal(b.read('data/apps/vibe-tb/uploads/doc.pdf'), 'client document');
+  assert.ok(!fs.existsSync(path.join(b.vibe, 'standby/place.placed')), 'the marker does not outlive the promote');
+});
+
+test('place: a practice drill that cannot be cleared away does not stop a promote', () => {
+  const b = box();
+  b.ready();
+  const d = path.join(b.root, 'bin/docker');
+  const stub = fs.readFileSync(d, 'utf8');
+  const stuck = stub.replace('[[ "$*" == *project=vibe-drill* ]] && exit 0', '[[ "$*" == *project=vibe-drill* ]] && { echo stuckdrill; exit 0; }');
+  assert.notEqual(stuck, stub);
+  fs.writeFileSync(d, stuck, { mode: 0o755 });
+  const r = b.run('place');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(b.calls('bootstrap.calls').length, 1);
+  assert.match(r.stdout + r.stderr, /drill could not be fully cleared away/);
+});
+
 test('mode-on marks the box and stops apps, Redis and the tunnel, never core services', () => {
   const b = box();
   const st0 = JSON.parse(b.read('state.json')); st0.config.standby_mode = false;

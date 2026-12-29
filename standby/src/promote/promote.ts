@@ -58,10 +58,11 @@ export async function promoteChecks(d: Pick<PromoteDeps, "store" | "link" | "now
   const now = (d.now ?? (() => new Date()))();
   const copy = d.store.get<VerifiedCopy>("verifiedCopy");
   const run = d.store.recentSyncRuns(1)[0];
-  const primary = await d.link.primarySighting();
   // Bucket mode: "no heartbeat found" and "could not look" must not read the
-  // same. The lease listing says which it is.
-  const bucketUnreachable = d.link.mode === "bucket" && (await d.link.readLeases()).unreachable.includes("bucket");
+  // same. A heartbeat or a lease listing that cannot be read is the second.
+  let heartbeatUnread = false;
+  const primary = await d.link.primarySighting().catch(() => { heartbeatUnread = true; return null; });
+  const bucketUnreachable = d.link.mode === "bucket" && (heartbeatUnread || (await d.link.readLeases()).unreachable.includes("bucket"));
   const announced = d.store.get<{ snapshotId: string }>("switchoverAnnounced");
   const primaryAlive = !!primary && now.getTime() - Date.parse(primary.at) < PRIMARY_ALIVE_MS;
   // A fresh answer from the primary beats what this box remembered: it may have cancelled.
@@ -139,6 +140,7 @@ export function activePromote(store: Store): string | undefined { return store.g
 export async function runPromote(d: PromoteDeps, opts: { confirm?: string; actor: string }): Promise<PromoteResult> {
   const now = d.now ?? (() => new Date());
   let runId = activePromote(d.store);
+  const fresh = !runId;
   if (!runId) {
     if (opts.confirm !== CONFIRM_PHRASE) throw new Error(`Type ${CONFIRM_PHRASE} to confirm.`);
     const checks = await promoteChecks(d);
@@ -150,7 +152,13 @@ export async function runPromote(d: PromoteDeps, opts: { confirm?: string; actor
     d.store.audit("promote-start", opts.actor, true, { dataAt: checks.dataAt, primarySeen: checks.primary?.at ?? null, planned: checks.plannedSwitchover });
   }
   const done = new Map(d.store.wizardSteps(WIZARD, runId).filter((s) => s.status === "done").map((s) => [s.step, s.detail]));
-  const copy = d.store.get<VerifiedCopy>("verifiedCopy");
+  if (!done.has("lease") && !fresh) {
+    // Continuing hours later: until the lease has moved here nothing tells
+    // the primary it was replaced, so it may have come back and be serving.
+    const checks = await promoteChecks(d);
+    if (checks.blocked) throw new Error(`${checks.messages[0] ?? "Promote is not possible right now."} You can cancel this promote; nothing has gone live on this box.`);
+  }
+  let copy = d.store.get<VerifiedCopy>("verifiedCopy");
   let link = d.link;
   const result: PromoteResult = { ok: false, unhealthyApps: [], leaseWrittenTo: [], dataAt: copy?.createdAt ?? null };
 
@@ -169,6 +177,9 @@ export async function runPromote(d: PromoteDeps, opts: { confirm?: string; actor
 
   try {
     await step("recover", async () => { await d.recoverSync(); return {}; });
+    // Recovery can finish an interrupted sync, which puts a newer copy in place.
+    copy = d.store.get<VerifiedCopy>("verifiedCopy");
+    result.dataAt = copy?.createdAt ?? null;
 
     // The lease moves first: from here every other box can learn that this one was promoted.
     result.leaseWrittenTo = (await step("lease", async () => {

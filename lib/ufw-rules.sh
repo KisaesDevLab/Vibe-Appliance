@@ -418,6 +418,25 @@ _ufw_drop_deny() {
   fi
 }
 
+# remove_ufw_rules — the reverse of apply_ufw_rules, for uninstall.sh --full.
+# UFW stays on and the SSH, 80 and 443 rules stay: they are the operator's.
+remove_ufw_rules() {
+  command -v ufw >/dev/null 2>&1 || return 0
+  local net port
+  for port in "$_EMERGENCY_PORT_RANGE" "$_STANDBY_PEER_PORT" 9090; do
+    for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10; do
+      ufw --force delete allow from "$net" to any port "$port" proto tcp >/dev/null 2>&1 || true
+    done
+  done
+  _ufw_drop_deny "$_EMERGENCY_PORT_RANGE" "tcp"
+  _ufw_drop_deny "$_STANDBY_PEER_PORT" "tcp"
+  ufw --force delete allow in on tailscale0 >/dev/null 2>&1 || true
+  if [[ -w "$_UFW_AFTER_RULES" ]] && grep -qF "$_VIBE_BLOCK_BEGIN" "$_UFW_AFTER_RULES"; then
+    sed -i "\|^${_VIBE_BLOCK_BEGIN}\$|,\|^${_VIBE_BLOCK_END}\$|d" "$_UFW_AFTER_RULES" || return 1
+    ufw reload >/dev/null 2>&1 || true
+  fi
+}
+
 # Standalone invocation: source siblings, then apply.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   set -euo pipefail
@@ -430,8 +449,9 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   . "${APPLIANCE_DIR}/lib/state.sh"
   case "${1:-}" in
     --enable) VIBE_UFW_ENABLE="force" ;;
+    --remove) remove_ufw_rules; exit $? ;;
     "") ;;
-    *) echo "usage: sudo bash $0 [--enable]   (--enable: allow SSH, then turn UFW on, then apply the rules)" >&2; exit 2 ;;
+    *) echo "usage: sudo bash $0 [--enable | --remove]   (--enable: allow SSH, then turn UFW on, then apply the rules; --remove: take the appliance's rules out, UFW stays on)" >&2; exit 2 ;;
   esac
   log_init
   log_set_phase "ufw"

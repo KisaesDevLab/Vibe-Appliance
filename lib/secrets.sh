@@ -59,6 +59,14 @@ _existing_value() {
 #
 # {{PLACEHOLDER}} lines always preserve existing values (with --reset-env
 # regenerating). That logic is unchanged from before.
+# Values bound to data that already exists: the database, encrypted app data,
+# Duplicati's settings and every backup archive. --reset-env carries them over.
+_SECRETS_DATA_BOUND=" POSTGRES_PASSWORD ENCRYPTION_KEY SETTINGS_ENCRYPTION_KEY DUPLICATI_PASSPHRASE "
+# Keys other scripts put into shared.env. They are not in its template, and a
+# re-render must not drop them: without TUNNEL_TOKEN a re-run or a promote has
+# no public access. (STANDBY_CONTROL_TOKEN is moved out on purpose.)
+_SECRETS_SHARED_KEEP=" TUNNEL_TOKEN CLOUDFLARE_API_TOKEN "
+
 _secrets_render_to() {
   local tmpl="$1"
   local out="$2"
@@ -71,62 +79,75 @@ _secrets_render_to() {
 
   # If reset requested and an existing file is there, archive it so the
   # operator can compare/recover. Never silently overwrite a file with
-  # secrets in it.
+  # secrets in it. The live file stays until the new one replaces it: a run
+  # interrupted in between must not leave the box without one, because the
+  # next run would then invent new database and encryption keys.
   if [[ "$reset" == "true" && -f "$out" ]]; then
     local backup="${out}.bak.$(date -u +%Y%m%d%H%M%S)"
-    cp -p "$out" "$backup"
-    chmod 600 "$backup"
+    if ! cp -p "$out" "$backup" || ! chmod 600 "$backup"; then
+      log_error "could not archive $out; nothing was changed. Diagnose: df -h $VIBE_ENV_DIR"
+      return 1
+    fi
     log_warn "archived previous $(basename "$out") to $backup"
-    rm -f "$out"
   fi
 
   local tmp
-  tmp="$(mktemp "${out}.XXXXXX")"
+  tmp="$(mktemp "${out}.XXXXXX")" || { log_error "could not create a file in $VIBE_ENV_DIR. Diagnose: df -h $VIBE_ENV_DIR"; return 1; }
   chmod 600 "$tmp"
 
+  # Collected here and written once below, so that a write that fails (a full
+  # disk) is noticed. The caller tests this function with `if`, which turns
+  # errexit off inside it.
+  local rendered=""
   local generated=0 reused=0
   local line key val placeholder existing
   while IFS= read -r line || [[ -n "$line" ]]; do
-    # Comments and blanks pass through.
-    if [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]]; then
-      printf '%s\n' "$line" >>"$tmp"
-      continue
-    fi
-
-    # Lines without '=' pass through.
-    if [[ "$line" != *=* ]]; then
-      printf '%s\n' "$line" >>"$tmp"
+    # Comments, blanks and lines without '=' pass through.
+    if [[ -z "$line" || "$line" =~ ^[[:space:]]*# || "$line" != *=* ]]; then
+      rendered+="${line}"$'\n'
       continue
     fi
 
     key="${line%%=*}"
     val="${line#*=}"
+    existing=""
+    if [[ "$reset" != "true" || "$_SECRETS_DATA_BOUND" == *" $key "* ]]; then
+      existing="$(_existing_value "$key" "$out")"
+    fi
 
     # Detect a {{PLACEHOLDER}} on the value side.
     if [[ "$val" =~ ^\{\{([A-Z0-9_]+)\}\}$ ]]; then
-      placeholder="${BASH_REMATCH[1]}"
-      existing="$(_existing_value "$key" "$out")"
       if [[ -n "$existing" ]]; then
-        printf '%s=%s\n' "$key" "$existing" >>"$tmp"
+        rendered+="${key}=${existing}"$'\n'
         ((reused++)) || true
       else
-        printf '%s=%s\n' "$key" "$(_gen_hex32)" >>"$tmp"
+        placeholder="$(_gen_hex32)" || placeholder=""
+        if [[ -z "$placeholder" ]]; then
+          rm -f "$tmp"
+          log_error "could not generate a value for $key; $out is unchanged. Diagnose: openssl rand -hex 32"
+          return 1
+        fi
+        rendered+="${key}=${placeholder}"$'\n'
         ((generated++)) || true
       fi
-    else
+    elif [[ "$preserve_static" == "true" && -n "$existing" ]]; then
       # Static line — preserve operator-set value when the file role
       # asks for it (appliance.env), otherwise emit template verbatim.
-      if [[ "$preserve_static" == "true" ]]; then
-        existing="$(_existing_value "$key" "$out")"
-        if [[ -n "$existing" ]]; then
-          printf '%s=%s\n' "$key" "$existing" >>"$tmp"
-          ((reused++)) || true
-          continue
-        fi
-      fi
-      printf '%s\n' "$line" >>"$tmp"
+      rendered+="${key}=${existing}"$'\n'
+      ((reused++)) || true
+    else
+      rendered+="${line}"$'\n'
     fi
   done <"$tmpl"
+
+  if [[ "$preserve_static" != "true" ]]; then
+    for key in $_SECRETS_SHARED_KEEP; do
+      existing="$(_existing_value "$key" "$out")"
+      [[ -n "$existing" ]] || continue
+      rendered+="${key}=${existing}"$'\n'
+      ((reused++)) || true
+    done
+  fi
 
   # Phase 8.5 W-C — preserve_static mode also rescues operator-set keys
   # that exist in the live file but are NOT declared in the template.
@@ -135,7 +156,7 @@ _secrets_render_to() {
   # bootstrap re-render. Same merge pattern as lib/enable-app.sh's
   # _render_app_env "preserved from previous render" block.
   local appended=0
-  if [[ "$preserve_static" == "true" && -f "$out" ]]; then
+  if [[ "$preserve_static" == "true" && "$reset" != "true" && -f "$out" ]]; then
     local rescued rescue_err
     rescue_err="$(mktemp)"
     rescued="$(python3 - "$tmpl" "$out" 2>"$rescue_err" <<'PYEOF'
@@ -179,15 +200,18 @@ PYEOF
       rm -f "$rescue_err"
     fi
     if [[ -n "$rescued" ]]; then
-      {
-        printf '\n# --- preserved from previous render (operator-set, not in template) ---\n'
-        printf '%s\n' "$rescued"
-      } >>"$tmp"
+      rendered+=$'\n# --- preserved from previous render (operator-set, not in template) ---\n'"${rescued}"$'\n'
       appended="$(printf '%s\n' "$rescued" | wc -l | tr -d ' ')"
     fi
   fi
 
-  mv "$tmp" "$out"
+  if ! printf '%s' "$rendered" >"$tmp" 2>/dev/null \
+     || [[ "$(cat "$tmp" 2>/dev/null)" != "${rendered%"${rendered##*[!$'\n']}"}" ]] \
+     || ! mv "$tmp" "$out"; then
+    rm -f "$tmp"
+    log_error "could not write $out; the existing file is unchanged. Diagnose: df -h $VIBE_ENV_DIR ; Fix: free up space, then re-run"
+    return 1
+  fi
   chmod 600 "$out"
 
   log_info "$(basename "$out") rendered" generated="$generated" reused="$reused" preserved="$appended" path="$out"
@@ -196,7 +220,7 @@ PYEOF
 # Render env-templates/shared.env.tmpl → /opt/vibe/env/shared.env.
 #
 # For each {{PLACEHOLDER}}:
-#   - if reset_env=true → always generate fresh.
+#   - if reset_env=true → generate fresh, except _SECRETS_DATA_BOUND.
 #   - else if shared.env already has a value for the matching KEY → keep it.
 #   - else → generate a new hex32.
 # Static lines are emitted verbatim from the template (operator edits to
@@ -427,6 +451,39 @@ if ip:
     print(f"http://{ip}")
     sys.exit(0)
 print("http://<your-server-ip>")
+PYEOF
+}
+
+# Earlier releases let self-update and a promote write the credentials banner
+# into log files the console shows. Blank those passwords out. Rewritten in
+# place (not replaced): the running self-update has its log open for append.
+secrets_scrub_logs() {
+  local log_dir="${VIBE_LOG_DIR:-${VIBE_DIR}/logs}"
+  [[ -d "$log_dir" ]] || return 0
+  python3 - "$log_dir" "$VIBE_ENV_SHARED" <<'PYEOF' || true
+import glob, os, sys
+log_dir, env = sys.argv[1:3]
+want = ("CONSOLE_ADMIN_PASSWORD", "SETTINGS_ENCRYPTION_KEY", "DUPLICATI_PASSPHRASE",
+        "DUPLICATI__WEBSERVICE_PASSWORD", "PORTAINER_ADMIN_PASSWORD")
+secrets = []
+try:
+    with open(env) as f:
+        for line in f:
+            k, eq, v = line.rstrip("\n").partition("=")
+            if eq and k in want and len(v) >= 8:
+                secrets.append(v.encode())
+except OSError:
+    sys.exit(0)
+for p in glob.glob(os.path.join(log_dir, "self-update.log*")) + glob.glob(os.path.join(log_dir, "host-actions", "*.log")):
+    try:
+        with open(p, "r+b") as f:
+            old = new = f.read()
+            for s in secrets:
+                new = new.replace(s, b"[removed]")
+            if new != old:
+                f.seek(0); f.write(new); f.truncate()
+    except OSError:
+        pass
 PYEOF
 }
 
@@ -676,6 +733,9 @@ ROTATING SECRETS
   preserved so the database, encrypted app data, and existing backups
   stay readable. Everything else (JWT secrets, admin passwords, API
   keys) is rotated; re-open this file afterwards for the new values.
+  It also clears the settings saved under Configuration (email, network,
+  AI keys, Cloudflare). The old files stay next to the new ones as
+  ${VIBE_ENV_DIR}/*.env.bak.<date>; copy back what you still need.
   Rotating the preserved keys themselves is deliberate manual surgery —
   ask before attempting it.
 

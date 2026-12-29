@@ -592,7 +592,7 @@ This isn't an env-file change — admin auth lives in the console's own SQLite, 
 
 ### 11.4 DNS provider change
 
-Switching from Cloudflare DNS-01 to HTTP-01 (or vice versa) requires Caddy reconfiguration with the right plugin set. Caddy has the plugin built in if the appliance image was built with it; if not, the console refuses the change with: *"Switching to <provider> requires the <provider>-plugin Caddy build. Run `vibe rebuild --with-dns-provider <provider>` from the host shell."*
+Switching from Cloudflare DNS-01 to HTTP-01 (or vice versa) requires Caddy reconfiguration with the right plugin set. Caddy has the plugin built in if the appliance image was built with it; if not, the console refuses the change with: *"Switching to <provider> requires the <provider>-plugin Caddy build. Follow the steps at the top of caddy/Dockerfile.cloudflare on the server."*
 
 ---
 

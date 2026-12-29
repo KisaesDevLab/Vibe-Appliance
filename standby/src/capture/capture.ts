@@ -30,9 +30,9 @@ export interface CaptureResult { snapshotId: string; databases: number; files: n
 
 export const SEAL = "seal.json";
 
-export async function sha256File(path: string): Promise<string> {
+export async function sha256File(path: string, signal?: AbortSignal): Promise<string> {
   const h = createHash("sha256");
-  for await (const chunk of createReadStream(path)) h.update(chunk as Buffer);
+  for await (const chunk of createReadStream(path, { signal })) h.update(chunk as Buffer);
   return h.digest("hex");
 }
 
@@ -61,7 +61,7 @@ export async function sealStage(stage: string): Promise<Record<string, string>> 
 export interface SealMismatch { rel: string; want: string; got: string }
 
 /** A stage directory checked against its seal: every difference, and which ones are changed contents. */
-export async function checkSeal(stage: string): Promise<{ problems: string[]; mismatched: SealMismatch[] }> {
+export async function checkSeal(stage: string, signal?: AbortSignal): Promise<{ problems: string[]; mismatched: SealMismatch[] }> {
   const { readFile } = await import("node:fs/promises");
   let want: Record<string, string>;
   try { want = (JSON.parse(await readFile(join(stage, SEAL), "utf8")) as { files: Record<string, string> }).files; }
@@ -74,7 +74,7 @@ export async function checkSeal(stage: string): Promise<{ problems: string[]; mi
     if (rel === SEAL) continue;
     have.add(rel);
     if (!(rel in want)) { problems.push(`${rel} is not listed in the seal`); continue; }
-    const got = await sha256File(p);
+    const got = await sha256File(p, signal);
     if (got !== want[rel]) { problems.push(`${rel} does not match its seal`); mismatched.push({ rel, want: want[rel]!, got }); }
   }
   for (const rel of Object.keys(want)) if (!have.has(rel)) problems.push(`${rel} is missing`);

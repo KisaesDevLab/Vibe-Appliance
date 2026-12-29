@@ -41,7 +41,7 @@ export interface ApplianceControl {
   startTunnel(): Promise<void>;
 
   /** Pull every image by digest. Returns the references that could not be pulled. */
-  pullImages(digests: Record<string, string>): Promise<{ failed: string[] }>;
+  pullImages(digests: Record<string, string>, signal?: AbortSignal): Promise<{ failed: string[] }>;
   /** Check out the given appliance commit, rebuild the console, set the enabled apps. */
   mirrorVersion(v: ApplianceVersion): Promise<void>;
   /**

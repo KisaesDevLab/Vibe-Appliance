@@ -46,10 +46,10 @@ export class ConsoleClient implements ApplianceControl {
     return t;
   }
 
-  async #call<T>(method: string, path: string, body?: unknown, timeoutMs = 5 * 60 * 1000): Promise<T> {
+  async #call<T>(method: string, path: string, body?: unknown, timeoutMs = 5 * 60 * 1000, signal?: AbortSignal): Promise<T> {
     const f = this.#o.fetchImpl ?? fetch;
     const res = await f(`${this.#o.consoleUrl}/api/v1/standby-control${path}`, {
-      method, signal: AbortSignal.timeout(timeoutMs),
+      method, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       headers: { "x-standby-token": await this.#token(), ...(body ? { "content-type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -106,11 +106,11 @@ export class ConsoleClient implements ApplianceControl {
     await this.#hostAction("standby-tunnel-up");
   }
 
-  async pullImages(digests: Record<string, string>): Promise<{ failed: string[] }> {
+  async pullImages(digests: Record<string, string>, signal?: AbortSignal): Promise<{ failed: string[] }> {
     const images = Object.fromEntries(Object.entries(digests).filter(([, ref]) => ref.includes("@sha256:")));
     if (Object.keys(images).length === 0) return { failed: [] };
     // Pulling every app image can take a long time on a slow line.
-    return this.#call("POST", "/pull", { images }, 2 * 60 * 60 * 1000);
+    return this.#call("POST", "/pull", { images }, 2 * 60 * 60 * 1000, signal);
   }
 
   /** Fire and return: following the primary's version rebuilds and restarts this very service. */

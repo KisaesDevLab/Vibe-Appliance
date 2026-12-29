@@ -174,7 +174,7 @@ Added to the appliance core `docker-compose.yml`:
 
 ```yaml
 emergency-proxy:
-  image: haproxy:2.9-alpine
+  image: haproxy:3.2-alpine
   container_name: vibe-emergency-proxy
   restart: unless-stopped
   ports:
@@ -200,7 +200,7 @@ emergency-proxy:
 
 Notes:
 
-- Image: `haproxy:2.9-alpine`. ~10MB. Pinned to a stable major.
+- Image: `haproxy:3.2-alpine`. ~10MB. Pinned to a stable major.
 - `depends_on: []` is deliberate — emergency proxy must come up even if Caddy or any app is broken, and must keep running if they crash.
 - Stats UI on `:5199` bound to loopback only. Admin-only access via SSH tunnel; never exposed off-host.
 - All emergency ports listed even if their app isn't currently enabled. HAProxy returns 503 for disabled-app upstreams; this is fine and arguably useful (customer can confirm "emergency proxy is up, the specific app is just not running").
@@ -307,7 +307,7 @@ Trigger points:
 - Bootstrap phase 7 (initial render with whatever apps are enabled, typically zero on first boot — emergency proxy starts with stats-only config).
 - `enable-app.sh` (after Caddyfile re-render, before health-check polling).
 - `disable-app.sh` (after Caddy reload).
-- Explicit admin command: `vibe rebuild-emergency-config`.
+- By hand: `sudo bash /opt/vibe/appliance/lib/render-haproxy.sh`.
 
 Re-render is atomic (write to `.tmp`, validate via `haproxy -c -f`, atomic rename, signal HAProxy via `docker kill -s HUP vibe-emergency-proxy`). HAProxy's `HUP` does a hitless reload.
 
@@ -461,7 +461,7 @@ New "Emergency Access" panel in `/admin`. Always visible. Shows:
 - The `emergencyNote` text from the manifest where present.
 - Last config render time and source (initial bootstrap / app enable / app disable / manual rebuild).
 
-The panel is *informational only* — no buttons that change state. Emergency config is changed by the toggle flow, not directly. Admin command `vibe rebuild-emergency-config` is documented as the escape hatch, copy-pasted from the panel.
+The panel is *informational only* — no buttons that change state. Emergency config is changed by the toggle flow, not directly. The escape hatch is `sudo bash /opt/vibe/appliance/lib/render-haproxy.sh`.
 
 ---
 
@@ -491,7 +491,7 @@ Phase changes to `bootstrap.sh`:
 |---|---|
 | 1 (pre-flight) | Add: ports `:5171–:5198` not already bound by host services (other than this appliance's HAProxy from a prior install). Recovery hint if bound. |
 | 1 (pre-flight) | Add: detect DO cloud firewall presence; warn if detected without explicit emergency-port allowance. |
-| 5 (pull) | Add: `haproxy:2.9-alpine`. |
+| 5 (pull) | Add: `haproxy:3.2-alpine`. |
 | 6 (render) | Add: render initial `haproxy.cfg` (stats-only, no app frontends until apps are toggled on). |
 | 6 (render) | Add: write UFW rules per §6.1 if UFW is active. |
 | 7 (bring-up) | Add: HAProxy container starts with Caddy/Postgres/Redis/Console. Emergency proxy should be up before any app is toggled. |
