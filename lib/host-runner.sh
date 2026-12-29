@@ -219,6 +219,9 @@ _ha_run_one() { # <queue-file>
             --unattended --config "$payload" \
             ${modules:+--modules "$modules"}; } \
           </dev/null >>"$logf" 2>&1 || rc=$?
+        # preflight_sentinel_host_prereqs (below) turns this into "installed"
+        # or "absent" when that is what it finds.
+        (( rc == 0 )) || state_set_host_service sentinel incomplete || true
         if (( rc == 0 )); then
           # Sync the appliance's state for the module whose card started
           # this: enable is idempotent on an installed module (re-runs

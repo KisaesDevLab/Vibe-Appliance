@@ -397,6 +397,17 @@ fix:      check outbound HTTPS to github.com, then retry from the Apps tab."
 
 _sm_installed() { [[ -f /etc/vibe-sentinel/config.json ]]; }
 
+# Part of a finished install on this host. The installer owns both files.
+_sm_module_running() { # <module-id>
+  local etc="${VIBE_SENTINEL_ETC:-/etc/vibe-sentinel}"
+  [[ -e "$etc/.install-complete" && -r "$etc/config.json" ]] || return 1
+  python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))
+sys.exit(0 if sys.argv[2] in ((c.get("modules") or {}).get("selected") or []) else 1)
+' "$etc/config.json" "$1" 2>/dev/null
+}
+
 _sm_delegate() { # <action> <module-id> [extra args...]
   local action="$1" mid="$2"; shift 2
   ( cd "$SENTINEL_INSTALLER_DIR" && \
@@ -413,7 +424,9 @@ sentinel_module_enable() { # <slug>
 
   log_step "pre-flight for $slug"
   local blocked=0
-  _sm_check_resources   "$slug" || blocked=1
+  # Not for a module that is already running: its own memory is no longer
+  # free, so the check failed the enable that follows every console setup.
+  _sm_module_running "$(_sm_module_id "$slug")" || _sm_check_resources "$slug" || blocked=1
   _sm_check_host_prereqs "$slug" || blocked=1
   if (( blocked )); then
     _sm_state_set "$slug" status blocked error "host cannot carry this module; see the log for the second-host command"

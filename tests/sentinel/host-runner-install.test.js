@@ -30,7 +30,7 @@ function install(script) {
   const r = spawnSync('bash', [path.join(appl, 'lib/host-runner.sh')], { encoding: 'utf8',
     env: { ...process.env, PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, VIBE_DIR: vibe, APPLIANCE_DIR: appl, SENTINEL_INSTALLER_DIR: inst } });
   assert.equal(r.status, 0, r.stderr);
-  return JSON.parse(fs.readFileSync(path.join(vibe, 'host-actions/done', `${id}.json`), 'utf8'));
+  return { ...JSON.parse(fs.readFileSync(path.join(vibe, 'host-actions/done', `${id}.json`), 'utf8')), vibe };
 }
 
 test('an install that fails after showing the credential is flagged', { skip }, () => {
@@ -49,4 +49,40 @@ test('an install that stops before that is not', { skip }, () => {
   const done = install('echo "preflight failed"; exit 1');
   assert.equal(done.exit_code, 1);
   assert.equal(done.note, undefined);
+});
+
+// The console refuses Set up while the host fact says "installed". A setup that
+// failed after writing its compose file must not count as that.
+function hostFact({ fact, compose, mark }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'si-fact-'));
+  const etc = path.join(root, 'etc');
+  fs.mkdirSync(etc);
+  if (compose) fs.writeFileSync(path.join(etc, 'compose.yml'), 'services: {}\n');
+  if (mark) fs.writeFileSync(path.join(etc, '.install-complete'), '');
+  const state = path.join(root, 'state.json');
+  fs.writeFileSync(state, JSON.stringify({ schemaVersion: 1, config: {}, phases: {}, apps: {}, host_services: fact ? { sentinel: { status: fact } } : {} }));
+  const r = spawnSync('bash', ['-c', '. "$R/lib/log.sh"; . "$R/lib/state.sh"; . "$R/lib/preflight.sh"; preflight_sentinel_host_prereqs'], { encoding: 'utf8',
+    env: { ...process.env, R: REPO, VIBE_DIR: root, STATE_FILE: state, VIBE_STATE_FILE: state, APPLIANCE_DIR: REPO, VIBE_SENTINEL_ETC: etc } });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(fs.readFileSync(state, 'utf8')).host_services.sentinel.status;
+}
+
+test('a setup that failed part-way stays incomplete until the installer finishes', { skip }, () => {
+  assert.equal(hostFact({ fact: 'incomplete', compose: true }), 'incomplete');
+  assert.equal(hostFact({ fact: 'incomplete', compose: true, mark: true }), 'installed');
+  assert.equal(hostFact({ fact: 'incomplete' }), 'absent');
+  // Installed before the finished mark existed.
+  assert.equal(hostFact({ compose: true }), 'installed');
+  assert.equal(hostFact({ fact: 'installed', compose: true }), 'installed');
+});
+
+test('only a failed setup is recorded as incomplete, and that allows Set up again', { skip }, () => {
+  const S = require('../../console/lib/sentinel-setup.js');
+  const status = (script) => {
+    const done = install(script);
+    return JSON.parse(fs.readFileSync(path.join(done.vibe, 'state.json'), 'utf8')).host_services?.sentinel?.status;
+  };
+  assert.equal(status('exit 3'), 'incomplete');
+  assert.equal(status(':'), undefined);
+  assert.equal(S.sentinelInstalled({}, {}, { sentinel: { status: 'incomplete' } }), false);
 });

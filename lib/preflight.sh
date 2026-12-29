@@ -566,7 +566,16 @@ preflight_sentinel_host_prereqs() {
   # (it cannot see /etc/vibe-sentinel). The merged compose file is written
   # only after the installer's preflight passes; config.json is not proof,
   # since the installer saves it before checking anything.
-  if [[ -s /etc/vibe-sentinel/compose.yml ]]; then
+  #
+  # A setup from the console that failed part-way also leaves that file. The
+  # host-action runner records it as "incomplete", which stands until the
+  # installer's own finished mark appears, so Set up can be pressed again.
+  # An install from before that mark existed was never recorded incomplete.
+  local setc="${VIBE_SENTINEL_ETC:-/etc/vibe-sentinel}"
+  if [[ -s "$setc/compose.yml" && ! -e "$setc/.install-complete" \
+        && "$(state_get_host_service sentinel status)" == "incomplete" ]]; then
+    state_set_host_service sentinel incomplete
+  elif [[ -s "$setc/compose.yml" ]]; then
     state_set_host_service sentinel installed
     # Sentinel's single sign-on status, for the console's panel (it cannot
     # read /etc/vibe-sentinel): one fact per Sentinel unit that declares sso.

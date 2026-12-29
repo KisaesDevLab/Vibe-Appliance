@@ -2458,7 +2458,7 @@ app.post('/api/v1/sentinel/install', requireAdmin, testRateLimit, (req, res) => 
       return res.status(409).json({
         error: 'Sentinel is already installed on this server, so Set up would run its installer over it. ' +
           'Use each module\'s Enable and Disable. To finish or repair an install with its saved answers, run on the server: ' +
-          'sudo bash /opt/vibe-sentinel-installer/install.sh',
+          'sudo git -C /opt/vibe-sentinel-installer pull && sudo bash /opt/vibe-sentinel-installer/install.sh',
       });
     }
   }
