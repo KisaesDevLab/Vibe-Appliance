@@ -53,18 +53,19 @@ test('an install that stops before that is not', { skip }, () => {
 
 // The console refuses Set up while the host fact says "installed". A setup that
 // failed after writing its compose file must not count as that.
-function hostFact({ fact, compose, mark }) {
+function hostFact({ fact, compose, mark, apps = {}, whole = false }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'si-fact-'));
   const etc = path.join(root, 'etc');
   fs.mkdirSync(etc);
   if (compose) fs.writeFileSync(path.join(etc, 'compose.yml'), 'services: {}\n');
   if (mark) fs.writeFileSync(path.join(etc, '.install-complete'), '');
   const state = path.join(root, 'state.json');
-  fs.writeFileSync(state, JSON.stringify({ schemaVersion: 1, config: {}, phases: {}, apps: {}, host_services: fact ? { sentinel: { status: fact } } : {} }));
+  fs.writeFileSync(state, JSON.stringify({ schemaVersion: 1, config: {}, phases: {}, apps, host_services: fact ? { sentinel: { status: fact } } : {} }));
   const r = spawnSync('bash', ['-c', '. "$R/lib/log.sh"; . "$R/lib/state.sh"; . "$R/lib/preflight.sh"; preflight_sentinel_host_prereqs'], { encoding: 'utf8',
-    env: { ...process.env, R: REPO, VIBE_DIR: root, STATE_FILE: state, VIBE_STATE_FILE: state, APPLIANCE_DIR: REPO, VIBE_SENTINEL_ETC: etc } });
+    env: { ...process.env, R: REPO, VIBE_DIR: root, STATE_FILE: state, VIBE_STATE_FILE: state, APPLIANCE_DIR: REPO, VIBE_SENTINEL_ETC: etc, VIBE_CONTAINER_SENTINEL: path.join(root, 'no-container') } });
   assert.equal(r.status, 0, r.stderr);
-  return JSON.parse(fs.readFileSync(state, 'utf8')).host_services.sentinel.status;
+  const st = JSON.parse(fs.readFileSync(state, 'utf8'));
+  return whole ? st : st.host_services.sentinel.status;
 }
 
 test('a setup that failed part-way stays incomplete until the installer finishes', { skip }, () => {
@@ -85,4 +86,12 @@ test('only a failed setup is recorded as incomplete, and that allows Set up agai
   assert.equal(status('exit 3'), 'incomplete');
   assert.equal(status(':'), undefined);
   assert.equal(S.sentinelInstalled({}, {}, { sentinel: { status: 'incomplete' } }), false);
+});
+
+test('after Sentinel is removed its modules read as off, and no other app changes', { skip }, () => {
+  const apps = { 'sentinel-core': { enabled: true, status: 'running' }, 'vibe-tb': { enabled: true, status: 'running' } };
+  const gone = hostFact({ fact: 'installed', apps, whole: true });
+  assert.equal(gone.apps['sentinel-core'].enabled, false);
+  assert.deepEqual(gone.apps['vibe-tb'], apps['vibe-tb']);
+  assert.equal(hostFact({ compose: true, apps, whole: true }).apps['sentinel-core'].enabled, true);
 });
