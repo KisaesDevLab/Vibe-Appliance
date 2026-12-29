@@ -95,6 +95,15 @@ function logNameAllowed(name) {
   return name.endsWith('.1') && LOG_NAMES.has(name.slice(0, -2));
 }
 
+// The log pages ask for "bootstrap" / "bootstrap.1", not "bootstrap.log":
+// security filters in front of a site commonly refuse any URL naming a .log
+// file, and the admin then sees only a 403 the console never sent. Full file
+// names still work. Returns the file name, or null when not allowlisted.
+function logFileFor(id) {
+  if (logNameAllowed(id)) return id;
+  const name = id.endsWith('.1') ? `${id.slice(0, -2)}.log.1` : `${id}.log`;
+  return logNameAllowed(name) ? name : null;
+}
 // Slug pattern: must match manifest.schema.json's slug constraint. Used
 // to gatekeep enable/disable endpoints — prevents path traversal via
 // /api/v1/enable/../../etc/passwd-style URLs.
@@ -8472,8 +8481,8 @@ app.get('/api/v1/logs', requireAdmin, (_req, res) => {
 });
 
 app.get('/api/v1/logs/:name', requireAdmin, (req, res) => {
-  const name = req.params.name;
-  if (!logNameAllowed(name)) {
+  const name = logFileFor(req.params.name);
+  if (!name) {
     return res.status(404).type('text/plain').send('Unknown log\n');
   }
   const full = path.join(LOGS_DIR, name);

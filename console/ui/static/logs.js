@@ -130,8 +130,15 @@
     $tail.classList.remove('logs-tail--empty');
     try {
       const lines = $lines.value || '300';
-      const r = await fetch(`/api/v1/logs/${encodeURIComponent(name)}?lines=${encodeURIComponent(lines)}`,
+      // No ".log" in the URL: filters in front of the site often block it.
+      const r = await fetch(`/api/v1/logs/${encodeURIComponent(name.replace('.log', ''))}?lines=${encodeURIComponent(lines)}`,
                             { credentials: 'same-origin' });
+      if (r.status === 403) {
+        throw new Error('HTTP 403 — the request was refused before it reached the console. '
+          + 'Likely cause: a security rule in front of this site (Cloudflare or another proxy). '
+          + `Read the log on the server: sudo tail -n ${lines} /opt/vibe/logs/${name}. `
+          + 'To fix it: in Cloudflare, open Security → Events, find the blocked request, and add an exception for that rule.');
+      }
       if (!r.ok) throw _httpError(r);
       const text = await r.text();
       currentTail = text;

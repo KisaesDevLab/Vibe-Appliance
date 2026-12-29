@@ -2270,7 +2270,8 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       if (!name) return;
       logMeta.textContent = 'loading ' + name + '…';
       try {
-        const r = await fetch('/api/v1/logs/' + encodeURIComponent(name) + '?lines=300',
+        // No ".log" in the URL: filters in front of the site often block it.
+        const r = await fetch('/api/v1/logs/' + encodeURIComponent(name.replace('.log', '')) + '?lines=300',
                               { credentials: 'same-origin' });
         if (!r.ok) throw new Error('HTTP ' + r.status);
         const text = await r.text();
@@ -2283,6 +2284,12 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
       }
     }
 
+        if (r.status === 403) {
+          throw new Error('HTTP 403 — the request was refused before it reached the console.\n'
+            + 'Likely cause: a security rule in front of this site (Cloudflare or another proxy).\n'
+            + 'Read the log on the server: sudo tail -n 300 /opt/vibe/logs/' + name + '\n'
+            + 'To fix it: in Cloudflare, open Security → Events, find the blocked request, and add an exception for that rule.');
+        }
     loadLogList();
     setInterval(loadLogList, 30000);
   </script>
