@@ -356,9 +356,10 @@ customer gets is whatever the last Vibe-Backup release published.
 - **`vibe-tax-research` container rename (this branch):** containers/services
   are now `vibe-tax-api` / `vibe-tax-web` (matching the published images) so
   the console shows its build version and rollback uses its primary path. On
-  an install that already ran the OLD names, `docker compose ... down` the
-  app once (or `up --remove-orphans`) so the old `vibe-tax-research-{api,web}`
-  containers don't linger.
+  an install that already ran the OLD names, remove the leftovers with
+  `sudo docker rm -f vibe-tax-research-api vibe-tax-research-web`. Never use
+  `docker compose up --remove-orphans` or `docker compose down` here: all apps
+  share one compose project, so either one takes other apps down too.
 - **Email/SMS for `vibe-1099`:** it reads `SMTP_PASS` / `SMTP_FROM`, but the
   appliance stores `SMTP_PASSWORD` / `EMAIL_FROM` — set the two aliases in
   its per-app env if you wire SMTP.

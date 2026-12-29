@@ -83,11 +83,8 @@ esac
 # stderr so the operator running doctor sees progress, but the JSON
 # events go to stdout.
 _human_out() {
-  if (( DOCTOR_JSON == 0 )); then
-    printf '%b' "$@" >&2
-  else
-    printf '%b' "$@" >&2
-  fi
+  # The newline is added here: $(…) at the call sites strips it.
+  printf '%b\n' "$*" >&2
 }
 
 # Counters.
@@ -413,6 +410,12 @@ check_core_container() {
   _check_begin "Container $friendly ($name)"
   local s
   s="$(_container_state "$name")"
+  # A standby keeps Redis stopped on purpose; starting it would run queued
+  # jobs against copied data.
+  if [[ "$name" == "vibe-redis" && "$s" != running* ]] && state_standby_mode; then
+    _check_pass "stopped, as it should be on a standby"
+    return
+  fi
   if [[ -z "$s" ]]; then
     _check_fail "$name not found" \
       "Diagnose: sudo docker ps -a --filter name=^${name}\$
@@ -426,7 +429,7 @@ Fix:      cd /opt/vibe/appliance && sudo docker compose up -d"
                               "Diagnose: sudo docker logs $name --tail 50" ;;
     running)                _check_pass "running (no healthcheck declared)" ;;
     exited*|dead*|created*) _check_fail "container is $s" \
-                              "Fix: cd /opt/vibe/appliance && sudo docker compose up -d $name" ;;
+                              "Fix: cd /opt/vibe/appliance && sudo docker compose up -d ${name#vibe-}" ;;
     *)                      _check_warn "unknown state: $s" ;;
   esac
 }
@@ -512,6 +515,10 @@ Fix: run bootstrap again, or disable and enable any app. If it is still listed
 
 check_redis_connectivity() {
   _check_begin "Redis connectivity"
+  if state_standby_mode && [[ "$(_container_state vibe-redis)" != running* ]]; then
+    _check_pass "not running, as it should be on a standby"
+    return
+  fi
   # Redis is auth-required; pull the password from shared.env.
   local pw=""
   if [[ -r "$VIBE_ENV_SHARED" ]]; then
@@ -753,6 +760,10 @@ Fix:      check Caddy logs (sudo docker logs vibe-caddy) for ACME failures"
 
 check_tailscale_status() {
   _check_begin "Tailscale daemon"
+  if [[ -f /.dockerenv ]]; then
+    _check_pass "checked on the server only (sudo vibe doctor); this run is inside the console"
+    return
+  fi
   if ! command -v tailscale >/dev/null 2>&1; then
     _check_warn "tailscale binary not present" \
       "Fix: sudo /opt/vibe/appliance/bootstrap.sh --tailscale --tailscale-authkey ..."

@@ -1660,7 +1660,8 @@ PYEOF
       log_error "Failed render kept at: $failed_path"
       log_error "Inspect with: sudo cat $failed_path"
       log_error "Validation error is in this log a few lines above (look for 'Error: adapting config')"
-      die "Caddyfile rendered to $failed_path but didn't validate. Live config unchanged."
+      log_error "Caddyfile rendered to $failed_path but didn't validate. Live config unchanged."
+      return 1
     fi
     log_info "Caddyfile validated"
   else
@@ -1699,7 +1700,10 @@ reload_caddyfile() {
       log_info "caddy reloaded"
       return 0
     else
-      die "caddy reload failed. Check 'sudo docker logs vibe-caddy'."
+      # Returned, not die: callers decide what a failed reload means for them,
+      # and their own handling never ran when this ended the whole script.
+      log_error "caddy reload failed; Caddy keeps serving the previous configuration. Check 'sudo docker logs vibe-caddy'. Fix: cd ${APPLIANCE_DIR:-/opt/vibe/appliance} && sudo docker compose restart caddy"
+      return 1
     fi
   fi
 
@@ -1715,7 +1719,7 @@ reload_caddyfile() {
               --filter status=running \
               --format '{{.Names}}' 2>/dev/null | head -n1)"
   if [[ -n "$orphan" ]]; then
-    die "caddy reload skipped: a caddy-service container is running but named '${orphan}', not 'vibe-caddy'.
+    log_error "caddy reload skipped: a caddy-service container is running but named '${orphan}', not 'vibe-caddy'.
 
   This is the state docker compose leaves behind when a
   'compose up --force-recreate' is interrupted mid-recreation.
@@ -1728,6 +1732,7 @@ reload_caddyfile() {
     sudo docker rename ${orphan} vibe-caddy
 
   Then re-run whatever invoked this script."
+    return 1
   fi
 
   log_info "caddy is not running yet; reload skipped"

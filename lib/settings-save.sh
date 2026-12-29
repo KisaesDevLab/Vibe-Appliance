@@ -306,7 +306,7 @@ settings_save_apply() {
   # for changes that need more than just env-write + restart (Tailscale
   # up/down, Caddy plugin gate for DNS provider switch, etc.). Best-
   # effort: failures are logged but don't trigger a rollback. Operator
-  # can re-run from Settings or via the standalone `vibe ts-up` etc.
+  # can re-run from Settings or by running the handler's script (infra/tailscale-up.sh).
   _settings_run_post_save_jobs "$payload_file" || \
     log_warn "post-save jobs reported failures; settings persisted but downstream actions may need manual completion"
 
@@ -465,7 +465,7 @@ _post_save_dns_provider_switch() {
     if ! docker exec vibe-caddy caddy list-modules 2>/dev/null \
          | grep -q '^dns\.providers\.cloudflare$'; then
       log_warn "DNS_PROVIDER=cloudflare but the running Caddy lacks the dns.providers.cloudflare plugin" \
-        "fix:Switch to the custom Caddy build: cd /opt/vibe/appliance && sudo docker compose build caddy --build-arg CADDY_BUILD=cloudflare && sudo docker compose up -d caddy" \
+        "fix:Switch to the custom Caddy build: cd /opt/vibe/appliance && head -30 caddy/Dockerfile.cloudflare   (its header lists the steps to build and use a Caddy with the plugin)" \
         "fix:Or revert DNS_PROVIDER to http-01 in Settings → Network."
       return 1
     fi
@@ -767,6 +767,16 @@ for c in payload.get("changes", []):
               "Env files hold one line per key. Fix: put the value on one line (JSON can be minified) and save again.",
               file=sys.stderr)
         sys.exit(2)
+    # Docker Compose expands $NAME and cuts at " #" when it reads env files,
+    # so the app would get a different value than the one saved here.
+    v = str(c.get("value", ""))
+    # (LANDING_FIRM_NAME is read by the console only; same exception as
+    # console/lib/settings-validate.js.)
+    if op == "set" and c["key"] != "LANDING_FIRM_NAME" and ("$" in v or " #" in v or "\t#" in v):
+        print(f"_settings_apply_changes: {c['key']}: value contains a dollar sign, or a # after a space; nothing was written. "
+              "The app would receive a changed value. Fix: use a value (for a password: set a new one) without those characters.",
+              file=sys.stderr)
+        sys.exit(2)
     changes_by_file.setdefault(target, {})[c["key"]] = {
         "value": c.get("value", ""),
         "op":    op,
@@ -915,6 +925,9 @@ _settings_app_services() {
   compose_files;         _core_f=( "${COMPOSE_FILES[@]}" )
   all_svc="$(docker compose "${_all_f[@]}" config --services 2>/dev/null | sort -u)"
   core_svc="$(docker compose "${_core_f[@]}" config --services 2>/dev/null | sort -u)"
+  # An empty core list (docker briefly not answering) would make the
+  # subtraction return Postgres, Caddy and the console as this app's own.
+  [[ -n "$all_svc" && -n "$core_svc" ]] || return 0
   comm -23 <(printf '%s\n' "$all_svc") <(printf '%s\n' "$core_svc") | tr '\n' ' '
 }
 
@@ -962,7 +975,8 @@ print((json.load(open(sys.argv[1])).get("image") or {}).get("defaultTag", "") or
 PYEOF
 )"
   fi
-  export APP_TAG="${tag:-latest}"
+  tag="$(app_image_tag "$slug" "${tag:-latest}")"
+  export APP_TAG="$tag"
 
   log_step "recreating $slug services for settings save" services="$services" tag="$APP_TAG"
   # shellcheck disable=SC2086

@@ -152,6 +152,15 @@ preflight_disk() {
     return 1
   fi
 
+  # On a box that is already set up, this runs before every repair and update.
+  # 20 GiB is what a new install needs; refusing to repair a box that has less
+  # would leave it broken.
+  if (( free_gib < 20 && free_gib >= 5 )) && [[ -s "${VIBE_ENV_SHARED:-${VIBE_DIR:-/opt/vibe}/env/shared.env}" ]]; then
+    log_check_warn "$title" \
+      "Only ${free_gib} GiB free on ${target}. Going on, because this appliance is already installed. Free up space soon: sudo docker image prune -a; sudo du -shx /var/* /opt/vibe/data/* | sort -h | tail -20"
+    return 0
+  fi
+
   if (( free_gib < 20 )); then
     log_check_fail "$title" \
       "Only ${free_gib} GiB free on ${target} — minimum is 20 GiB." \
@@ -677,6 +686,34 @@ preflight_host_updates() {
   return 0
 }
 
+# ---- CPU architecture ---------------------------------------------------
+# Most Vibe app images are published for amd64 only. Without this check an
+# ARM host installs the core cleanly and then fails on the first app enable
+# with "no matching manifest for linux/arm64". A box that is already
+# installed only gets a warning, so re-running bootstrap still converges.
+preflight_arch() {
+  local title="CPU architecture is x86_64" arch
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|amd64)
+      log_check_pass "$title"
+      return 0
+      ;;
+  esac
+  if [[ -f "${VIBE_DIR:-/opt/vibe}/env/shared.env" ]]; then
+    log_check_warn "$title" \
+      "Detected ${arch}. Most Vibe apps are published for x86_64 only and will not start here. Apps that already run keep working."
+    return 0
+  fi
+  log_check_fail "$title" \
+    "Detected ${arch}. Most Vibe apps are published for x86_64 (Intel/AMD) only and cannot run on this host." \
+    "cause:An ARM server (AWS Graviton, Ampere, Raspberry Pi)." \
+    "cause:A virtual machine on an Apple Silicon Mac." \
+    "diagnose:uname -m" \
+    "fix:Install on an Intel/AMD host. The fastest path is a fresh DigitalOcean droplet (s-1vcpu-2gb, Ubuntu 24.04 LTS x64)."
+  return 1
+}
+
 # ---- aggregator --------------------------------------------------------
 # Run every check. Return 0 if all PASSED (including WARN), non-zero with
 # the count of FAILED checks otherwise. Bootstrap exits on a non-zero
@@ -686,6 +723,7 @@ preflight_run_all() {
 
   if ! preflight_root;     then ((errors++)) || true; fi
   if ! preflight_os;       then ((errors++)) || true; fi
+  if ! preflight_arch;     then ((errors++)) || true; fi
   if ! preflight_ram;      then ((errors++)) || true; fi
   if ! preflight_disk;     then ((errors++)) || true; fi
   if ! preflight_hostname; then ((errors++)) || true; fi

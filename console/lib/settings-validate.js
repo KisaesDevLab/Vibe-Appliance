@@ -50,6 +50,11 @@ function isHttpUrl(v) {
   }
 }
 
+// Read by the console itself, straight from the file, and by no container:
+// any text is fine ("Smith & Co, Suite #2"). Keep in step with
+// lib/settings-save.sh.
+const CONSOLE_ONLY = new Set(['LANDING_FIRM_NAME']);
+
 const DYNAMIC_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._:\/@-]{0,199}$/;
 
 function predicateMatch(got, expected) {
@@ -81,6 +86,13 @@ function validateSettingValue(field, value, ctx) {
   if (/[\r\n]/.test(value)) {
     return `${label}: line breaks are not allowed (env files hold one line per setting). ` +
       (field && field.input === 'textarea' ? 'Put the whole value on one line.' : '');
+  }
+  // Docker Compose expands $NAME and cuts at " #" when it reads env files, so
+  // the app would receive something else than what was typed here.
+  // (A field without a key is a one-off action's input, never written to one.)
+  // An enum is left to its own check below, which names the choices.
+  if (field && field.key && !CONSOLE_ONLY.has(field.key) && field.validate !== 'enum' && (value.includes('$') || /\s#/.test(value))) {
+    return `${label}: a dollar sign, or a # after a space, cannot be used here (the app would receive a changed value). Use a value without them; for a password, set a new one.`;
   }
   const rule = field && field.validate;
   if (!rule) return null;

@@ -184,6 +184,18 @@ else
   log "WARN: flock not found; proceeding without a lock"
 fi
 
+# What the previous run left, read before this run writes the file. A run
+# that got as far as installing and failed (or was cut off) is unfinished:
+# the new code is checked out, so git says "up to date", but it was never
+# brought up. This run finishes it, and keeps the commit to go back to.
+UNFINISHED_FROM="$(python3 - "$STATUS_FILE" <<'PYEOF' 2>/dev/null || true
+import json, sys
+s = json.load(open(sys.argv[1]))
+if s.get("state") != "success" and s.get("phase") in ("bootstrap", "health", "unknown"):
+    print(s.get("from_sha") or "")
+PYEOF
+)"
+
 log "=== self-update ${RUN_ID} starting (branch ${BRANCH}) ==="
 write_status running preflight "Checking the appliance repository…"
 
@@ -232,6 +244,12 @@ fi
 
 FROM_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
 log "current commit ${FROM_SHA}"
+if [[ -n "$UNFINISHED_FROM" ]] && git cat-file -e "${UNFINISHED_FROM}^{commit}" 2>/dev/null; then
+  log "the last update did not finish installing; going on from ${UNFINISHED_FROM}"
+  FROM_SHA="$UNFINISHED_FROM"
+else
+  UNFINISHED_FROM=""
+fi
 
 # --- Fetch ------------------------------------------------------------
 
@@ -252,7 +270,8 @@ log "remote commit ${TO_SHA}"
 # forever and then fail in the apply step every single time.
 #
 # `merge-base --is-ancestor` is the exact test and costs nothing.
-if [[ -n "$TO_SHA" ]] && git merge-base --is-ancestor "$TO_SHA" HEAD 2>/dev/null; then
+if [[ -z "$UNFINISHED_FROM" || "$UNFINISHED_FROM" == "$(git rev-parse HEAD)" ]] \
+   && [[ -n "$TO_SHA" ]] && git merge-base --is-ancestor "$TO_SHA" HEAD 2>/dev/null; then
   log "already up to date (HEAD contains ${TO_SHA})"
   write_status success done "Already up to date. No changes to apply."
   exit 0

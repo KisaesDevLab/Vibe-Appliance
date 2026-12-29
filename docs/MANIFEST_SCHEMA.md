@@ -283,7 +283,9 @@ legitimately use Tailscale instead of NetBird or 1Password instead of
 Vaultwarden, but the compliance scorecard still needs an answer, so "off"
 without a recorded reason is refused rather than silently accepted.
 
-`preUninstallExport` runs before teardown. Incident records, reports,
+`preUninstallExport` is the command that exports the unit's records before its
+teardown. The appliance never runs it; `uninstall.sh --full` refuses until the
+unit's own uninstaller has run. Incident records, reports,
 attestations and evidence are the firm's compliance artifacts, retained
 indefinitely, and several of them have to outlive the tool that produced them by
 years.

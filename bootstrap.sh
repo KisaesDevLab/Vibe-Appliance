@@ -390,6 +390,18 @@ phase_docker() {
   # nothing beyond marking the phase ok. This protects re-runs from
   # touching apt at all.
   if _docker_installed_and_recent; then
+    # Installed is not running: a stopped daemon would fail much later, with
+    # hints about the network and the registry.
+    if ! docker version >/dev/null 2>&1; then
+      log_step "Docker is installed but not running; starting it"
+      systemctl enable --now docker >>"$VIBE_LOG_FILE" 2>&1 || true
+      local _i
+      for _i in $(seq 1 15); do docker version >/dev/null 2>&1 && break; sleep 1; done
+      if ! docker version >/dev/null 2>&1; then
+        state_set_phase docker failed "daemon not running"
+        die "Docker is installed but its daemon is not running and could not be started. Diagnose: sudo systemctl status docker; sudo journalctl -u docker -n 50. Fix that, then re-run bootstrap."
+      fi
+    fi
     log_ok "Docker already installed: $(docker --version)"
     state_set_phase docker ok
     return 0
@@ -447,7 +459,10 @@ _docker_installed_and_recent() {
   [[ -n "$ver" ]] || return 1
   local major="${ver%%.*}"
   [[ "$major" =~ ^[0-9]+$ ]] || return 1
-  (( major >= 24 ))
+  (( major >= 24 )) || return 1
+  # Ubuntu's own docker.io has no compose plugin, and an interrupted install
+  # can lack it too. Everything after this phase needs it.
+  docker compose version >/dev/null 2>&1
 }
 
 # Install Docker CE per Docker's official Ubuntu instructions. Returns 0
@@ -562,6 +577,32 @@ phase_secrets() {
   log_phase_banner 4 "Generate secrets" "secrets"
   state_set_phase secrets running
 
+  # A database without shared.env: this box was set up before and the file
+  # went missing. Generating a new one would "succeed" with a database
+  # password that does not fit and new encryption keys that cannot read the
+  # data already stored.
+  if [[ ! -s "$VIBE_ENV_SHARED" && -f "${VIBE_DIR}/data/postgres/PG_VERSION" ]]; then
+    local _newest_bak
+    _newest_bak="$(ls -1t "${VIBE_ENV_SHARED}".bak.* 2>/dev/null | head -n 1 || true)"
+    state_set_phase secrets failed "shared.env is missing on an installed box"
+    die "$(cat <<HELP
+${VIBE_ENV_SHARED} is missing or empty, but this box already has a
+database at ${VIBE_DIR}/data/postgres. Nothing was changed: making new keys
+now would lock every app out of its own data.
+
+  Common causes: setup was interrupted during --reset-env; the env folder was
+                 deleted or not included in a restore.
+  Diagnose:      sudo ls -l ${VIBE_ENV_DIR}
+  Fix:           put the old file back, then re-run bootstrap:
+                   sudo cp -p ${_newest_bak:-<your backup of shared.env>} ${VIBE_ENV_SHARED}
+                   sudo bash ${APPLIANCE_DIR}/bootstrap.sh
+  No copy left?  Restore the env folder from your Duplicati or Vibe Backup copy.
+                 Only if the data may be lost, start clean:
+                   sudo rm -rf ${VIBE_DIR}/data/postgres
+HELP
+)"
+  fi
+
   # --reset-env vs. the initialized database: postgres reads
   # POSTGRES_PASSWORD from env only at INITIAL cluster creation, so an
   # initialized data volume keeps the password it was created with —
@@ -585,16 +626,9 @@ phase_secrets() {
   # comment says "if lost, the settings DB is unrecoverable") and
   # DUPLICATI_PASSPHRASE (decrypts every existing backup archive) bind to
   # persistent data the same way, so they ride the same preserve.
-  _pg_preserve=""
-  _enc_preserve=""
-  _dup_settings_preserve=""
-  _dup_pass_preserve=""
-  if [[ "$CONFIG_RESET_ENV" == "true" && -f "$VIBE_ENV_SHARED" ]]; then
-    _enc_preserve="$(grep -m1 '^ENCRYPTION_KEY=' "$VIBE_ENV_SHARED" 2>/dev/null | cut -d= -f2- || true)"
-    _dup_settings_preserve="$(grep -m1 '^SETTINGS_ENCRYPTION_KEY=' "$VIBE_ENV_SHARED" 2>/dev/null | cut -d= -f2- || true)"
-    _dup_pass_preserve="$(grep -m1 '^DUPLICATI_PASSPHRASE=' "$VIBE_ENV_SHARED" 2>/dev/null | cut -d= -f2- || true)"
-  fi
+  # secrets_render carries all four over (_SECRETS_DATA_BOUND in lib/secrets.sh).
   if [[ "$CONFIG_RESET_ENV" == "true" && -f "${VIBE_DIR}/data/postgres/PG_VERSION" ]]; then
+    local _pg_preserve
     _pg_preserve="$(grep -m1 '^POSTGRES_PASSWORD=' "$VIBE_ENV_SHARED" 2>/dev/null | cut -d= -f2- || true)"
     if [[ -z "$_pg_preserve" ]]; then
       state_set_phase secrets failed "reset-env blocked: current POSTGRES_PASSWORD unreadable"
@@ -642,54 +676,6 @@ HELP
   # shared.env of an older install, or of a primary's copy just placed
   # here by a promote.
   secrets_standby_token_ensure
-
-  # Put the preserved secrets back — secrets_render archived the old file
-  # and regenerated every placeholder, these included. Values travel via
-  # the environment (never argv, so nothing lands in `ps`), and the write
-  # is temp-file + os.replace: a torn in-place write here would truncate
-  # the file holding every core secret, during the one operation whose
-  # audience is recovery.
-  if [[ -n "${_pg_preserve:-}" || -n "${_enc_preserve:-}" || -n "${_dup_settings_preserve:-}" || -n "${_dup_pass_preserve:-}" ]]; then
-    if ! _PG_PRESERVE="${_pg_preserve:-}" _ENC_PRESERVE="${_enc_preserve:-}" \
-         _DUP_SETTINGS_PRESERVE="${_dup_settings_preserve:-}" _DUP_PASS_PRESERVE="${_dup_pass_preserve:-}" \
-         python3 - "$VIBE_ENV_SHARED" <<'PYEOF'
-import os, sys
-path = sys.argv[1]
-keep = {}
-if os.environ.get("_PG_PRESERVE"):
-    keep["POSTGRES_PASSWORD"] = os.environ["_PG_PRESERVE"]
-if os.environ.get("_ENC_PRESERVE"):
-    keep["ENCRYPTION_KEY"] = os.environ["_ENC_PRESERVE"]
-if os.environ.get("_DUP_SETTINGS_PRESERVE"):
-    keep["SETTINGS_ENCRYPTION_KEY"] = os.environ["_DUP_SETTINGS_PRESERVE"]
-if os.environ.get("_DUP_PASS_PRESERVE"):
-    keep["DUPLICATI_PASSPHRASE"] = os.environ["_DUP_PASS_PRESERVE"]
-lines = open(path).read().splitlines()
-out = []
-hit = set()
-for l in lines:
-    key = l.split("=", 1)[0] if "=" in l else None
-    if key in keep:
-        out.append(key + "=" + keep[key])
-        hit.add(key)
-    else:
-        out.append(l)
-for key, val in keep.items():
-    if key not in hit:
-        out.append(key + "=" + val)
-tmp = path + ".tmp." + str(os.getpid())
-with open(tmp, "w") as f:
-    f.write("\n".join(out) + "\n")
-os.chmod(tmp, 0o600)
-os.replace(tmp, path)
-PYEOF
-    then
-      state_set_phase secrets failed "could not restore preserved secrets"
-      die "Could not write the preserved POSTGRES_PASSWORD/ENCRYPTION_KEY back into $VIBE_ENV_SHARED." "The pre-reset file was archived as ${VIBE_ENV_SHARED}.bak.<timestamp> — restore it and re-run bootstrap."
-    fi
-    log_info "preserved secrets restored into shared.env" \
-      keys="${_pg_preserve:+POSTGRES_PASSWORD,}${_enc_preserve:+ENCRYPTION_KEY,}${_dup_settings_preserve:+SETTINGS_ENCRYPTION_KEY,}${_dup_pass_preserve:+DUPLICATI_PASSPHRASE,}"
-  fi
 
   # Render appliance.env — Tier 1 inline-editable settings (Phase 8.5
   # admin config surface). Operator-set values from previous runs are
@@ -993,6 +979,11 @@ phase_core_up() {
     if [[ "$health" == "healthy" ]]; then
       log_ok "console healthy"
       _check_core_image_drift
+      # phase_caddy wrote a new Caddyfile; a Caddy that was already running
+      # still serves the old one. (An app enable reloads it too, but a box
+      # without enabled apps, or a standby, has none.)
+      reload_caddyfile || log_warn "Caddy did not take the new configuration; the site may still answer at its old addresses" \
+        "fix:cd $APPLIANCE_DIR && sudo docker compose restart caddy"
       # TCP: while a new Postgres sets itself up, it answers on its socket only.
       local _pg_try
       for _pg_try in $(seq 1 60); do
@@ -1446,6 +1437,9 @@ PYEOF
     return 0
   fi
 
+  # On the versions they run now: a re-run (or "Update the appliance") must
+  # not move an app to a newer image. Updates are explicit, with a backup.
+  export VIBE_ENABLE_SKIP_PULL_IF_PRESENT=1
   log_step "re-enabling apps from state.json"
 
   local slug
@@ -1506,7 +1500,12 @@ phase_credentials() {
   printf '%s Vibe Appliance is up.%s\n' "${_C_BOLD}${_C_GREEN}" "$_C_RESET" >&2
   printf '%s================================================================%s\n' \
     "$_C_GREEN" "$_C_RESET" >&2
-  if [[ -r "$VIBE_CREDS_FILE" ]]; then
+  secrets_scrub_logs
+  if [[ ! -t 2 ]]; then
+    # Not a terminal: this output is going into a log (self-update, a host
+    # action), and passwords must not.
+    printf '\n  Sign-in details: sudo cat %s\n' "$VIBE_CREDS_FILE" >&2
+  elif [[ -r "$VIBE_CREDS_FILE" ]]; then
     cat "$VIBE_CREDS_FILE" >&2
   else
     printf '\n  %s exists but is mode 600 root-owned; cat it with sudo to view.\n' \

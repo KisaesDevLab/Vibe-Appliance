@@ -437,7 +437,8 @@ _id_recreate() {
   services="$(_id_recreate_services "$slug")"
   [[ -n "$services" ]] || die "could not derive services for ${slug}"
   default_tag="$(_manifest_field "$m" 'data["image"]["defaultTag"]')"
-  export APP_TAG="${default_tag:-latest}"
+  APP_TAG="$(app_image_tag "$slug" "${default_tag:-latest}")"
+  export APP_TAG
   log_step "recreating ${slug} to apply identity settings" services="$services"
   # shellcheck disable=SC2086
   ( cd "$APPLIANCE_DIR" && compose_files "$slug" && docker compose "${COMPOSE_FILES[@]}" up -d --force-recreate --no-deps $services ) \

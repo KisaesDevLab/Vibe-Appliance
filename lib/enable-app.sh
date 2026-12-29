@@ -45,7 +45,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   VIBE_LOG_FILE="${VIBE_LOG_FILE:-${VIBE_LOG_DIR:-${VIBE_DIR}/logs}/enable-app.log}"
   VIBE_LOG_PHASE="${VIBE_LOG_PHASE:-enable-app}"
   # shellcheck source=/dev/null
-  for _f in log.sh compose-files.sh state.sh secrets.sh health-probe.sh identity-check.sh db-bootstrap.sh render-caddyfile.sh render-haproxy.sh; do
+  for _f in log.sh compose-files.sh state.sh secrets.sh health-probe.sh identity-check.sh db-bootstrap.sh render-caddyfile.sh render-haproxy.sh lan-only-cookies.sh; do
     . "${_self_dir}/${_f}"
   done
   log_init
@@ -62,7 +62,7 @@ fi
 _enable_pull() {
   local slug="$1"; shift
   cd "$APPLIANCE_DIR" && compose_files "$slug" && \
-    docker compose "${COMPOSE_FILES[@]}" pull --include-deps "$@"
+    docker compose "${COMPOSE_FILES[@]}" pull --include-deps ${_ENABLE_PULL_POLICY:-} "$@"
 }
 
 # enable_app <slug>
@@ -176,12 +176,18 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
   log_step "pulling images for $slug" services="$services"
   local default_tag
   default_tag="$(_manifest_field "$manifest" 'data["image"]["defaultTag"]')"
-  export APP_TAG="$default_tag"
+  # An app that was rolled back stays on its rollback image (app_image_tag).
+  local run_tag
+  run_tag="$(app_image_tag "$slug" "$default_tag")"
+  export APP_TAG="$run_tag"
   # Output is captured as well as logged, so the failure can say WHY
   # (private image without a token, revoked token, missing image, rate
   # limit) instead of guessing.
-  # A promote (VIBE_ENABLE_SKIP_PULL_IF_PRESENT=1, set by the standby's
-  # place step): the standby pulled the primary's exact images by digest
+  # VIBE_ENABLE_SKIP_PULL_IF_PRESENT=1 means "use the images on this box".
+  # Bootstrap sets it: re-running setup or updating the appliance must not
+  # move an app to a newer version. That is update.sh's job, which takes a
+  # database backup first and can roll back.
+  # A promote sets it too (the standby's place step): the standby pulled the primary's exact images by digest
   # at every sync and tagged them. When all of them are here, use them:
   # no registry round trip while the firm is down, and no newer "latest"
   # than the primary ran.
@@ -190,17 +196,30 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
   # local image must carry that digest; a stale tag left by a failed pull
   # does not count.
   local _have_all=0 _imgs
-  if [[ "${VIBE_ENABLE_SKIP_PULL_IF_PRESENT:-0}" == "1" ]]; then
+  if [[ "${VIBE_ENABLE_SKIP_PULL_IF_PRESENT:-0}" == "1" || "$run_tag" != "$default_tag" ]]; then
     _imgs="$(cd "$APPLIANCE_DIR" && compose_files "$slug" && docker compose "${COMPOSE_FILES[@]}" config --images 2>/dev/null)" || _imgs=""
     # shellcheck disable=SC2086
     if [[ -n "$_imgs" ]] && python3 "${APPLIANCE_DIR}/lib/images_ready.py" "${VIBE_EXPECTED_IMAGES:-}" $_imgs
     then _have_all=1; fi
   fi
+  if (( ! _have_all )) && [[ "$run_tag" != "$default_tag" ]]; then
+    log_warn "$slug was rolled back, but its rollback image is no longer on this box; starting the current version instead" slug="$slug"
+    run_tag="$default_tag"
+    export APP_TAG="$run_tag"
+  fi
+  # Only some images are missing (a tier added by an appliance update, say):
+  # fetch those and leave the ones here alone. Not for a promote, where an
+  # image that is here but is not the primary's must be fetched again.
+  local _ENABLE_PULL_POLICY=""
+  if [[ "${VIBE_ENABLE_SKIP_PULL_IF_PRESENT:-0}" == "1" && -z "${VIBE_EXPECTED_IMAGES:-}" ]] \
+     && docker compose pull --help 2>/dev/null | grep -q -- '--policy'; then
+    _ENABLE_PULL_POLICY="--policy=missing"
+  fi
   local _pull_out
   _pull_out="$(mktemp)"
+  # shellcheck disable=SC2086  # $services is a list
   if (( _have_all )); then
-    log_info "every image for $slug is already on this box (pulled at the last sync); not contacting the registry" slug="$slug"
-  # shellcheck disable=SC2086
+    log_info "every image for $slug is already on this box; not contacting the registry" slug="$slug"
   # pull_watched (lib/compose-files.sh) stops and retries a stalled
   # download; an enable started from the console would otherwise hang.
   elif ! pull_watched "$_pull_out" _enable_pull "$slug" $services; then
@@ -402,12 +421,12 @@ print((json.load(open('${manifest}')).get('runtime') or 'appliance'))
     fi
   fi
 
-  _state_app_set "$slug" enabled true status running image_tag "$default_tag"
+  _state_app_set "$slug" enabled true status running image_tag "$run_tag"
   # Clear any stale failure messages from a prior enable attempt. Without
   # this the admin card renders a "compose up failed" banner alongside
   # the running badge after a successful retry, because _state_app_set
   # only merges keys — it never removes them.
-  _state_app_clear_keys "$slug" error update_error swap_dirty db_dirty
+  _state_app_clear_keys "$slug" error update_error swap_dirty db_dirty update_interrupted
   if [[ -n "$identity_problems" ]]; then
     _state_app_set "$slug" error "routes: $(head -1 <<<"$identity_problems")"
   fi
@@ -1461,7 +1480,7 @@ _render_app_env() {
   # straight from appliance.env (settings-save writes it there). Blank or
   # unknown → single-host, so a pre-existing install with no
   # DOMAIN_ROUTING_MODE line is unchanged.
-  routing_mode="$(_extract_env_value "${VIBE_ENV_DIR}/appliance.env" DOMAIN_ROUTING_MODE)"
+  routing_mode="$(_extract_env_value "${VIBE_ENV_DIR}/appliance.env" DOMAIN_ROUTING_MODE | tr -d "\"'[:space:]")"
   routing_mode="${routing_mode//[[:space:]]/}"
   [[ "$routing_mode" == "subdomain-per-app" ]] || routing_mode="single-host"
 
@@ -1875,7 +1894,7 @@ print(json.dumps(d))
   # must know how it is reached (vibe-auth derives issuer URLs from them)
   # does not need a bespoke stanza here. Passed via the environment so the
   # positional argv below stays untouched.
-  VIBE_RENDER_ROUTING_MODE="$mode" VIBE_RENDER_DOMAIN_ROUTING_MODE="$routing_mode" \
+  if ! VIBE_RENDER_ROUTING_MODE="$mode" VIBE_RENDER_DOMAIN_ROUTING_MODE="$routing_mode" \
   VIBE_RENDER_SURFACE_URLS="$surface_urls_json" \
   VIBE_RENDER_APP_DATABASE_URL="$app_database_url" \
   python3 - "$tmpl" "$tmp" \
@@ -1956,11 +1975,23 @@ for _name, _value in (json.loads(generated_json) or {}).items():
 with open(dst, "w") as f:
     f.write(body)
 PYEOF
+  then
+    # Checked by hand: the callers run this function with `||`, which turns
+    # errexit off in here. Going on would put an empty file (a full disk) over
+    # the live one, and the app's encryption keys with it.
+    rm -f "$tmp"
+    log_error "could not write the new settings of $slug; $out is unchanged. Diagnose: df -h ${out%/*}" slug="$slug"
+    return 1
+  fi
 
   # Carry operator values forward (see _merge_env_render).
-  _merge_env_render "$src" "$tmp" "$manifest"
+  if ! _merge_env_render "$src" "$tmp" "$manifest" || [[ ! -s "$tmp" ]]; then
+    rm -f "$tmp"
+    log_error "could not carry the existing settings of $slug over; $out is unchanged. Diagnose: df -h ${out%/*}" slug="$slug"
+    return 1
+  fi
 
-  mv "$tmp" "$out"
+  mv "$tmp" "$out" || { rm -f "$tmp"; return 1; }
   chmod 600 "$out"
   log_info "rendered $out" slug="$slug"
 }

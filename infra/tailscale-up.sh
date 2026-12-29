@@ -116,8 +116,14 @@ print(d["Self"]["DNSName"].rstrip("."))' 2>/dev/null || echo unknown)"
   fi
 
   log_step "authenticating tailscale (this may take 5-10 seconds)"
-  if ! tailscale up --authkey="$AUTHKEY" --hostname="${TS_HOSTNAME:-$(hostname)}" \
-       >>"$VIBE_LOG_FILE" 2>&1; then
+  # From a file, not an argument: arguments are visible to every user in `ps`.
+  local _key_file _ts_rc=0
+  _key_file="$(mktemp)"   # mktemp makes it readable by root only
+  printf '%s' "$AUTHKEY" >"$_key_file"
+  tailscale up --authkey="file:$_key_file" --hostname="${TS_HOSTNAME:-$(hostname)}" \
+       >>"$VIBE_LOG_FILE" 2>&1 || _ts_rc=$?
+  rm -f "$_key_file"
+  if (( _ts_rc != 0 )); then
     die "tailscale up failed. Check $VIBE_LOG_FILE; common cause is an expired or single-use authkey already consumed."
   fi
   log_ok "tailscale up: $(tailscale status | head -1)"

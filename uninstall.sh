@@ -156,7 +156,10 @@ stop_containers() {
     # Sweep up anything else that started with `vibe-` (per-app
     # overlays whose compose files might already be gone).
     local stragglers
-    stragglers="$(docker ps -aq --filter name=^vibe- 2>/dev/null || true)"
+    # Not another orchestrator's (compose project vibe-sentinel): those hold
+    # the firm's compliance records and have their own uninstaller.
+    stragglers="$(docker ps -a --filter name=^vibe- --format '{{.ID}}|{{.Label "com.docker.compose.project"}}' 2>/dev/null \
+      | awk -F'|' '$2=="" || $2=="vibe" || $2=="vibe-drill" {print $1}' || true)"
     if [[ -n "$stragglers" ]]; then
       docker rm -f $stragglers 2>/dev/null || true
     fi
@@ -184,7 +187,7 @@ remove_images() {
     # old `vibe-` pattern skipped entirely, leaving ~3 images behind on
     # a --remove-data or --full uninstall.
     docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
-      | grep -E '^ghcr\.io/kisaesdevlab/vibe' \
+      | grep -E '^ghcr\.io/kisaesdevlab/vibe' | grep -vE '/vibe-sentinel' \
       | xargs -r docker rmi -f 2>/dev/null || true
     ok "vibe images gone (use 'docker image prune -a' for a deeper sweep)"
   fi
@@ -198,100 +201,60 @@ remove_network() {
   fi
 }
 
-# ---- foreign-runtime data ----------------------------------------------
+# ---- foreign runtimes (Vibe Sentinel) -----------------------------------
 
-# Units another orchestrator installs keep their data outside /opt/vibe, so
-# `remove_data` never touches it. That is correct - but it also means an
-# operator who wipes this appliance can be left believing Sentinel went with
-# it. Worse, some of what Sentinel holds must OUTLIVE the tool: incident
-# records, reports, attestations and evidence are the firm's compliance
-# artifacts, retained indefinitely, and several of them have to survive by
-# years.
+# Units another orchestrator installs (manifest runtime other than
+# "appliance") run in their own compose project, vibe-<runtime>, with their
+# data outside /opt/vibe. This script leaves them alone: their containers,
+# images, volumes and settings. What Sentinel holds must OUTLIVE the tool:
+# incident records, reports, attestations and evidence are the firm's
+# compliance artifacts, kept for years.
 #
-# So: run each foreign manifest's declared preUninstallExport, and say plainly
-# what this script cannot reach. It exports; it does not remove. Removing
-# Sentinel is Sentinel's own uninstall.sh, which exports first and takes a
-# typed confirmation to skip.
-export_foreign_runtimes() {
+# A full uninstall removes Docker, which would leave such a stack unable to
+# run or to export its data. So it is refused until the unit's own
+# uninstaller, which exports first, has run. Checked before anything is
+# stopped. The manifest's preUninstallExport is shown, never executed:
+# Sentinel's command also removes Sentinel, and asks questions first.
+_foreign_runtimes() { # prints one runtime per line
   local manifests="${APPLIANCE_DIR}/console/manifests"
-  [[ -d "$manifests" ]] || return 0
-  command -v python3 >/dev/null 2>&1 || return 0
-
-  local rows
-  rows="$(python3 - "$manifests" <<'PYEOF' 2>/dev/null || true
-import json, os, sys
-d = sys.argv[1]
+  [[ -d "$manifests" ]] && command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$manifests" <<'PYEOF' 2>/dev/null || true
+import json, os, re, sys
 seen = set()
-for f in sorted(os.listdir(d)):
+for f in sorted(os.listdir(sys.argv[1])):
     if not f.endswith(".json") or f.startswith("_"):
         continue
     try:
-        m = json.load(open(os.path.join(d, f), encoding="utf-8"))
+        r = json.load(open(os.path.join(sys.argv[1], f), encoding="utf-8")).get("runtime") or "appliance"
     except Exception:
         continue
-    if (m.get("runtime") or "appliance") == "appliance":
-        continue
-    exp = m.get("preUninstallExport") or {}
-    cmd = exp.get("command")
-    if not cmd:
-        continue
-    if not all(isinstance(a, str) for a in cmd):
-        continue
-    key = "".join(cmd)
-    if key in seen:
-        continue
-    seen.add(key)
-    #  between argv elements, tabs between fields: the command is handed
-    # back as a VECTOR, never as a string a shell could re-parse.
-    print("%s	%s	%s" % (m.get("runtime"), key, exp.get("description", "")))
+    if r != "appliance" and r not in seen and re.fullmatch(r"[a-z][a-z0-9-]*", r):
+        seen.add(r)
+        print(r)
 PYEOF
-)"
-  [[ -n "$rows" ]] || return 0
+}
 
-  local runtime cmd desc
-  while IFS=$'	' read -r runtime cmd desc; do
-    [[ -n "$cmd" ]] || continue
-    step "exporting ${runtime} data before this appliance is removed"
-    note "  $desc"
-    local dir="/opt/vibe-${runtime}-installer"
-    if [[ ! -d "$dir" ]]; then
-      warn "${runtime} installer not found at $dir - nothing exported from here."
-      note  "  If ${runtime} IS installed on this host, export it yourself BEFORE removing anything:"
-      note  "    sudo bash <its installer>/uninstall.sh"
-      continue
-    fi
-    # NOT eval. `cmd` comes from a manifest, and manifests are DATA - the
-    # design intends them to arrive from each app's own repository. Running
-    # `eval` on that content would make any manifest able to execute arbitrary
-    # shell as root during an uninstall, and would break on a legitimate path
-    # containing a space besides. Split the NUL-ish separator back into an
-    # argv array and exec it directly.
-    local -a argv=()
-    local _a
-    while IFS= read -r -d $'' _a || [[ -n "$_a" ]]; do
-      argv+=("$_a")
-    done < <(printf '%s' "$cmd")
-    if [[ ${#argv[@]} -eq 0 ]]; then
-      warn "${runtime} preUninstallExport has an empty command; nothing run."
-      continue
-    fi
-    # </dev/null: an export command that reads stdin (docker exec -i is
-    # this codebase's norm) would otherwise drain the loop's remaining
-    # runtime rows — silently skipping later exports right before
-    # destructive removal.
-    if ( cd "$dir" && "${argv[@]}" </dev/null ); then
-      ok "${runtime} data exported"
+check_foreign_runtimes() { # <data|full>
+  local level="$1" runtime found=0
+  while IFS= read -r runtime; do
+    [[ -n "$runtime" ]] || continue
+    [[ -e "${VIBE_FOREIGN_ETC:-/etc}/vibe-${runtime}/config.json" \
+       || -n "$(docker ps -aq --filter "label=com.docker.compose.project=vibe-${runtime}" 2>/dev/null || true)" ]] || continue
+    if [[ "$level" == "full" ]]; then
+      found=1
+      warn "Vibe ${runtime^} is installed on this server. A full uninstall removes Docker, and with it any way to run it or export its data."
+      note "  Remove it first. Its own uninstaller exports the firm's compliance records before it deletes anything:"
+      note "    sudo bash /opt/vibe-${runtime}-installer/uninstall.sh"
+      note "  Then run this again."
     else
-      warn "${runtime} export reported errors - check its output above."
-      note  "  Do NOT continue a destructive uninstall until you have a copy of the"
-      note  "  firm's compliance artifacts; several must outlive the tool by years."
+      note "Vibe ${runtime^} is installed on this server and is left as it is, with its data. Its sign-in through Vibe Auth stops working."
+      note "  To remove it too (it exports the firm's compliance records first): sudo bash /opt/vibe-${runtime}-installer/uninstall.sh"
     fi
-  done <<< "$rows"
-
-  note ""
-  note "This script does not remove ${runtime:-that} stack: it lives in its own compose"
-  note "project with its own volumes. Remove it with its own uninstaller when you"
-  note "are ready, which exports again before it deletes anything."
+  done < <(_foreign_runtimes)
+  if (( found )); then
+    echo "Nothing was changed." >&2
+    exit 1
+  fi
 }
 
 # ---- step 2: data + env -----------------------------------------------
@@ -301,6 +264,9 @@ remove_data() {
   rm -rf "${VIBE_DIR}/data" "${VIBE_DIR}/env" \
          "${VIBE_DIR}/state.json" "${VIBE_DIR}/state.json.lock" \
          "${VIBE_DIR}/CREDENTIALS.txt" "${VIBE_DIR}/logs"
+  # A standby's copy of the firm's data and its keys, the saved GitHub token,
+  # and queued host actions.
+  rm -rf "${VIBE_DIR}/standby" "${VIBE_DIR}/docker" "${VIBE_DIR}/host-actions"
   ok "appliance state wiped"
 }
 
@@ -321,6 +287,20 @@ remove_standby_boot_hold() {
         /etc/systemd/system/vibe-standby-boot-release.timer
   systemctl daemon-reload 2>/dev/null || true
   ok "boot-hold units removed"
+}
+
+remove_host_integration() {
+  step "removing the host-action runner, the login menu and the firewall rules"
+  systemctl disable --now vibe-host-runner.path 2>/dev/null || true
+  rm -f /etc/systemd/system/vibe-host-runner.path /etc/systemd/system/vibe-host-runner.service \
+        /etc/profile.d/vibe-menu.sh
+  systemctl daemon-reload 2>/dev/null || true
+  # Keeps UFW itself, and the SSH and web rules, as they are.
+  if [[ -f "${APPLIANCE_DIR}/lib/ufw-rules.sh" ]]; then
+    bash "${APPLIANCE_DIR}/lib/ufw-rules.sh" --remove >/dev/null 2>&1 \
+      || warn "could not remove every firewall rule; see: sudo ufw status numbered"
+  fi
+  ok "host integration removed (UFW stays on, with SSH and the web ports open)"
 }
 
 remove_cockpit() {
@@ -426,27 +406,28 @@ case "$LEVEL" in
     ;;
 
   data)
-    confirm "About to STOP all vibe containers AND DELETE /opt/vibe/data + /opt/vibe/env. Any Cloudflare Tunnel provisioned by this appliance will also be deleted from your Cloudflare account." "YES"
+    check_foreign_runtimes data
+    confirm "About to STOP all vibe containers AND DELETE /opt/vibe/data + /opt/vibe/env, and on a standby its copy of the firm's data. Any Cloudflare Tunnel provisioned by this appliance will also be deleted from your Cloudflare account." "YES"
     cleanup_cloudflare
     stop_containers
     remove_images
     remove_network
-    export_foreign_runtimes
     remove_data
     ok "done. Re-run /opt/vibe/appliance/bootstrap.sh for a fresh install."
     ;;
 
   full)
+    check_foreign_runtimes full
     confirm "About to perform a FULL UNINSTALL: Cloudflare tunnel state, containers, images, data, env, Docker, Cockpit, Tailscale, Avahi, Claude Code (npm package only — Node preserved), the CLI symlink, and /opt/vibe." "YES"
     confirm "Final confirm — this is destructive and not reversible without re-running curl|bash from scratch." "I AM SURE"
     cleanup_cloudflare
     stop_containers
     remove_images
     remove_network
-    export_foreign_runtimes
     remove_data
     remove_cli_symlink
     remove_standby_boot_hold
+    remove_host_integration
     remove_cockpit
     remove_avahi
     remove_claude_code

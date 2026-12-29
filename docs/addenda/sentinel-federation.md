@@ -275,11 +275,13 @@ equivalent gate — so it must not be the thing that moves them.
   an answer.
 - *`core` cannot be disabled.* Turning it off is a teardown, so it is refused
   outright and pointed at `uninstall.sh`, which exports first.
-- *`preUninstallExport`.* This appliance's `uninstall.sh` runs each foreign
-  manifest's declared export before `--remove-data` or `--full` deletes
-  anything, and says plainly what it cannot reach. Sentinel's data lives
-  outside `/opt/vibe`, so nothing here would otherwise touch it — and some of
-  what it holds must outlive the tool by years.
+- *`preUninstallExport`.* This appliance's `uninstall.sh` leaves Sentinel
+  alone: its containers, images and data stay. `--full` removes Docker, so it
+  refuses while Sentinel is installed and prints Sentinel's own uninstall
+  command, which exports first. It never runs the manifest's command itself:
+  that command also removes Sentinel, and asks questions first. (Until
+  2026-12-28 it did run it, without a terminal, so nothing was exported, and it
+  then removed Sentinel's containers and images.)
 - *`hostPrereqs`.* Checked before enable: `vm.max_map_count`, kernel version
   and BTF, `auditd`, time sync. Each failure carries the command that fixes it.
   OpenSearch simply will not start below the map-count floor, and finding that

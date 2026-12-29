@@ -184,10 +184,9 @@ their first run:
   `preUninstallExport.command` into a string and `eval`-ed it as root. Manifests
   are *data* — the design intends them to arrive from each app's own repository
   — so that was arbitrary code execution from a manifest, and it broke on any
-  path containing a space besides. Now split back into an argv vector and
-  exec'd directly. `manifest-injection.sh` proves it: a manifest whose command
-  contains `hi; touch /tmp/PWNED` prints the string instead of running it, while
-  a legitimate multi-argument command still executes.
+  path containing a space besides. `uninstall.sh` now runs no manifest content
+  at all; `tests/bootstrap/uninstall.test.js` proves that a manifest's command
+  is not executed.
 - **Customer-landing exposure.** All nine Sentinel manifests defaulted to
   `userFacing: true`, and `userFacing !== false` is the *only* manifest-level
   gate on both the public landing endpoint and the Settings → Customer landing

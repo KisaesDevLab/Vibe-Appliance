@@ -171,7 +171,9 @@ Install Ubuntu 24.04 LTS Server (server, not desktop). Make sure:
 - The hostname is something other than `localhost` (e.g. `vibe`)
 - You can SSH in with sudo access
 
-Minimum hardware: 2 GiB RAM, 2 vCPU equivalents, 20 GiB free disk.
+Minimum hardware: an Intel or AMD (x86_64) processor, 2 GiB RAM, 2 vCPU
+equivalents, 20 GiB free disk. ARM machines are not supported: most Vibe
+apps are published for x86_64 only.
 Recommended for all eight apps: 4+ GiB RAM, 50 GiB free disk.
 
 ---
@@ -898,7 +900,8 @@ A full-screen menu opens. Use the arrow keys and Enter, and Esc or
   and start one again. The main screen warns when one is down; if the
   web server (Caddy) is down, no app address works;
 - run the health check;
-- update the appliance, see how the last update went and how to undo it;
+- update the appliance, see how the last update went and how to undo it
+  (apps stay on the version they run; update each one on its card);
 - see Vibe Standby and Cloudflare Tunnel status, and switch session
   cookies for the emergency ports;
 - diagnose slow or failing downloads (Network → Diagnose);

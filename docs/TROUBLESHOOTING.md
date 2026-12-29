@@ -561,6 +561,28 @@ sudo cat /opt/vibe/env/shared.env | grep -v PASS
 If logs show a permission error on `/opt/vibe/data/console`, run
 `sudo mkdir -p /opt/vibe/data/console && sudo chown root:root /opt/vibe/data/console`.
 
+### `shared.env is missing or empty, but this box already has a database`
+
+The file with the database password and the encryption keys is gone, and
+setup refuses to make new ones: they would lock every app out of its own
+data. Nothing was changed.
+
+**Fix:** put the newest copy back, then run setup again:
+```
+sudo ls -lt /opt/vibe/env/shared.env.bak.*
+sudo cp -p /opt/vibe/env/shared.env.bak.<date> /opt/vibe/env/shared.env
+sudo bash /opt/vibe/appliance/bootstrap.sh
+```
+No copy there? Restore the `env` folder from your backup.
+
+### Forgot the admin password that was set in the console
+
+Set a new one on the server. It replaces the one set in the console:
+```
+sudo nano /opt/vibe/env/shared.env      # change CONSOLE_ADMIN_PASSWORD
+cd /opt/vibe/appliance && sudo docker compose up -d --force-recreate console
+```
+
 ### Bootstrap got killed (Ctrl-C, network drop, etc.)
 
 Re-run the same install command. Bootstrap is idempotent — phases

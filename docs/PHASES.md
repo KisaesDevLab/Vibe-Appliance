@@ -3211,3 +3211,38 @@ Append to this list as phases complete. Format:
     template has the addresses and keys to read `GET /api/qms-summary` from
     Vibe Backup and the console. QMS 0.2.0 uses them. 0.1.2 ignores them.
   - **Not verified.** No fresh Ubuntu host, real Vibe Auth or Cloudflare.
+- **2026-12-28 — Full review of the repo (fix).** Findings were reproduced
+  before they were fixed.
+  - **Data and keys.** `shared.env` is written once, checked, and never
+    removed first; setup refuses when it is missing on a box that has a
+    database. A re-run keeps `TUNNEL_TOKEN`. App env files survive a failed
+    render. A rollback tests the dump before it drops a database.
+  - **Updates.** Re-running bootstrap no longer moves apps to newer images. A
+    rolled-back app stays rolled back through enable and Settings. Update
+    checks record a new version. An interrupted app or appliance update can be
+    run again and still knows the version to go back to.
+  - **Standby.** Promote re-checks that the primary is down, stops a running
+    sync, and cannot be cancelled underneath itself. Pruning keeps the copy in
+    use. A version the standby never moved to is reported.
+  - **Console.** A handler that throws answers 500 and releases its lock. Host
+    commands time out. A changed `CONSOLE_ADMIN_PASSWORD` replaces the one set
+    in the console. A failed mode switch restores the bind address. Log pages
+    no longer put `.log` in a URL.
+  - **Uninstall.** Sentinel's containers and images stay, and `--full` refuses
+    while it is installed. A Cloudflare tunnel found by name is deleted only if
+    all its hostnames are this box's.
+  - **Secrets.** Not printed into logs or passed as arguments.
+  - **Contract.** `preUninstallExport` is no longer run by `uninstall.sh`; the
+    manifest field stays. `tests/federation/manifest-injection.sh` tested that
+    call and is gone; `tests/bootstrap/uninstall.test.js` replaces it.
+  - **Dependencies.** HAProxy 3.2; standby on zod 4 and nodemailer 11 (mail
+    tested over plain SMTP, not TLS).
+  - **Behaviour change.** Settings refuses a value with `$` or ` #`: Compose
+    would change it on the way to the app. The firm name is exempt.
+  - **Verified.** Linux containers: the console suite, run as a normal
+    user (888 pass, 1 skipped), and
+    the standby suite with real restic and Postgres (180 pass). Both images
+    build and the console starts. The rendered Caddy and HAProxy files are
+    valid for every app in every mode.
+  - **Not verified.** No fresh Ubuntu host, two real boxes, or real Cloudflare,
+    Tailscale or Vibe Auth.

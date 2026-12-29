@@ -251,6 +251,10 @@ _local_digest() {
 # pinned to whatever digest was in the new release if a rollback ever
 # fired. Apps that don't declare extras (8/9 today) keep the prior
 # two-image behavior — the loop is just a no-op for them.
+#
+# An image the manifest pins to a version (goauthentik/server:2026.8.2) is
+# left out: the overlay names that exact version whatever APP_TAG says, so it
+# has no "latest" to check and needs no rollback tag.
 _manifest_images() {
   local file="$1"
   python3 - "$file" <<'PYEOF'
@@ -258,13 +262,15 @@ import json, sys
 with open(sys.argv[1]) as f:
     m = json.load(f)
 img = m.get("image", {})
+def pinned(spec):
+    return ":" in spec.rsplit("/", 1)[-1]
 for key in ("server", "client"):
-    if img.get(key):
+    if img.get(key) and not pinned(img[key]):
         print(f"{key}={img[key]}")
 for extra in img.get("extras") or []:
     name = extra.get("name")
     spec = extra.get("image")
-    if name and spec:
+    if name and spec and not pinned(spec):
         print(f"{name}={spec}")
 PYEOF
 }
@@ -387,14 +393,14 @@ for slug, e in (s.get('apps',{}) or {}).items():
     while IFS= read -r ev; do
       [[ -z "$ev" ]] && continue
       printf '%s\n' "$ev"
-      if printf '%s' "$ev" | grep -q '"status":"update_available"'; then
+      if printf '%s' "$ev" | grep -qE '"status": ?"update_available"'; then
         has_update="true"
         any_update_available="true"
       fi
-      if printf '%s' "$ev" | grep -q '"status":"check_failed"'; then
+      if printf '%s' "$ev" | grep -qE '"status": ?"check_failed"'; then
         check_failed="true"
       fi
-      if printf '%s' "$ev" | grep -q '"status":"never_pulled"'; then
+      if printf '%s' "$ev" | grep -qE '"status": ?"never_pulled"'; then
         saw_never_pulled="true"
       fi
     done < <(_check_one "$slug")
@@ -604,7 +610,17 @@ cmd_update() {
     # Remember exactly which dump belongs to this update so a later
     # --rollback --with-db restores THIS one, not whatever file happens
     # to be newest by mtime.
-    _state_app_set "$slug" last_backup "$backup_path"
+    local _prev_backup
+    _prev_backup="$(_state_app_field "$slug" last_backup)"
+    if [[ "$(_state_app_field "$slug" update_interrupted)" == "True" && -n "$_prev_backup" && -f "$_prev_backup" ]]; then
+      # The last update stopped after its migrations started, so the dump
+      # just taken may already hold the new schema. The one from before that
+      # update is still the way back.
+      log_warn "the last update of $slug did not finish; keeping its backup as the way back: ${_prev_backup}. The one just taken: ${backup_path}" slug="$slug"
+      backup_path="$_prev_backup"
+    else
+      _state_app_set "$slug" last_backup "$backup_path"
+    fi
   fi
 
   # Step 4: stop app containers (data volumes preserved).
@@ -613,6 +629,11 @@ cmd_update() {
          compose_files "$slug" && docker compose "${COMPOSE_FILES[@]}" stop $services ) >>"$VIBE_LOG_FILE" 2>&1; then
     log_warn "compose stop reported errors — continuing"
   fi
+
+  # From here until the end the new version may be what is running and the
+  # database may be migrated. Recorded first, so that an update cut off here
+  # (reboot, kill) keeps its rollback image and its backup when re-run.
+  _state_app_set "$slug" swap_dirty true update_interrupted true
 
   # Step 5: run migrations against the new image (if declared).
   # (Failure paths below share _rollback_and_die: roll back, then die
@@ -663,7 +684,7 @@ cmd_update() {
   # The app's migrations may have upgraded the extension.
   db_fix_search_path || log_warn "$_DB_SEARCH_PATH_HINT"
 
-  _state_app_set "$slug" status running update_available false image_tag "$default_tag" db_dirty false swap_dirty false
+  _state_app_set "$slug" status running update_available false image_tag "$default_tag" db_dirty false swap_dirty false update_interrupted false
   _state_app_history_append "$slug" "succeeded" "$current_tag" "$default_tag" ""
   log_ok "update succeeded for $slug" tag="$default_tag"
 }
@@ -803,6 +824,7 @@ cmd_rollback() {
     if [[ -z "$chosen_backup" ]]; then
       die "--with-db was passed but no backup exists under $backup_dir — nothing was changed; the app keeps running." "Re-run without --with-db for an image-only rollback."
     fi
+    gzip -t "$chosen_backup" 2>>"$VIBE_LOG_FILE" || die "the backup $chosen_backup is damaged or incomplete — nothing was changed; the app keeps running." "Pick another one: ls -lt $backup_dir/ and pass it as --with-db=<file>"
     db_name="$(_manifest_field "$manifest" 'data["database"]["name"]')"
   fi
 
@@ -814,9 +836,9 @@ cmd_rollback() {
     log_step "restoring DB from $chosen_backup"
     if ! _pg_restore_for_app "$slug" "$db_name" "$chosen_backup" "$manifest"; then
       _state_app_set "$slug" db_dirty true
-      die "DB restore from $chosen_backup failed — see $VIBE_LOG_FILE. Containers are stopped; fix the cause, then re-run: sudo bash /opt/vibe/appliance/update.sh $slug --rollback --with-db"
+      die "DB restore from $chosen_backup failed — see $VIBE_LOG_FILE. Containers are stopped; fix the cause, then re-run: sudo bash /opt/vibe/appliance/update.sh $slug --rollback --with-db=$chosen_backup"
     fi
-    _state_app_set "$slug" db_dirty false
+    _state_app_set "$slug" db_dirty false update_interrupted false
     log_ok "database restored from pre-update backup"
   fi
 
@@ -884,8 +906,10 @@ _do_pull() {
   # stops making progress; rc 124 = stalled on every try.
   _update_pull() {
     local s="$1"; shift
-    cd "$APPLIANCE_DIR" && compose_files "$s" && docker compose "${COMPOSE_FILES[@]}" pull "$@"
+    cd "$APPLIANCE_DIR" && compose_files "$s" && docker compose "${COMPOSE_FILES[@]}" pull --include-deps "$@"
   }
+  # --include-deps, as in enable-app.sh: tiers no route points at (a worker,
+  # a renderer, a sidecar) are versioned with the app and must move with it.
   # shellcheck disable=SC2086
   pull_watched "$_PULL_OUT" _update_pull "$slug" $services || rc=$?
   cat "$_PULL_OUT" >>"$VIBE_LOG_FILE" 2>/dev/null || true
@@ -974,6 +998,15 @@ _tag_rollback() {
   [[ "${_tr_missed:-0}" -eq 0 ]]
 }
 
+# One field of state.apps.<slug>; empty when absent. Booleans print as True/False.
+_state_app_field() {
+  python3 - "$VIBE_STATE_FILE" "$1" "$2" <<'PYEOF' 2>/dev/null || true
+import json, sys
+v = ((json.load(open(sys.argv[1])).get("apps") or {}).get(sys.argv[2]) or {}).get(sys.argv[3])
+print("" if v is None else v)
+PYEOF
+}
+
 _pg_dump_for_app() {
   local slug="$1" db_name="$2"
   local backup_dir="${VIBE_DIR}/data/apps/${slug}/pre-update-backups"
@@ -990,8 +1023,8 @@ _pg_dump_for_app() {
   fi
   printf '%s' "$out"
 
-  # Retain last 5 backups only.
-  ls -1t "${backup_dir}"/*.sql.gz 2>/dev/null | tail -n +6 | xargs -r rm -f --
+  # Retain last 5 backups only, and always the recorded way back.
+  ls -1t "${backup_dir}"/*.sql.gz 2>/dev/null | tail -n +6 | { grep -vxF -- "$(_state_app_field "$slug" last_backup)" || true; } | xargs -r rm -f --
 }
 
 _manifest_has_migrations() {
@@ -1180,6 +1213,8 @@ _do_rollback() {
       _db_restored=1
     fi
   fi
+  # The old data is back (or there was none to restore).
+  (( rc == 0 )) && _state_app_set "$slug" update_interrupted false
 
   # Restart with rollback tag.
   export APP_TAG="vibe-rollback-${slug}"
@@ -1237,6 +1272,8 @@ _identity_recheck_after_restore() {
 _pg_restore_for_app() {
   local slug="$1" db_name="$2" backup_path="$3" manifest="$4"
   local role owner="" connect=""
+  # Before anything is dropped: a truncated dump must not cost the database.
+  gzip -t "$backup_path" 2>>"$VIBE_LOG_FILE" || { log_error "the backup $backup_path is damaged or incomplete; the database was left as it is"; return 1; }
   # Read before anything is dropped. A role that does not exist is left out:
   # CREATE DATABASE would fail on it with the old database already gone.
   for role in $(_manifest_field "$manifest" '" ".join(r for r in (data.get("database",{}).get(k) for k in ("user","appUser")) if r)'); do

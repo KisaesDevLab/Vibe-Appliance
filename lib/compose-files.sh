@@ -66,6 +66,22 @@ compose_files() {
   return 0
 }
 
+# app_image_tag <slug> <default-tag>
+#
+# The tag this app is meant to run on. After a rollback that is the rollback
+# tag, and it stays so until the operator updates the app: recreating it on
+# the default tag would silently put back the version that was rolled back,
+# with no database backup.
+app_image_tag() {
+  local slug="$1" default="$2" tag=""
+  tag="$(python3 - "${VIBE_STATE_FILE:-${VIBE_DIR:-/opt/vibe}/state.json}" "$slug" <<'PYEOF' 2>/dev/null
+import json, sys
+print(((json.load(open(sys.argv[1])).get("apps") or {}).get(sys.argv[2]) or {}).get("image_tag") or "")
+PYEOF
+)" || tag=""
+  if [[ "$tag" == "vibe-rollback-${slug}" ]]; then printf '%s' "$tag"; else printf '%s' "$default"; fi
+}
+
 # pull_failure_hint <captured-output-file>
 #
 # One line saying why an image pull failed and what to do, from the

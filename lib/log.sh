@@ -24,6 +24,12 @@ VIBE_LOG_DIR="${VIBE_LOG_DIR:-${VIBE_DIR}/logs}"
 VIBE_LOG_FILE="${VIBE_LOG_FILE:-${VIBE_LOG_DIR}/bootstrap.log}"
 VIBE_LOG_PHASE="${VIBE_LOG_PHASE:-bootstrap}"
 
+# Every app shares one compose project, so any call that names one overlay
+# sees the other apps as "orphans" and prints advice to add --remove-orphans,
+# which would delete them all. Every script that runs compose sources this
+# file. lib/prune-orphans.sh is the safe sweep.
+export COMPOSE_IGNORE_ORPHANS=1
+
 # ANSI colours, disabled when stdout isn't a TTY or NO_COLOR is set.
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
   _C_RESET=$'\033[0m'

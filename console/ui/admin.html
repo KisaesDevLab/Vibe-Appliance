@@ -674,6 +674,9 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         renderHostServices((hostServices && hostServices.host_services) || []);
         document.getElementById('now').textContent =
           'Snapshot at ' + (status.now || new Date().toISOString());
+        // A console restart fails one poll; that message must not outlive it.
+        const stale = document.getElementById('error');
+        if (stale.textContent.startsWith('Could not load: ')) stale.hidden = true;
       } catch (err) {
         const el = document.getElementById('error');
         el.textContent = 'Could not load: ' + err.message;
@@ -1617,11 +1620,19 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
 
     async function clearTranscript(slug, id) {
       if (!id) return;
+      // The button stays until the server says the file is gone: the log may
+      // hold a one-time credential.
+      let problem = '';
       try {
-        await fetch('/api/v1/host-actions/' + encodeURIComponent(id) + '/log', {
+        const r = await fetch('/api/v1/host-actions/' + encodeURIComponent(id) + '/log', {
           method: 'DELETE', credentials: 'same-origin',
         });
-      } catch (_) { /* transient; the button stays for a retry */ return; }
+        if (!r.ok) problem = 'HTTP ' + r.status;
+      } catch (err) { problem = err.message; }
+      if (problem) {
+        alert('The transcript was NOT cleared (' + problem + '). It may still show a one-time credential. Try again, or on the server: sudo rm /opt/vibe/logs/host-actions/' + id + '.log');
+        return;
+      }
       _transcriptPending.delete(slug);
       _lastOutput.set(slug, '(transcript cleared — the break-glass credential now lives only in the firm password manager)');
       await refresh();
@@ -2273,6 +2284,12 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         // No ".log" in the URL: filters in front of the site often block it.
         const r = await fetch('/api/v1/logs/' + encodeURIComponent(name.replace('.log', '')) + '?lines=300',
                               { credentials: 'same-origin' });
+        if (r.status === 403) {
+          throw new Error('HTTP 403 — the request was refused before it reached the console.\n'
+            + 'Likely cause: a security rule in front of this site (Cloudflare or another proxy).\n'
+            + 'Read the log on the server: sudo tail -n 300 /opt/vibe/logs/' + name + '\n'
+            + 'To fix it: in Cloudflare, open Security → Events, find the blocked request, and add an exception for that rule.');
+        }
         if (!r.ok) throw new Error('HTTP ' + r.status);
         const text = await r.text();
         logTail.textContent = text || '(empty)';
@@ -2281,15 +2298,10 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         logTail.scrollTop = logTail.scrollHeight;
       } catch (err) {
         logTail.textContent = 'error: ' + err.message;
+        logMeta.textContent = 'could not load ' + name;
       }
     }
 
-        if (r.status === 403) {
-          throw new Error('HTTP 403 — the request was refused before it reached the console.\n'
-            + 'Likely cause: a security rule in front of this site (Cloudflare or another proxy).\n'
-            + 'Read the log on the server: sudo tail -n 300 /opt/vibe/logs/' + name + '\n'
-            + 'To fix it: in Cloudflare, open Security → Events, find the blocked request, and add an exception for that rule.');
-        }
     loadLogList();
     setInterval(loadLogList, 30000);
   </script>

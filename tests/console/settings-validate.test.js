@@ -121,3 +121,10 @@ test('every shipped Tier-1 default passes its own rule, and every toggle accepts
   }
   assert.deepEqual(failures, []);
 });
+
+test('a value Docker Compose would change is refused; the firm name is free text', () => {
+  const v = (key, value, validate) => require('../../console/lib/settings-validate').validateSettingValue({ key, label: key, validate }, value, {});
+  for (const bad of ['pa$$word', 'pass #1', 'a\t#b']) assert.match(v('SMTP_PASSWORD', bad), /dollar sign/, bad);
+  for (const ok of ['pass#1', 'a-b_c!', '#start']) assert.equal(v('SMTP_PASSWORD', ok), null, ok);
+  assert.equal(v('LANDING_FIRM_NAME', 'Smith & Co, Suite #2 $'), null);
+});
