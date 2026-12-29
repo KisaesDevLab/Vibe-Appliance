@@ -172,7 +172,13 @@ export class ResticRepository implements Repository {
 
   async prune(keepIds: string[]): Promise<void> {
     this.#requireWrite("prune");
-    const drop = (await this.#snapshots()).filter((s) => !keepIds.includes(s.vsId)).map((s) => s.id);
+    // Newest first. Only copies OLDER than the newest kept one go: a copy
+    // that arrived while the kept one was being restored is not surplus, it
+    // is the next one to sync (the final copy of a switchover, at worst).
+    const all = await this.#snapshots();
+    const newest = all.findIndex((s) => keepIds.includes(s.vsId));
+    if (newest < 0) return;
+    const drop = all.slice(newest + 1).filter((s) => !keepIds.includes(s.vsId)).map((s) => s.id);
     if (drop.length === 0) return;
     // A backup that was killed (reboot, container restart) can leave its
     // lock behind, and forget --prune needs the repository to itself.

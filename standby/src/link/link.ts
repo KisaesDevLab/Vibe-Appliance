@@ -89,9 +89,11 @@ export class BucketLink implements Link {
     catch { return ["this box"]; }
   }
   async primarySighting(): Promise<PrimarySighting | null> {
+    // A failed read is thrown, not answered with "no heartbeat": the caller
+    // decides on it whether the primary is down.
+    const raw = await this.#s3.get("control/heartbeat.json");
+    if (!raw) return null;
     try {
-      const raw = await this.#s3.get("control/heartbeat.json");
-      if (!raw) return null;
       const h = JSON.parse(raw) as { nodeId: string; at: string; switchover?: string | null };
       return { at: h.at, nodeId: h.nodeId, via: "bucket", switchover: h.switchover ?? null };
     } catch { return null; }

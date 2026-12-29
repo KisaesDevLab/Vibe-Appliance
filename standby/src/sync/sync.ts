@@ -34,6 +34,8 @@ export interface SyncDeps {
   report?: (outcome: SyncOutcome) => Promise<void>;
   /** Test hook: called when a step starts; may throw to simulate a crash. */
   onStep?: (step: SyncStep) => void | Promise<void>;
+  /** Aborted when a promote starts: the sync stops at once instead of keeping the firm down. */
+  signal?: AbortSignal;
   now?: () => Date;
 }
 
@@ -64,10 +66,11 @@ export interface ImagesReady { at: string; total: number; failed: string[] }
 async function ensureImages(d: SyncDeps, digests: Record<string, string>): Promise<string[]> {
   const at = (d.now ?? (() => new Date()))().toISOString();
   try {
-    const { failed } = await d.appliance.pullImages(digests);
+    const { failed } = await d.appliance.pullImages(digests, d.signal);
     d.store.set("imagesReady", { at, total: Object.keys(digests).length, failed } satisfies ImagesReady);
     return failed.map((ref) => `could not pull the image for ${ref}`);
   } catch (err) {
+    if (d.signal?.aborted) throw err; // stopped on purpose: says nothing about the images
     d.store.set("imagesReady", { at, total: Object.keys(digests).length, failed: Object.keys(digests) } satisfies ImagesReady);
     return [`image pull failed: ${(err as Error).message}`];
   }
@@ -139,7 +142,7 @@ export async function recheckSeal(d: SyncDeps, snapshotId: string, stagePath: st
     // patching the damaged one. The hard-link copy keeps its own link.
     await rm(local, { force: true });
     await d.repo.restore(snapshotId, d.paths.mirror, { include: [join(stagePath, m.rel)] });
-    const again = await sha256File(local).catch(() => "");
+    const again = await sha256File(local, d.signal).catch((e: Error) => { if (d.signal?.aborted) throw e; return ""; });
     if (again === m.want) out.repaired.push(m.rel);
     else if (again === m.got) out.copyDamaged.push(m.rel);
     else out.unstable.push(m.rel);
@@ -191,14 +194,41 @@ async function verifyFiles(d: SyncDeps, snapshotId: string): Promise<string[]> {
   return problems;
 }
 
+/** The version this box last asked the host to move to. The host's answer never comes back here: the move restarts this service. */
+interface VersionRequested { commit: string; at: string }
+const VERSION_GRACE_MS = 2 * 60 * 60 * 1000;
+const LAG = "This box could not move to the primary's appliance version";
+const sameCommit = (a: string, b: string): boolean => !!a && !!b && (a.startsWith(b) || b.startsWith(a));
+
+/** A caution when a requested version still is not the one running, long after it was asked for. */
+function versionLag(d: SyncDeps, mine: string): string | undefined {
+  const asked = d.store.get<VersionRequested>("versionRequested");
+  if (!asked) return undefined;
+  if (sameCommit(mine, asked.commit)) { d.store.unset("versionRequested"); return undefined; }
+  if ((d.now ?? (() => new Date()))().getTime() - Date.parse(asked.at) < VERSION_GRACE_MS) return undefined;
+  return `${LAG} (it needs ${asked.commit.slice(0, 7)} and runs ${mine.slice(0, 7) || "an unknown version"}). Practice drills wait until it does. ` +
+    `See why: sudo tail -50 /opt/vibe/logs/standby-host.log and git -C /opt/vibe/appliance status. Then re-run: sudo bash /opt/vibe/appliance/bootstrap.sh`;
+}
+
 /** After the data is in place: prune the hosted repository and follow the primary's appliance version. Never fatal. */
 async function followVersion(d: SyncDeps, owed: VersionPending): Promise<string[]> {
   const issues = [...owed.cautions];
+  // A promote is waiting. Following the version rebuilds this very service;
+  // it stays owed, and the next sync (if there is one) does it.
+  if (d.signal?.aborted) return issues;
   try {
     if (d.pruneHosted) await d.pruneHosted([owed.snapshotId]);
   } catch (err) { issues.push(`could not prune the repository: ${(err as Error).message}`); }
   try {
     const mine = await d.appliance.version();
+    const lag = versionLag(d, mine.applianceCommit);
+    if (lag) issues.push(lag);
+    if (mine.applianceCommit !== owed.applianceCommit) {
+      // Keep the time of the FIRST request for this version: asking again
+      // every night must not restart the clock versionLag() reads.
+      const asked = d.store.get<VersionRequested>("versionRequested");
+      if (asked?.commit !== owed.applianceCommit) d.store.set("versionRequested", { commit: owed.applianceCommit, at: (d.now ?? (() => new Date()))().toISOString() } satisfies VersionRequested);
+    }
     if (mine.applianceCommit !== owed.applianceCommit || mine.enabledApps.join() !== owed.enabledApps.join()) {
       await d.appliance.mirrorVersion({ applianceCommit: owed.applianceCommit, enabledApps: owed.enabledApps, imageDigests: owed.imageDigests });
     }
@@ -220,9 +250,12 @@ export async function runSync(d: SyncDeps): Promise<SyncOutcome> {
 
   const runId = d.store.startSyncRun();
   let step: SyncStep = "recover";
-  const enter = async (s: SyncStep) => { step = s; d.store.setSyncStep(runId, s); await d.onStep?.(s); };
-  let outcome: SyncOutcome;
   let committed = false;
+  const enter = async (s: SyncStep) => {
+    if (!committed) d.signal?.throwIfAborted(); // past the swap decision it finishes
+    step = s; d.store.setSyncStep(runId, s); await d.onStep?.(s);
+  };
+  let outcome: SyncOutcome;
 
   try {
     await enter("recover");
@@ -254,7 +287,14 @@ export async function runSync(d: SyncDeps): Promise<SyncOutcome> {
       // If an earlier run was cut short after the swap,
       // it still owes this snapshot the version step.
       const owed = d.store.get<VersionPending>("versionPending");
-      const versionIssues = owed?.snapshotId === latest.id ? await followVersion(d, owed) : (d.store.get<string[]>("versionIssues") ?? []);
+      let versionIssues: string[];
+      if (owed?.snapshotId === latest.id) versionIssues = await followVersion(d, owed);
+      else {
+        versionIssues = (d.store.get<string[]>("versionIssues") ?? []).filter((x) => !x.startsWith(LAG));
+        const lag = await d.appliance.version().then((v) => versionLag(d, v.applianceCommit), () => undefined);
+        if (lag) versionIssues.push(lag);
+        d.store.set("versionIssues", versionIssues);
+      }
       d.store.finishSyncRun(runId, { ok: true, snapshotId: latest.id });
       outcome = { status: "ok", snapshotId: latest.id, changed: false, versionIssues };
       return outcome;
@@ -278,7 +318,7 @@ export async function runSync(d: SyncDeps): Promise<SyncOutcome> {
 
     await enter("verify-files");
     const stage = join(d.paths.mirror, latest.stagePath);
-    let seal = await checkSeal(stage);
+    let seal = await checkSeal(stage, d.signal);
     if (seal.mismatched.length) {
       const recheck = await recheckSeal(d, latest.id, latest.stagePath, seal.mismatched);
       const failure = recheckFailure(recheck, latest.id);
@@ -288,7 +328,7 @@ export async function runSync(d: SyncDeps): Promise<SyncOutcome> {
       }
       const caution = recheckCaution(recheck);
       if (caution) versionIssues.push(caution);
-      seal = await checkSeal(stage);
+      seal = await checkSeal(stage, d.signal);
     }
     const fileProblems = [...seal.problems, ...(await verifyFiles(d, latest.id))];
     d.store.recordVerification(runId, { kind: "files", subject: "mirror", expected: "matches snapshot", actual: fileProblems.length ? fileProblems[0]! : "matches snapshot", ok: fileProblems.length === 0 });

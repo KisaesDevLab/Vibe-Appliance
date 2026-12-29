@@ -133,7 +133,10 @@ export class FakeRepository implements Repository {
   async prune(keepIds: string[]): Promise<void> {
     this.#maybeFail("prune");
     this.#requireWrite("prune");
-    this.backend.snapshots = this.backend.snapshots.filter((s) => keepIds.includes(s.info.id));
+    // Newest first, as listed. Never drops one newer than the newest kept (ResticRepository.prune).
+    const newest = this.backend.snapshots.findIndex((s) => keepIds.includes(s.info.id));
+    if (newest < 0) return;
+    this.backend.snapshots = this.backend.snapshots.filter((s, i) => i <= newest || keepIds.includes(s.info.id));
   }
 
   async check(): Promise<void> { this.#maybeFail("check"); }

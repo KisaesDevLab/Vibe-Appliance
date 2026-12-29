@@ -60,6 +60,9 @@ MIRROR_ROOT="${SB_DIR}/mirror"
 SRC="${MIRROR_ROOT}/host/vibe"
 READY="${SB_DIR}/place.ready"
 DONE="${SB_DIR}/place.done"
+# Data, settings and state of this copy are in place; only bringing the apps
+# up may be left. From here the box may be live, so a repeat must not place again.
+PLACED="${SB_DIR}/place.placed"
 # What the promote screen should know about the placement (read by the
 # Standby service after `place`): today, whether single sign-on was moved.
 PLACE_REPORT="${SB_DIR}/place-report.json"
@@ -134,7 +137,7 @@ PYEOF
 action_mode_on() {
   # A box entering standby mode starts a new life as a standby: a record
   # of an earlier promote on it no longer describes anything.
-  rm -f "$DONE"
+  rm -f "$DONE" "$PLACED"
   _set_mode true
   _stop_non_core
   log_ok "standby mode is on: this box will not run apps, Redis or the tunnel"
@@ -213,49 +216,10 @@ os.chmod(out + ".tmp", 0o644); os.replace(out + ".tmp", out)
 PYEOF
 }
 
-action_place() {
-  # ---- already done? ----------------------------------------------------
-  # Placement removes the mirror when it succeeds. If the Standby service
-  # restarted before it recorded that success, it asks again for the SAME
-  # snapshot; answer "done" instead of failing on the missing mirror.
-  if [[ -f "$DONE" && -f "$READY" ]]; then
-    local done_id want_id
-    done_id="$(_marker_snapshot "$DONE")"; want_id="$(_marker_snapshot "$READY")"
-    if [[ -n "$done_id" && "$done_id" == "$want_id" ]]; then
-      rm -f "$READY"
-      log_ok "this copy was already placed; nothing to do" snapshot="$done_id"
-      return 0
-    fi
-  fi
-
-  # ---- pre-flight: do nothing unless everything is in order -------------
-  [[ -f "$READY" ]] || die "no verified copy is marked ready to place ($READY is missing)" \
-    "run Promote from the Standby panel; it marks the verified copy before asking for this step"
-  [[ -d "$SRC/data" && -d "$SRC/env" && -f "$SRC/state.json" ]] || die "the restored copy at $SRC is incomplete" \
-    "run a sync from the Standby panel and wait for it to verify, then promote again"
-  docker inspect "$PG_CONTAINER" >/dev/null 2>&1 || die "the database container $PG_CONTAINER is not present" \
-    "sudo bash ${APPLIANCE_DIR}/bootstrap.sh, then promote again"
-  [[ "$(stat -c %d "$SRC")" == "$(stat -c %d "${VIBE_DIR}/data")" ]] || die "$SB_DIR and ${VIBE_DIR}/data are on different filesystems" \
-    "keep /opt/vibe on one filesystem; placement links files instead of copying them"
-
-  rm -f "$PLACE_REPORT"
-  # Vibe Auth's address on the primary, before this box's own is rendered.
-  local sso_from
-  sso_from="$(_env_get "$SRC/env/vibe-auth.env" VIBE_AUTH_APPLIANCE_ORIGIN)"
-
-  local old_shared="${VIBE_DIR}/env/shared.env" new_shared="$SRC/env/shared.env"
-  local pg_user new_pg_pass
-  pg_user="$(_env_get "$old_shared" POSTGRES_USER)"; pg_user="${pg_user:-postgres}"
-  new_pg_pass="$(_env_get "$new_shared" POSTGRES_PASSWORD)"
-  [[ -n "$new_pg_pass" ]] || die "the restored shared.env has no POSTGRES_PASSWORD" \
-    "the snapshot is incomplete; run a new sync before promoting"
-
-  # A real disaster can strike during a practice drill. The drill's file
-  # view sits on the mirror this step is about to use, so it goes first.
-  # A drill never writes to the mirror (overlayfs leaves the lower layer
-  # alone), so a clean-up problem is reported, not allowed to stop a promote.
-  action_drill_clean >/dev/null 2>&1 || log_warn "a practice drill could not be fully cleared away; the promote continues. Afterwards: sudo bash ${APPLIANCE_DIR}/lib/standby-host.sh drill-clean"
-
+# Put the restored data, database password, settings and state in place.
+# Repeating it is safe only until the box has gone live (see $PLACED).
+_place_copy() { # <postgres superuser> <restored superuser password>
+  local pg_user="$1" new_pg_pass="$2"
   _stop_non_core
 
   # ---- data -------------------------------------------------------------
@@ -328,6 +292,64 @@ tmp = "%s.standby.%d.tmp" % (local_path, os.getpid())
 with open(tmp, "w") as f: json.dump(new, f, indent=2); f.write("\n")
 os.chmod(tmp, 0o644); os.replace(tmp, local_path)
 PYEOF
+}
+
+action_place() {
+  # ---- already done? ----------------------------------------------------
+  # Placement removes the mirror when it succeeds. If the Standby service
+  # restarted before it recorded that success, it asks again for the SAME
+  # snapshot; answer "done" instead of failing on the missing mirror.
+  if [[ -f "$DONE" && -f "$READY" ]]; then
+    local done_id want_id
+    done_id="$(_marker_snapshot "$DONE")"; want_id="$(_marker_snapshot "$READY")"
+    if [[ -n "$done_id" && "$done_id" == "$want_id" ]]; then
+      rm -f "$READY"
+      log_ok "this copy was already placed; nothing to do" snapshot="$done_id"
+      return 0
+    fi
+  fi
+
+  # ---- pre-flight: do nothing unless everything is in order -------------
+  [[ -f "$READY" ]] || die "no verified copy is marked ready to place ($READY is missing)" \
+    "run Promote from the Standby panel; it marks the verified copy before asking for this step"
+  [[ -d "$SRC/data" && -d "$SRC/env" && -f "$SRC/state.json" ]] || die "the restored copy at $SRC is incomplete" \
+    "run a sync from the Standby panel and wait for it to verify, then promote again"
+  docker inspect "$PG_CONTAINER" >/dev/null 2>&1 || die "the database container $PG_CONTAINER is not present" \
+    "sudo bash ${APPLIANCE_DIR}/bootstrap.sh, then promote again"
+  [[ "$(stat -c %d "$SRC")" == "$(stat -c %d "${VIBE_DIR}/data")" ]] || die "$SB_DIR and ${VIBE_DIR}/data are on different filesystems" \
+    "keep /opt/vibe on one filesystem; placement links files instead of copying them"
+
+  rm -f "$PLACE_REPORT"
+  # Vibe Auth's address on the primary, before this box's own is rendered.
+  local sso_from
+  sso_from="$(_env_get "$SRC/env/vibe-auth.env" VIBE_AUTH_APPLIANCE_ORIGIN)"
+
+  local old_shared="${VIBE_DIR}/env/shared.env" new_shared="$SRC/env/shared.env"
+  local pg_user new_pg_pass
+  pg_user="$(_env_get "$old_shared" POSTGRES_USER)"; pg_user="${pg_user:-postgres}"
+  new_pg_pass="$(_env_get "$new_shared" POSTGRES_PASSWORD)"
+  [[ -n "$new_pg_pass" ]] || die "the restored shared.env has no POSTGRES_PASSWORD" \
+    "the snapshot is incomplete; run a new sync before promoting"
+
+  # A real disaster can strike during a practice drill. The drill's file
+  # view sits on the mirror this step is about to use, so it goes first.
+  # A drill never writes to the mirror (overlayfs leaves the lower layer
+  # alone), so a clean-up problem is reported, not allowed to stop a promote.
+  # In a subshell: its die() exits, and that must not end the promote.
+  ( action_drill_clean ) >/dev/null 2>&1 || log_warn "a practice drill could not be fully cleared away; the promote continues. Afterwards: sudo bash ${APPLIANCE_DIR}/lib/standby-host.sh drill-clean"
+
+  # The first attempt may have got as far as bootstrap and failed there. The
+  # admin is then told to run bootstrap by hand, after which the apps are
+  # live and staff work in them. Placing the copy a second time would replace
+  # that new work with the old copy, so only the last part is repeated.
+  local this_copy
+  this_copy="$(_marker_snapshot "$READY")"
+  if [[ -n "$this_copy" && "$(_marker_snapshot "$PLACED")" == "$this_copy" ]]; then
+    log_info "this copy's data and settings are already in place; only bringing the apps up is repeated" snapshot="$this_copy"
+  else
+    _place_copy "$pg_user" "$new_pg_pass"
+    cp -f "$READY" "${PLACED}.tmp" && mv -f "${PLACED}.tmp" "$PLACED"
+  fi
 
   # ---- bring the box up as a primary ------------------------------------
   # This is the appliance's own documented migration path: data and env
@@ -357,7 +379,7 @@ PYEOF
   # Record success BEFORE the mirror goes, so a repeat request is answered
   # from this marker rather than by looking for a mirror that is gone.
   cp -f "$READY" "$DONE"
-  rm -f "$READY"
+  rm -f "$READY" "$PLACED"
   # The mirror's files are now also the live files (hard links). Removing
   # the mirror removes only its names, not the data.
   rm -rf "$MIRROR_ROOT" "${SB_DIR}/mirror.prev"
@@ -1077,7 +1099,7 @@ body = {"snapshotId": snap, "startedAt": started or None,
 with open(out + ".tmp", "w") as f: json.dump(body, f, indent=1)
 os.chmod(out + ".tmp", 0o644); os.replace(out + ".tmp", out)
 PYEOF
-  action_drill_clean >/dev/null 2>&1 || true
+  ( action_drill_clean ) >/dev/null 2>&1 || true
   die "$1" "$2"
 }
 
@@ -1152,7 +1174,7 @@ PYEOF
            "check this box can reach the internet, then start the hands-on drill again"
   fi
   _drill_check_cancel
-  action_drill_clean keep-cancel >/dev/null || _drill_fail "an earlier drill could not be cleared away" "sudo tail -30 $VIBE_LOG_FILE"
+  ( action_drill_clean keep-cancel ) >/dev/null || _drill_fail "an earlier drill could not be cleared away" "sudo tail -30 $VIBE_LOG_FILE"
   _drill_check_cancel
   local need have
   need="$( (du -sk "$stage/db" 2>/dev/null || echo 0) | cut -f1)"; need=$(( ${need:-0} * 4 + 2097152 ))
