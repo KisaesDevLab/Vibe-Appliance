@@ -437,10 +437,16 @@ sentinel_module_enable() { # <slug>
 
   log_step "pre-flight for $slug"
   local blocked=0
-  # Not for a module that is already running: its own memory is no longer
-  # free, so the check failed the enable that follows every console setup.
-  _sm_module_running "$(_sm_module_id "$slug")" || _sm_check_resources "$slug" || blocked=1
-  _sm_check_host_prereqs "$slug" || blocked=1
+  # A module that already runs is not stopped by these: its own memory is no
+  # longer free, and a clock that is out of sync for a moment must not turn a
+  # finished setup (which ends with this enable) into a failed one.
+  if _sm_module_running "$mid"; then
+    _sm_check_host_prereqs "$slug" || \
+      log_warn "$slug is already running, so the unmet items above do not stop it. Fix them all the same."
+  else
+    _sm_check_resources    "$slug" || blocked=1
+    _sm_check_host_prereqs "$slug" || blocked=1
+  fi
   if (( blocked )); then
     _sm_state_set "$slug" status blocked error "host cannot carry this module; see the log for the second-host command"
     die "pre-flight failed for $slug. Nothing was installed and state was NOT modified beyond recording the reason."

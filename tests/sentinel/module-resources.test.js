@@ -25,7 +25,6 @@ test('a module of a finished install counts as running; anything else is checked
   assert.equal(running('mesh', { selected: ['core', 'edge'], complete: true }), false);
   assert.equal(running('core', { selected: ['core'], complete: false }), false);
   assert.equal(running('core', {}), false);
-  assert.match(fs.readFileSync(LIB, 'utf8'), /_sm_module_running "\$\(_sm_module_id "\$slug"\)" \|\| _sm_check_resources "\$slug"/);
 });
 
 test('after a setup every module the firm selected is recorded as enabled', () => {
@@ -38,4 +37,24 @@ test('after a setup every module the firm selected is recorded as enabled', () =
   assert.equal(r.status, 0, r.stderr);
   const apps = JSON.parse(fs.readFileSync(`${etc}/state.json`, 'utf8')).apps;
   assert.deepEqual(Object.entries(apps).filter(([, a]) => a.enabled).map(([s]) => s).sort(), ['sentinel-core', 'sentinel-edge']);
+});
+
+test('unmet requirements stop a module that is not running, and only warn for one that is', () => {
+  const src = fs.readFileSync(LIB, 'utf8').replace(/\r\n/g, '\n');
+  const fn = src.match(/^sentinel_module_enable\(\) \{[\s\S]*?^\}$/m)[0];
+  const enable = (isRunning) => spawnSync('bash', ['-c', `
+    _sm_require_sentinel() { :; }; _sm_module_id() { echo core; }; log_step() { :; }; log_ok() { :; }; log_error() { :; }
+    log_warn() { echo "warn: $1"; }; die() { echo "die: $1"; exit 1; }; _sm_state_set() { echo "state $*"; }
+    _sm_module_running() { return ${isRunning ? 0 : 1}; }; _sm_check_resources() { echo resources; return 1; }; _sm_check_host_prereqs() { return 1; }
+    state_in_container() { return 1; }; _sm_ensure_installer() { :; }; _sm_installed() { :; }; _sm_delegate() { echo delegate; }
+    ${fn}
+    sentinel_module_enable sentinel-core`], { encoding: 'utf8' });
+  const on = enable(true);
+  assert.equal(on.status, 0, on.stdout + on.stderr);
+  assert.match(on.stdout, /warn: sentinel-core is already running[\s\S]*delegate/);
+  assert.doesNotMatch(on.stdout, /resources/);
+  const off = enable(false);
+  assert.equal(off.status, 1);
+  assert.match(off.stdout, /resources[\s\S]*die: pre-flight failed/);
+  assert.doesNotMatch(off.stdout, /delegate/);
 });
