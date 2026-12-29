@@ -3257,15 +3257,18 @@ Append to this list as phases complete. Format:
     the console can tell how a long enable ended (`GET /api/v1/apps/:slug/action`).
   - **Sentinel.** A failed setup can be run again, and one removed with its own
     uninstaller can be set up again. Each module a setup installed shows as on.
-    A module that already runs is not failed for its own memory use or a clock
-    that is briefly out of sync. Its sign-in uses Vibe Auth's public address.
+    Its sign-in uses Vibe Auth's public address. A stored break-glass password
+    whose account is gone from Sentinel is dropped.
+  - **Behaviour change.** Enabling a Sentinel module that already runs skips
+    the memory check, and every other host requirement only warns. For one
+    that is not running, all of them still stop it.
   - **Needs the other repos.** Sentinel cannot finish a setup without the
     `fix/install-blockers` work in `vibe-sentinel-installer` and images this
     box may pull. Vibe Auth needs a release with `/vibe-auth/health`.
   - **Verified.** An Ubuntu 24.04 container with systemd: bootstrap, all 16
     apps enabled and disabled through the console, Sentinel set up, removed
     and set up again on its kept data, and a console self-update.
-    `doctor.sh`: no FAIL. Suite: 906 pass, 1 skipped.
+    `doctor.sh`: no FAIL. Suite: 907 pass, 1 skipped.
   - **Not verified.** No real server, Cloudflare, Tailscale or mail. The memory
     size was faked for Sentinel's check. Not run: Falco, Greenbone, a sign-in
     to Sentinel through Vibe Auth in a browser.
