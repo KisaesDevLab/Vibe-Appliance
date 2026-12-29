@@ -229,14 +229,19 @@ _ha_run_one() { # <queue-file>
           # The Single sign-on panel's row for Sentinel (status only, no secret).
           timeout 300 /bin/bash "$APPLIANCE_DIR/lib/identity.sh" report-sentinel \
             </dev/null >/dev/null 2>>"$logf" || true
+        fi
+        # Whatever the exit code: the credential is printed halfway through,
+        # so an install that fails later has shown it too.
+        if grep -q 'BREAK-GLASS CREDENTIAL' "$logf" 2>/dev/null; then
           note="transcript-contains-credential"
           {
             echo ""
             echo "=================================================================="
             echo "IMPORTANT: this transcript contains the ONE-TIME break-glass"
-            echo "recovery credential printed by the Sentinel installer. Copy it"
-            echo "into the firm's password manager NOW, then clear this transcript"
-            echo "from the console (the button below the output)."
+            echo "recovery credential printed by the Sentinel installer. Write it"
+            echo "down NOW and keep it in a safe place (not in email, not in the"
+            echo "password manager), then clear this transcript from the console"
+            echo "(the button below the output). Installing again replaces it."
             echo "=================================================================="
           } >>"$logf"
         fi

@@ -151,7 +151,7 @@ except Exception:
   log_error "         sized for a 4-core / 8 GB box and this appliance's reference host is"
   log_error "         1 vCPU / 2 GB. Install Sentinel on its own host instead:"
   log_error ""
-  log_error "           curl -fsSL https://get.vibesentinel.app/install.sh | sudo bash"
+  log_error "           git clone $SENTINEL_INSTALLER_REPO $SENTINEL_INSTALLER_DIR && sudo bash $SENTINEL_INSTALLER_DIR/install.sh"
   log_error ""
   log_error "         or, from a checkout, with the module set this catalog would have used:"
   log_error "           sudo bash install.sh --modules $(_sm_selected_plus "$1")"

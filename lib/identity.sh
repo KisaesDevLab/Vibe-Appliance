@@ -502,11 +502,22 @@ _id_breakglass() {
   local -a cmd=()
   while IFS= read -r line; do [[ -n "$line" ]] && cmd+=("$line"); done < <(_id_breakglass_argv "$slug" "$action")
   log_step "provisioning break-glass admin in ${container}" slug="$slug"
-  if ! out="$(docker exec -i "$container" "${cmd[@]}" 2>>"$VIBE_LOG_FILE" </dev/null)"; then
+  local errf why; errf="$(mktemp)"
+  if ! out="$(docker exec -i "$container" "${cmd[@]}" 2>"$errf" </dev/null)"; then
+    cat "$errf" >>"$VIBE_LOG_FILE"
+    # The CLI says why in one "vibe-auth: ..." line, for example that the
+    # app's own setup wizard is not finished. That beats our guesses.
+    why="$(sed -n 's/^vibe-auth: //p' "$errf" | tail -n1 | cut -c1-400)"
+    rm -f "$errf"
+    if [[ -n "$why" ]]; then
+      log_warn "no break-glass account in ${slug} yet: ${why}" slug="$slug"
+      return 1
+    fi
     log_warn "break-glass provisioning failed in ${container}; oidc_only will stay refused for ${slug}. Common causes: the app image predates Vibe Auth support, or the manifest's sso.breakglassService / sso.breakglassCommand do not match the image." slug="$slug"
     log_warn "Diagnose: sudo docker exec -it ${container} ${cmd[*]} ; Fix: update ${slug} and the appliance, then: sudo vibe identity register ${slug}" slug="$slug"
     return 1
   fi
+  cat "$errf" >>"$VIBE_LOG_FILE"; rm -f "$errf"
   local pw status ident
   pw="$(python3 -c 'import json,sys
 t=sys.stdin.read()

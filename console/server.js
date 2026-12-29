@@ -7566,10 +7566,12 @@ async function runShell(res, args, action, extra = {}, onDone) {
   child.stderr.on('data', (d) => { stderr += d.toString(); });
   child.on('error', (err) => {
     log('error', 'shell spawn failed', { action, err: err.message });
+    if (extra.slug) recordAppAction(extra.slug, { action, exit_code: null, stdout: '', stderr: err.message });
     done();
     if (!res.headersSent) res.status(500).json({ error: 'spawn failed', detail: err.message });
   });
   child.on('exit', (code) => {
+    if (extra.slug) recordAppAction(extra.slug, { action, exit_code: code, stdout: trim(stdout), stderr: trim(stderr) });
     done();
     log('info', 'shell finished', { action, code, ...extra });
     // 'error' may fire before 'exit' (both can fire for one child); the
@@ -7816,6 +7818,29 @@ function acquireSlugLock(slug, action, res) {
 }
 function releaseSlugLock(slug) { SLUG_LOCKS.delete(slug); }
 
+// How each app's last enable/disable/update/rollback ended. Cloudflare drops
+// a request after 100 seconds and a first enable can take minutes, so the
+// page cannot count on getting the answer to its own request. It asks here
+// instead. In memory only, like the locks: a restart ends the scripts too.
+const LAST_APP_ACTION = new Map(); // slug -> { action, exit_code, stdout, stderr, started_at }
+function recordAppAction(slug, result) {
+  const lock = SLUG_LOCKS.get(slug);
+  if (!lock || lock.action !== result.action) return; // e.g. a visibility change
+  LAST_APP_ACTION.set(slug, { ...result, started_at: lock.since });
+}
+
+app.get('/api/v1/apps/:slug/action', requireAdmin, (req, res) => {
+  const { slug } = req.params;
+  if (!SLUG_RE.test(slug) || !MANIFESTS[slug]) return res.status(404).json({ error: 'unknown app' });
+  const held = SLUG_LOCKS.get(slug);
+  const last = LAST_APP_ACTION.get(slug);
+  // An age, not a time: the page compares it with its own clock.
+  res.json({
+    running: !!held, action: held ? held.action : null,
+    last: last ? { ...last, started_ago_ms: Date.now() - last.started_at } : null,
+  });
+});
+
 async function runToggle(req, res, script, action, extraEnv) {
   const slug = req.params.slug;
   if (!SLUG_RE.test(slug)) {
@@ -7853,6 +7878,7 @@ async function runToggle(req, res, script, action, extraEnv) {
 
   child.on('error', (err) => {
     log('error', 'spawn failed', { action, slug, err: err.message });
+    recordAppAction(slug, { action, exit_code: null, stdout: '', stderr: err.message });
     release();
     if (!res.headersSent) {
       res.status(500).json({ error: 'spawn failed', detail: err.message });
@@ -7861,6 +7887,7 @@ async function runToggle(req, res, script, action, extraEnv) {
 
   child.on('exit', (code) => {
     log('info', 'toggle finished', { action, slug, code });
+    recordAppAction(slug, { action, exit_code: code, stdout: trim(stdout), stderr: trim(stderr) });
     release();
     // 'error' may fire before 'exit'; see runShell — a second response
     // here would crash the process with ERR_HTTP_HEADERS_SENT.
@@ -8333,6 +8360,9 @@ function appTailnetHostnameUrl(manifest, config, live) {
 }
 
 function appPublicUrl(manifest, config, live) {
+  // Another installer publishes these, on hostnames this appliance does not
+  // manage, and their manifests have no subdomain to build a link from.
+  if (appRuntime(manifest) !== 'appliance') return '(published by its own installer)';
   const prefix = appPathPrefix(manifest);
   if (config.mode === 'domain' && config.domain) {
     // subdomain-per-app → each app at the ROOT of its own subdomain.

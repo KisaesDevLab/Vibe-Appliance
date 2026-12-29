@@ -1356,6 +1356,8 @@ for k, v in old.items():
         if v == "" and k in inherited:
             print("[merge] dropping blank %s from the previous render: the manifest inherits it from appliance.env, and a blank here would mask the appliance value" % k, file=sys.stderr)
             continue
+        if v == "" and k == "VIBE_AI_TOKEN":
+            continue  # written blank by older versions; see _render_app_env
         extras.append(f"{k}={v}")
 if extras:
     merged_lines.append("")
@@ -1949,6 +1951,11 @@ body = body.replace("@ROUTER_ADMIN_PASSWORD@", router_admin_password)
 body = body.replace("@VIBE1099_ADMIN_PASSWORD@", vibe1099_admin_password)
 body = body.replace("@VIBE_AI_MODE@",        vibe_ai_mode)
 body = body.replace("@VIBE_AI_TOKEN@",       vibe_ai_token)
+if not vibe_ai_token:
+    # No router, no line: an app that validates its settings (Vibe
+    # Calculators) refuses to start on a blank token, but not on a missing one.
+    import re as _re
+    body = _re.sub(r"(?m)^VIBE_AI_TOKEN=[ \t]*\n?", "", body)
 body = body.replace("@STAFF_APP_URL@",      staff_app_url)
 body = body.replace("@CLIENT_PORTAL_URL@",  client_portal_url)
 import os as _os

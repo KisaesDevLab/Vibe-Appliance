@@ -838,15 +838,24 @@ phase_pull() {
   # minutes on a small server (later runs reuse the cached layers), so say
   # so instead of leaving the screen silent.
   log_step "building the console and Vibe Standby images (first time: several minutes on a small server)"
-  if ! ( cd "$APPLIANCE_DIR" && \
-         docker compose build console standby ) >"$out" 2>&1; then
+  # Watched like the download above: a build downloads packages too, and one
+  # stalled connection otherwise leaves it hanging for good. Plain progress,
+  # so every build step counts as a sign of life. A retry reuses finished
+  # steps. Longer limit than a download: compiling prints little.
+  _build_core() {
+    cd "$APPLIANCE_DIR" && docker compose --progress plain build console standby
+  }
+  local _build_rc=0
+  VIBE_PULL_WHAT=building VIBE_PULL_STALL_SECS="${VIBE_BUILD_STALL_SECS:-600}" \
+    pull_watched "$out" _build_core || _build_rc=$?
+  if (( _build_rc != 0 )); then
     cat "$out" >>"$VIBE_LOG_FILE"
     state_set_phase pull failed "image build failed"
     log_error "Docker said:"
     tail -n 12 "$out" | sed 's/^/    /' >&2
     rm -f "$out"
     die "Building the console or Vibe Standby image failed. Re-running is safe.
-  Common causes: no internet (the build downloads packages); the disk is full; too little memory on a 1 GB server.
+  Common causes: no internet, or a download that stopped (the build downloads packages); the disk is full; too little memory on a 1 GB server.
   Diagnose:      df -h / && free -m
   Fix:           free disk space or memory, then re-run the same install command
   Full log:      $VIBE_LOG_FILE"

@@ -478,3 +478,20 @@ test('refusals carry a diagnose and a fix hint', () => {
   assert.match(plain, /Diagnose: sudo vibe identity status old/);
   assert.match(plain, /Fix: update old/);
 });
+
+test('a break-glass account that cannot be made yet says the app\'s own reason', () => {
+  const setup = POLICY_SETUP + `
+_id_breakglass_container() { echo c; }
+_id_breakglass_argv() { echo cli; }
+`;
+  const why = run(ENV_SUBPATH, setup + `
+docker() { echo 'noise' >&2; echo 'vibe-auth: first-run setup has not been completed. Finish the /setup wizard, then retry' >&2; return 1; }
+_id_breakglass pol 2>&1 || echo "rc=$?"`);
+  assert.match(why, /no break-glass account in pol yet: first-run setup has not been completed/);
+  assert.doesNotMatch(why, /image predates/);
+  assert.match(why, /rc=1/);
+  const guess = run(ENV_SUBPATH, setup + `
+docker() { echo 'Cannot find module' >&2; return 1; }
+_id_breakglass pol 2>&1 || echo "rc=$?"`);
+  assert.match(guess, /image predates/);
+});

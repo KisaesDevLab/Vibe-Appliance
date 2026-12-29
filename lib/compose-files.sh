@@ -106,7 +106,7 @@ pull_failure_hint() {
     # own 'env file ... not found' and a missing docker CLI, which would
     # send the operator to the vendor for a host-side problem.
     printf '%s' "the image or tag does not exist in the registry yet; the app's maintainers owe a published build."
-  elif [[ -f "$out" ]] && grep -qiE 'toomanyrequests|rate limit' "$out"; then
+  elif [[ -f "$out" ]] && grep -qiE 'toomanyrequests|rate limit|retry-after' "$out"; then
     printf '%s' "the registry is rate-limiting this host; wait a few minutes and retry."
   else
     printf '%s' "common causes: no internet, DNS, or a registry outage or rate limit; retry in a minute."
@@ -158,18 +158,27 @@ pull_watched() {
       fi
       if (( beat > 0 && SECONDS - beat_at >= beat )); then
         beat_at=$SECONDS
-        log_info "still pulling: $(grep -v '^vibe: ' "$out" 2>/dev/null | tail -n1 | cut -c1-120)"
+        log_info "still ${VIBE_PULL_WHAT:-pulling}: $(grep -v '^vibe: ' "$out" 2>/dev/null | tail -n1 | cut -c1-120)"
       fi
     done
     if ! tail -n1 "$out" 2>/dev/null | grep -q '^vibe: pull stalled'; then
       rc=0; wait "$pid" || rc=$?
+      # ghcr.io answers "retry-after: 706µs, allowed: 44000/minute" when it is
+      # briefly busy. It means now, not later: ask again.
+      if (( rc != 0 && try < attempts )) && grep -qiE 'retry-after|toomanyrequests' "$out"; then
+        try=$((try + 1))
+        log_warn "the registry is busy; asking again in 10 seconds (attempt ${try} of ${attempts})"
+        : >"$out"
+        sleep "${VIBE_PULL_BUSY_SECS:-10}"
+        continue
+      fi
       return "$rc"
     fi
     if (( try >= attempts )); then
       return 124
     fi
     try=$((try + 1))
-    log_warn "image download stalled for ${stall}s; retrying (attempt ${try} of ${attempts})" \
+    log_warn "no progress for ${stall}s (${VIBE_PULL_WHAT:-pulling} images); retrying (attempt ${try} of ${attempts})" \
       "diagnose:tailscale status --json | jq .ExitNodeStatus; curl -sSI https://ghcr.io/v2/ | head -1"
   done
 }
