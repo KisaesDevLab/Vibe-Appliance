@@ -223,6 +223,7 @@ _ha_run_one() { # <queue-file>
         # or "absent" when that is what it finds.
         (( rc == 0 )) || state_set_host_service sentinel incomplete || true
         if (( rc == 0 )); then
+          ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && _sm_record_installed ) >>"$logf" 2>&1 || true
           # Sync the appliance's state for the module whose card started
           # this: enable is idempotent on an installed module (re-runs
           # the health gate) and records enabled=true in state.json.

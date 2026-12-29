@@ -27,3 +27,15 @@ test('a module of a finished install counts as running; anything else is checked
   assert.equal(running('core', {}), false);
   assert.match(fs.readFileSync(LIB, 'utf8'), /_sm_module_running "\$\(_sm_module_id "\$slug"\)" \|\| _sm_check_resources "\$slug"/);
 });
+
+test('after a setup every module the firm selected is recorded as enabled', () => {
+  const root = path.resolve(__dirname, '..', '..').replace(/\\/g, '/');
+  const etc = fs.mkdtempSync(path.join(os.tmpdir(), 'sm-rec-')).replace(/\\/g, '/');
+  fs.writeFileSync(`${etc}/config.json`, JSON.stringify({ modules: { selected: ['core', 'edge', 'no-such-module', '../x'] } }));
+  fs.writeFileSync(`${etc}/state.json`, JSON.stringify({ schemaVersion: 1, config: {}, phases: {}, apps: { 'sentinel-mesh': { enabled: false } } }));
+  const r = spawnSync('bash', ['-c', '. "$APPLIANCE_DIR/lib/log.sh"; . "$APPLIANCE_DIR/lib/state.sh"; . "$APPLIANCE_DIR/lib/sentinel-module.sh"; _sm_record_installed'], { encoding: 'utf8',
+    env: { ...process.env, APPLIANCE_DIR: root, VIBE_DIR: etc, VIBE_STATE_FILE: `${etc}/state.json`, VIBE_SENTINEL_ETC: etc } });
+  assert.equal(r.status, 0, r.stderr);
+  const apps = JSON.parse(fs.readFileSync(`${etc}/state.json`, 'utf8')).apps;
+  assert.deepEqual(Object.entries(apps).filter(([, a]) => a.enabled).map(([s]) => s).sort(), ['sentinel-core', 'sentinel-edge']);
+});

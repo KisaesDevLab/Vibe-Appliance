@@ -397,6 +397,19 @@ fix:      check outbound HTTPS to github.com, then retry from the Apps tab."
 
 _sm_installed() { [[ -f /etc/vibe-sentinel/config.json ]]; }
 
+# After a setup: the installer started every module the firm selected, and the
+# catalog must say so for each, not only for the card that began it.
+_sm_record_installed() {
+  local id
+  while IFS= read -r id; do
+    [[ "$id" =~ ^[a-z][a-z0-9-]*$ && -f "$(_sm_manifest "sentinel-$id")" ]] || continue
+    _sm_state_set "sentinel-$id" enabled true status running error ""
+  done < <(python3 -c '
+import json, sys
+print("\n".join((json.load(open(sys.argv[1])).get("modules") or {}).get("selected") or []))
+' "${VIBE_SENTINEL_ETC:-/etc/vibe-sentinel}/config.json" 2>/dev/null | tr -d '\r')
+}
+
 # Part of a finished install on this host. The installer owns both files.
 _sm_module_running() { # <module-id>
   local etc="${VIBE_SENTINEL_ETC:-/etc/vibe-sentinel}"
