@@ -167,8 +167,8 @@ settings_redact_for_audit() {
 #     "changes": [
 #       { "scope": "appliance",          "key": "EMAIL_PROVIDER", "value": "resend",
 #         "category": "Email & SMS", "secret": false },
-#       { "scope": "per-app:vibe-mybooks", "key": "LICENSE_MODE", "value": "online",
-#         "category": "Application", "secret": false }
+#       { "scope": "per-app:vibe-mybooks", "key": "LOG_LEVEL", "value": "debug",
+#         "category": "Time & Logging", "secret": false }
 #     ]
 #   }
 #

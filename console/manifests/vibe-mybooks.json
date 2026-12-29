@@ -97,25 +97,6 @@
         }
       },
       {
-        "name":  "LICENSE_MODE",
-        "value": "online",
-        "doc":   "License validation mode. 'online' phones home periodically, 'offline' uses a pre-issued license file, 'disabled' bypasses license checks.",
-        "ui": {
-          "tier":      1,
-          "category":  "Application",
-          "label":     "License mode",
-          "helpText":  "Controls how MyBooks validates its license. 'offline' for air-gapped installs.",
-          "input":     "dropdown",
-          "appliance": "per-app",
-          "validate":  "enum",
-          "options": [
-            { "value": "online",   "label": "Online (default)" },
-            { "value": "offline",  "label": "Offline (pre-issued license file)" },
-            { "value": "disabled", "label": "Disabled (no license check)" }
-          ]
-        }
-      },
-      {
         "name":  "LOG_LEVEL",
         "value": "info",
         "doc":   "Application log verbosity. Use 'debug' only when investigating an issue — high volume in production.",

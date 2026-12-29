@@ -37,7 +37,7 @@ Tier is set per env var via the manifest's `ui.tier` field (see §3). Default is
 
 ## 2. Tier 1 settings inventory
 
-The complete v1 inline-editable surface. Twenty-two settings across five categories. If a setting isn't on this list, it's not editable from the browser.
+The complete v1 inline-editable surface. Twenty-one settings across five categories. If a setting isn't on this list, it's not editable from the browser.
 
 ### 2.1 Appliance-wide (`appliance.env`)
 
@@ -57,7 +57,6 @@ The complete v1 inline-editable surface. Twenty-two settings across five categor
 
 | # | App | Setting | Category | Input type | Test? |
 |---|---|---|---|---|---|
-| 10 | MyBooks | `LICENSE_MODE` | Application | dropdown (online/offline/disabled) | No |
 | 11 | MyBooks | `ANTHROPIC_API_KEY` | AI | password | Yes (validates key) |
 | 12 | MyBooks | `LOG_LEVEL` (override) | Time & Logging | dropdown | No |
 | 13 | TB | `ANTHROPIC_API_KEY` | AI | password | Yes |
@@ -501,7 +500,6 @@ Each existing app addendum's manifest needs `ui` blocks added to relevant env va
 ### Vibe-MyBooks
 
 - `ANTHROPIC_API_KEY` → tier 1, AI category, password input, validate `anthropic-api-key`, testEndpoint `/api/v1/admin/test/anthropic`
-- `LICENSE_MODE` → tier 1, Application category, dropdown
 - `LOG_LEVEL` → tier 1, Time & Logging, dropdown, restartRequired false (if pino reload added)
 - All other env vars → tier 3 (default)
 
