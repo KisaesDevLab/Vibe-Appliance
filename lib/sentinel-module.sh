@@ -568,9 +568,22 @@ sentinel_module_health() { # <slug>
   _sm_delegate health "$(_sm_module_id "$slug")"
 }
 
+# Record again whether Sentinel is installed here, for the console, which
+# cannot see /etc/vibe-sentinel. Sentinel's own uninstall.sh calls this last:
+# without it the console refuses Set up until the next bootstrap or doctor.
+sentinel_refresh() {
+  if state_in_container || [[ "${EUID:-$(id -u)}" -ne 0 || ! -f "$VIBE_STATE_FILE" ]]; then
+    die "The Sentinel facts can only be read on the server itself, as root." \
+        "Run there: sudo bash /opt/vibe/appliance/doctor.sh"
+  fi
+  # shellcheck source=preflight.sh
+  ( . "$APPLIANCE_DIR/lib/preflight.sh" && preflight_sentinel_host_prereqs )
+}
+
 # Standalone invocation, which is how console/server.js spawns it:
 #   bash lib/sentinel-module.sh <slug>                      -> enable
 #   VIBE_SENTINEL_ACTION=disable bash ... <slug>            -> disable
+#   VIBE_SENTINEL_ACTION=refresh bash ...                   -> refresh (host only)
 # The action comes from the environment rather than argv so runToggle can keep
 # calling every lifecycle script as `bash <script> <slug>`.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -579,6 +592,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     enable)  sentinel_module_enable  "${1:-}" ;;
     disable) sentinel_module_disable "${1:-}" "${VIBE_SENTINEL_REASON:-}" "${VIBE_SENTINEL_APPROVER:-}" ;;
     health)  sentinel_module_health  "${1:-}" ;;
-    *) die "unknown VIBE_SENTINEL_ACTION '$_action'" "Valid: enable, disable, health." ;;
+    refresh) sentinel_refresh ;;
+    *) die "unknown VIBE_SENTINEL_ACTION '$_action'" "Valid: enable, disable, health, refresh." ;;
   esac
 fi

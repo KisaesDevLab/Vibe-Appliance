@@ -1299,11 +1299,26 @@ id_report_host() {
   printf '%s\n' "$st"
 }
 
+# A Sentinel removed with its data and set up again has no break-glass account
+# until it is registered again, but its old password was still stored, shown
+# in the console and printed in CREDENTIALS.txt. Dropped only when the product
+# itself answers that the account does not exist.
+_id_forget_lost_breakglass() {
+  local slug="$1" key; key="$(_id_breakglass_key "$slug")"
+  [[ -f "$VA_ENV" && -n "$(_extract_env_value "$VA_ENV" "$key")" ]] || return 0
+  id_breakglass_status "$slug" 2>/dev/null </dev/null \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("probed") is True and d.get("exists") is False else 1)' 2>/dev/null \
+    || return 0
+  secrets_set_kv_per_app "$VA_SLUG" "$key" "" \
+    && log_warn "dropped the stored break-glass password of ${slug}: that account no longer exists there. Next: register it again (admin page, Single sign-on)" slug="$slug"
+}
+
 # report-host for every Sentinel unit that declares single sign-on (bootstrap,
 # doctor, and after a console install of Sentinel).
 id_report_sentinel() {
   local s
   for s in $(_id_sentinel_sso_slugs); do
+    _id_forget_lost_breakglass "$s" || true
     id_report_host "$s" >/dev/null || log_warn "could not record ${s}'s single sign-on status"
   done
 }
