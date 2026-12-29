@@ -121,6 +121,15 @@ test("the broker's block lands in Sentinel's .env; nothing else there changes", 
   }
 });
 
+test("the broker's container-only address is left out: Sentinel is not on that network", () => {
+  const fx = fixture();
+  const block = `'{"env":{"VIBE_OIDC_CLIENT_ID":"cid","VIBE_OIDC_INTERNAL_BASE":"http://vibe-auth-authentik-server:9000"}}'`;
+  run(fx, `_id_env_set sentinel-core VIBE_OIDC_INTERNAL_BASE http://old:9000; _id_write_env_block sentinel-core ${block}`);
+  assert.match(envOf(fx), /^VIBE_OIDC_INTERNAL_BASE=$/m);
+  run(fx, `_id_write_env_block vibe-tb ${block}`);
+  assert.match(fs.readFileSync(path.join(fx.dir, 'appliance.calls'), 'utf8'), /VIBE_OIDC_INTERNAL_BASE http:\/\/vibe-auth-authentik-server:9000/);
+});
+
 test("only VIBE_AUTH_MODE and VIBE_OIDC_* may be written into Sentinel's .env", () => {
   const fx = fixture();
   assert.throws(() => run(fx, '_id_env_set sentinel-core SMTP_HOST evil.example'), /refusing to write SMTP_HOST/);
@@ -278,4 +287,20 @@ test('register-all and rebase call it; sync-idp-name leaves Sentinel alone', () 
   assert.match(body('id_register_all'), /_id_queue_sentinel_register\s*$/m);
   assert.match(body('id_rebase'), /_id_queue_sentinel_register registered/);
   assert.match(body('id_sync_idp_name'), /_id_is_sentinel "\$slug" && continue/);
+});
+
+test("a password of an account Sentinel no longer has is dropped; any other answer keeps it", () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'identity.sh'), 'utf8').replace(/\r\n/g, '\n');
+  const fn = src.match(/^_id_forget_lost_breakglass\(\) \{[\s\S]*?^\}$/m)[0];
+  const dropped = (answer) => require('node:child_process').spawnSync('bash', ['-c', `
+    VA_ENV="$BASH"; VA_SLUG=vibe-auth
+    _id_breakglass_key() { echo K; }; _extract_env_value() { echo pw; }; log_warn() { :; }
+    id_breakglass_status() { printf '%s' "$1x" >/dev/null; printf '%s\\n' "$ANSWER"; }
+    secrets_set_kv_per_app() { echo "set $1 $2=[$3]"; }
+    ${fn}
+    _id_forget_lost_breakglass sentinel-core`], { encoding: 'utf8', env: { ...process.env, ANSWER: answer } }).stdout.trim();
+  assert.equal(dropped('{"probed":true,"exists":false}'), 'set vibe-auth K=[]');
+  assert.equal(dropped('{"probed":true,"exists":true}'), '');
+  assert.equal(dropped('{"probed":false,"exists":null}'), '');
+  assert.equal(dropped(''), '');
 });

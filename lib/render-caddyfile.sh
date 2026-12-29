@@ -397,7 +397,9 @@ def render_vhost(slug, manifest, host, tls_internal=False):
     redirect = (manifest.get("routing", {}) or {}).get("root_redirect")
     if redirect:
         lines.append("    handle / {")
-        lines.append(f"        redir {redirect} 308")
+        # The "*" is needed: without it Caddy reads a target that starts with
+        # "/" as a path filter, and the bare "/" gets an empty 200.
+        lines.append(f"        redir * {redirect} 308")
         lines.append("    }")
         lines.append("")
 

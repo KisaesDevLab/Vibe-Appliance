@@ -3246,3 +3246,29 @@ Append to this list as phases complete. Format:
     valid for every app in every mode.
   - **Not verified.** No fresh Ubuntu host, two real boxes, or real Cloudflare,
     Tailscale or Vibe Auth.
+- **2026-12-29 — Every app and Sentinel run together on one box (fix).**
+  - **MyBooks could not start.** Its api container waited on `/health`, which
+    needs the worker, and the worker waited for the api. The container check is
+    now `/api/v1/ping`; the manifest still waits on `/health`.
+  - **Calculators could not start** with a blank `VIBE_AI_TOKEN`; the line is
+    dropped. Its own fix belongs in that repo.
+  - **Printer page** answered with a broken redirect.
+  - **Bootstrap** watches image builds, tries a stalled pull again, and
+    the console can tell how a long enable ended (`GET /api/v1/apps/:slug/action`).
+  - **Sentinel.** A failed setup can be run again, and one removed with its own
+    uninstaller can be set up again. Each module a setup installed shows as on.
+    Its sign-in uses Vibe Auth's public address. A stored break-glass password
+    whose account is gone from Sentinel is dropped.
+  - **Behaviour change.** Enabling a Sentinel module that already runs skips
+    the memory check, and every other host requirement only warns. For one
+    that is not running, all of them still stop it.
+  - **Needs the other repos.** Sentinel cannot finish a setup without the
+    `fix/install-blockers` work in `vibe-sentinel-installer` and images this
+    box may pull. Vibe Auth needs a release with `/vibe-auth/health`.
+  - **Verified.** An Ubuntu 24.04 container with systemd: bootstrap, all 16
+    apps enabled and disabled through the console, Sentinel set up, removed
+    and set up again on its kept data, and a console self-update.
+    `doctor.sh`: no FAIL. Suite: 907 pass, 1 skipped.
+  - **Not verified.** No real server, Cloudflare, Tailscale or mail. The memory
+    size was faked for Sentinel's check. Not run: Falco, Greenbone, a sign-in
+    to Sentinel through Vibe Auth in a browser.

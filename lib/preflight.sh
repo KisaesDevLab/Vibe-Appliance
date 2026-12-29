@@ -540,6 +540,34 @@ preflight_https_soft() {
   return 0
 }
 
+# Sentinel was removed with its own uninstaller, which does not know this
+# state file: its modules are off. While one still reads as on, the console
+# takes Sentinel for installed and refuses to set it up again.
+_pf_sentinel_modules_off() { # <manifest dir>
+  python3 - "$VIBE_STATE_FILE" "$1" <<'PYEOF'
+import fcntl, json, os, sys
+path, mdir = sys.argv[1:3]
+with open(path + ".lock", "w") as lk:
+    fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+    with open(path) as f:
+        s = json.load(f)
+    changed = False
+    for slug, a in (s.get("apps") or {}).items():
+        try:
+            m = json.load(open(os.path.join(mdir, slug + ".json")))
+        except (OSError, ValueError):
+            continue
+        if m.get("runtime") == "sentinel" and a.get("enabled") is True:
+            a.update(enabled=False, status="not-installed", error="")
+            changed = True
+    if changed:
+        with open(path + ".tmp", "w") as f:
+            json.dump(s, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(path + ".tmp", path)
+PYEOF
+}
+
 # ---- Sentinel host-prereq attestation ----------------------------------
 # Not a gate: records host truth for probes that cannot run inside the
 # console container. The dpkg database and systemd's timesync state
@@ -560,19 +588,32 @@ preflight_https_soft() {
 # `at` timestamp, which the in-container reader prints with its verdict.
 # Always returns 0.
 preflight_sentinel_host_prereqs() {
+  # In the console container /etc/vibe-sentinel does not exist: "absent" there
+  # would be a guess.
+  ! state_in_container || return 0
   local mdir="${APPLIANCE_DIR:-/opt/vibe/appliance}/console/manifests"
   [[ -d "$mdir" ]] || return 0
   # Whether Sentinel is installed on this host, for the console's catalog
   # (it cannot see /etc/vibe-sentinel). The merged compose file is written
   # only after the installer's preflight passes; config.json is not proof,
   # since the installer saves it before checking anything.
-  if [[ -s /etc/vibe-sentinel/compose.yml ]]; then
+  #
+  # A setup from the console that failed part-way also leaves that file. The
+  # host-action runner records it as "incomplete", which stands until the
+  # installer's own finished mark appears, so Set up can be pressed again.
+  # An install from before that mark existed was never recorded incomplete.
+  local setc="${VIBE_SENTINEL_ETC:-/etc/vibe-sentinel}"
+  if [[ -s "$setc/compose.yml" && ! -e "$setc/.install-complete" \
+        && "$(state_get_host_service sentinel status)" == "incomplete" ]]; then
+    state_set_host_service sentinel incomplete
+  elif [[ -s "$setc/compose.yml" ]]; then
     state_set_host_service sentinel installed
     # Sentinel's single sign-on status, for the console's panel (it cannot
     # read /etc/vibe-sentinel): one fact per Sentinel unit that declares sso.
     bash "${APPLIANCE_DIR:-/opt/vibe/appliance}/lib/identity.sh" report-sentinel >/dev/null 2>&1 </dev/null || true
   else
     state_set_host_service sentinel absent
+    _pf_sentinel_modules_off "$mdir" || true
   fi
   local reqs
   reqs="$(python3 - "$mdir" <<'PYEOF' 2>/dev/null

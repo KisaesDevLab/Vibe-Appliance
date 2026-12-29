@@ -399,7 +399,8 @@ test('root_redirect 308s the bare / on a root-served vhost, in both modes', () =
   for (const mode of ['single-host', 'subdomain-per-app']) {
     const caddy = renderCaddy(fx, mode);
     const vhost = caddy.split('airouter.firm.com {')[1].split('\n}\n')[0];
-    assert.match(vhost, /handle \/ \{[\s\S]*?redir \/admin\/ 308/,
+    // `redir /admin/ 308` (no "*") is a path filter to Caddy: an empty 200.
+    assert.match(vhost, /handle \/ \{[\s\S]*?redir \* \/admin\/ 308/,
       `${mode}: bare / redirects to the app's real entry point`);
     // Exact-path `handle /` only. If this ever became `handle /*` the
     // app would be unreachable: every request would redirect to /admin/,

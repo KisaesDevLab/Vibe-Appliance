@@ -151,7 +151,7 @@ except Exception:
   log_error "         sized for a 4-core / 8 GB box and this appliance's reference host is"
   log_error "         1 vCPU / 2 GB. Install Sentinel on its own host instead:"
   log_error ""
-  log_error "           curl -fsSL https://get.vibesentinel.app/install.sh | sudo bash"
+  log_error "           git clone $SENTINEL_INSTALLER_REPO $SENTINEL_INSTALLER_DIR && sudo bash $SENTINEL_INSTALLER_DIR/install.sh"
   log_error ""
   log_error "         or, from a checkout, with the module set this catalog would have used:"
   log_error "           sudo bash install.sh --modules $(_sm_selected_plus "$1")"
@@ -397,6 +397,30 @@ fix:      check outbound HTTPS to github.com, then retry from the Apps tab."
 
 _sm_installed() { [[ -f /etc/vibe-sentinel/config.json ]]; }
 
+# After a setup: the installer started every module the firm selected, and the
+# catalog must say so for each, not only for the card that began it.
+_sm_record_installed() {
+  local id
+  while IFS= read -r id; do
+    [[ "$id" =~ ^[a-z][a-z0-9-]*$ && -f "$(_sm_manifest "sentinel-$id")" ]] || continue
+    _sm_state_set "sentinel-$id" enabled true status running error ""
+  done < <(python3 -c '
+import json, sys
+print("\n".join((json.load(open(sys.argv[1])).get("modules") or {}).get("selected") or []))
+' "${VIBE_SENTINEL_ETC:-/etc/vibe-sentinel}/config.json" 2>/dev/null | tr -d '\r')
+}
+
+# Part of a finished install on this host. The installer owns both files.
+_sm_module_running() { # <module-id>
+  local etc="${VIBE_SENTINEL_ETC:-/etc/vibe-sentinel}"
+  [[ -e "$etc/.install-complete" && -r "$etc/config.json" ]] || return 1
+  python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))
+sys.exit(0 if sys.argv[2] in ((c.get("modules") or {}).get("selected") or []) else 1)
+' "$etc/config.json" "$1" 2>/dev/null
+}
+
 _sm_delegate() { # <action> <module-id> [extra args...]
   local action="$1" mid="$2"; shift 2
   ( cd "$SENTINEL_INSTALLER_DIR" && \
@@ -413,8 +437,16 @@ sentinel_module_enable() { # <slug>
 
   log_step "pre-flight for $slug"
   local blocked=0
-  _sm_check_resources   "$slug" || blocked=1
-  _sm_check_host_prereqs "$slug" || blocked=1
+  # A module that already runs is not stopped by these: its own memory is no
+  # longer free, and a clock that is out of sync for a moment must not turn a
+  # finished setup (which ends with this enable) into a failed one.
+  if _sm_module_running "$mid"; then
+    _sm_check_host_prereqs "$slug" || \
+      log_warn "$slug is already running, so the unmet items above do not stop it. Fix them all the same."
+  else
+    _sm_check_resources    "$slug" || blocked=1
+    _sm_check_host_prereqs "$slug" || blocked=1
+  fi
   if (( blocked )); then
     _sm_state_set "$slug" status blocked error "host cannot carry this module; see the log for the second-host command"
     die "pre-flight failed for $slug. Nothing was installed and state was NOT modified beyond recording the reason."
@@ -536,9 +568,22 @@ sentinel_module_health() { # <slug>
   _sm_delegate health "$(_sm_module_id "$slug")"
 }
 
+# Record again whether Sentinel is installed here, for the console, which
+# cannot see /etc/vibe-sentinel. Sentinel's own uninstall.sh calls this last:
+# without it the console refuses Set up until the next bootstrap or doctor.
+sentinel_refresh() {
+  if state_in_container || [[ "${EUID:-$(id -u)}" -ne 0 || ! -f "$VIBE_STATE_FILE" ]]; then
+    die "The Sentinel facts can only be read on the server itself, as root." \
+        "Run there: sudo bash /opt/vibe/appliance/doctor.sh"
+  fi
+  # shellcheck source=preflight.sh
+  ( . "$APPLIANCE_DIR/lib/preflight.sh" && preflight_sentinel_host_prereqs )
+}
+
 # Standalone invocation, which is how console/server.js spawns it:
 #   bash lib/sentinel-module.sh <slug>                      -> enable
 #   VIBE_SENTINEL_ACTION=disable bash ... <slug>            -> disable
+#   VIBE_SENTINEL_ACTION=refresh bash ...                   -> refresh (host only)
 # The action comes from the environment rather than argv so runToggle can keep
 # calling every lifecycle script as `bash <script> <slug>`.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -547,6 +592,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     enable)  sentinel_module_enable  "${1:-}" ;;
     disable) sentinel_module_disable "${1:-}" "${VIBE_SENTINEL_REASON:-}" "${VIBE_SENTINEL_APPROVER:-}" ;;
     health)  sentinel_module_health  "${1:-}" ;;
-    *) die "unknown VIBE_SENTINEL_ACTION '$_action'" "Valid: enable, disable, health." ;;
+    refresh) sentinel_refresh ;;
+    *) die "unknown VIBE_SENTINEL_ACTION '$_action'" "Valid: enable, disable, health, refresh." ;;
   esac
 fi

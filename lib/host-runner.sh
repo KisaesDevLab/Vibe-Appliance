@@ -219,7 +219,11 @@ _ha_run_one() { # <queue-file>
             --unattended --config "$payload" \
             ${modules:+--modules "$modules"}; } \
           </dev/null >>"$logf" 2>&1 || rc=$?
+        # preflight_sentinel_host_prereqs (below) turns this into "installed"
+        # or "absent" when that is what it finds.
+        (( rc == 0 )) || state_set_host_service sentinel incomplete || true
         if (( rc == 0 )); then
+          ( . "$APPLIANCE_DIR/lib/sentinel-module.sh" && _sm_record_installed ) >>"$logf" 2>&1 || true
           # Sync the appliance's state for the module whose card started
           # this: enable is idempotent on an installed module (re-runs
           # the health gate) and records enabled=true in state.json.
@@ -229,14 +233,19 @@ _ha_run_one() { # <queue-file>
           # The Single sign-on panel's row for Sentinel (status only, no secret).
           timeout 300 /bin/bash "$APPLIANCE_DIR/lib/identity.sh" report-sentinel \
             </dev/null >/dev/null 2>>"$logf" || true
+        fi
+        # Whatever the exit code: the credential is printed halfway through,
+        # so an install that fails later has shown it too.
+        if grep -q 'BREAK-GLASS CREDENTIAL' "$logf" 2>/dev/null; then
           note="transcript-contains-credential"
           {
             echo ""
             echo "=================================================================="
             echo "IMPORTANT: this transcript contains the ONE-TIME break-glass"
-            echo "recovery credential printed by the Sentinel installer. Copy it"
-            echo "into the firm's password manager NOW, then clear this transcript"
-            echo "from the console (the button below the output)."
+            echo "recovery credential printed by the Sentinel installer. Write it"
+            echo "down NOW and keep it in a safe place (not in email, not in the"
+            echo "password manager), then clear this transcript from the console"
+            echo "(the button below the output). Installing again replaces it."
             echo "=================================================================="
           } >>"$logf"
         fi

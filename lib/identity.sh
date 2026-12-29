@@ -393,6 +393,10 @@ _id_write_env_block() {
       log_info "keeping operator-set ${k} for ${slug}; the broker's value is ignored" slug="$slug"
       continue
     fi
+    # The broker's internal address is a container on vibe_net. Sentinel runs
+    # on its own network, so with it Sentinel never reached Authentik and every
+    # sign-in answered 503. Blank: it uses the public issuer.
+    if [[ "$k" == "VIBE_OIDC_INTERNAL_BASE" ]] && _id_is_sentinel "$slug"; then v=""; fi
     _id_env_set "$slug" "$k" "$v"
   done < <(python3 -c 'import json,sys; e=json.load(sys.stdin).get("env",{}); [print(k, v, sep="\t") for k,v in e.items() if k.startswith("VIBE_OIDC_")]' <<< "$json")
 }
@@ -502,11 +506,22 @@ _id_breakglass() {
   local -a cmd=()
   while IFS= read -r line; do [[ -n "$line" ]] && cmd+=("$line"); done < <(_id_breakglass_argv "$slug" "$action")
   log_step "provisioning break-glass admin in ${container}" slug="$slug"
-  if ! out="$(docker exec -i "$container" "${cmd[@]}" 2>>"$VIBE_LOG_FILE" </dev/null)"; then
+  local errf why; errf="$(mktemp)"
+  if ! out="$(docker exec -i "$container" "${cmd[@]}" 2>"$errf" </dev/null)"; then
+    cat "$errf" >>"$VIBE_LOG_FILE"
+    # The CLI says why in one "vibe-auth: ..." line, for example that the
+    # app's own setup wizard is not finished. That beats our guesses.
+    why="$(sed -n 's/^vibe-auth: //p' "$errf" | tail -n1 | cut -c1-400)"
+    rm -f "$errf"
+    if [[ -n "$why" ]]; then
+      log_warn "no break-glass account in ${slug} yet: ${why}" slug="$slug"
+      return 1
+    fi
     log_warn "break-glass provisioning failed in ${container}; oidc_only will stay refused for ${slug}. Common causes: the app image predates Vibe Auth support, or the manifest's sso.breakglassService / sso.breakglassCommand do not match the image." slug="$slug"
     log_warn "Diagnose: sudo docker exec -it ${container} ${cmd[*]} ; Fix: update ${slug} and the appliance, then: sudo vibe identity register ${slug}" slug="$slug"
     return 1
   fi
+  cat "$errf" >>"$VIBE_LOG_FILE"; rm -f "$errf"
   local pw status ident
   pw="$(python3 -c 'import json,sys
 t=sys.stdin.read()
@@ -1284,11 +1299,26 @@ id_report_host() {
   printf '%s\n' "$st"
 }
 
+# A Sentinel removed with its data and set up again has no break-glass account
+# until it is registered again, but its old password was still stored, shown
+# in the console and printed in CREDENTIALS.txt. Dropped only when the product
+# itself answers that the account does not exist.
+_id_forget_lost_breakglass() {
+  local slug="$1" key; key="$(_id_breakglass_key "$slug")"
+  [[ -f "$VA_ENV" && -n "$(_extract_env_value "$VA_ENV" "$key")" ]] || return 0
+  id_breakglass_status "$slug" 2>/dev/null </dev/null \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("probed") is True and d.get("exists") is False else 1)' 2>/dev/null \
+    || return 0
+  secrets_set_kv_per_app "$VA_SLUG" "$key" "" \
+    && log_warn "dropped the stored break-glass password of ${slug}: that account no longer exists there. Next: register it again (admin page, Single sign-on)" slug="$slug"
+}
+
 # report-host for every Sentinel unit that declares single sign-on (bootstrap,
 # doctor, and after a console install of Sentinel).
 id_report_sentinel() {
   local s
   for s in $(_id_sentinel_sso_slugs); do
+    _id_forget_lost_breakglass "$s" || true
     id_report_host "$s" >/dev/null || log_warn "could not record ${s}'s single sign-on status"
   done
 }

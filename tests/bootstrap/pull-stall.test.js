@@ -130,3 +130,19 @@ test('the three pull sites use pull_watched', () => {
     assert.match(fs.readFileSync(path.join(REPO, f), 'utf8'), re, f);
   }
 });
+
+// ghcr.io, briefly busy: "error from registry: retry-after: 706.672µs,
+// allowed: 44000/minute". One click on Enable must not fail for that.
+test('a busy registry is asked again; a real refusal is not', () => {
+  const busy = run(`
+      if [ ! -e "$ROOT/asked" ]; then touch "$ROOT/asked"; echo "error from registry: retry-after: 706.672µs, allowed: 44000/minute"; return 1; fi
+      echo pulled`, { VIBE_PULL_BUSY_SECS: '0' });
+  assert.equal(busy.rc, 0, busy.stdout + busy.stderr);
+  assert.match(busy.stderr + busy.stdout, /the registry is busy/);
+  const always = run('echo "retry-after: 1ms"; return 1', { VIBE_PULL_BUSY_SECS: '0' });
+  assert.equal(always.rc, 1);
+  assert.match(always.stdout, /HINT=the registry is rate-limiting/);
+  const denied = run('echo x >> "$ROOT/n"; echo "denied"; return 1');
+  assert.equal(denied.rc, 1);
+  assert.equal(fs.readFileSync(path.join(denied.root, 'n'), 'utf8').trim(), 'x', 'asked once');
+});

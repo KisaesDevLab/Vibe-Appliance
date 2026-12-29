@@ -1509,14 +1509,21 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         _lastOutput.set(slug, text);
       };
       let polling = false;
+      const sentAt = Date.now();
       try {
         const r = await fetch(apiPath, {
           method: 'POST',
           credentials: 'same-origin',
           ...(body ? { headers: { 'Content-Type': 'application/json' }, body } : {}),
-        });
-        const data = await r.json();
-        if (r.ok && data.queued && data.action_id) {
+        }).catch(() => null);
+        // Cloudflare answers for the server after 100 seconds, with a page of
+        // its own; the script on the server carries on.
+        const cut = !r || (r.status >= 502 && !(r.headers.get('content-type') || '').includes('json'));
+        const data = cut ? await watchAppAction(slug, showOut, sentAt) : await r.json();
+        if (cut) {
+          showOut((data.exit_code === 0 ? '' : 'exit=' + data.exit_code + '\n\n') +
+            (data.stderr || '') + '\n' + (data.stdout || ''));
+        } else if (r.ok && data.queued && data.action_id) {
           // Sentinel actions run on the HOST via the host-action runner;
           // the server answered 202 with an id to poll. The poller owns
           // _inflight and the refresh from here.
@@ -1544,6 +1551,30 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
           document.dispatchEvent(new CustomEvent('vibe:apps-changed', { detail: { slug, action } }));
         }
       }
+    }
+
+    // The connection was cut before the answer came. Wait for the action to
+    // end on the server, then return how it ended.
+    async function watchAppAction(slug, showOut, sentAt) {
+      const until = sentAt + 45 * 60 * 1000;
+      while (Date.now() < until) {
+        const mins = Math.floor((Date.now() - sentAt) / 60000);
+        let s = null;
+        try {
+          const r = await fetch('/api/v1/apps/' + encodeURIComponent(slug) + '/action', { credentials: 'same-origin' });
+          if (r.ok) s = await r.json();
+        } catch { /* asked again below */ }
+        if (s && !s.running) {
+          // Older than this click: the result of an earlier action.
+          if (s.last && s.last.started_ago_ms <= Date.now() - sentAt + 5000) return s.last;
+          throw new Error('the server has no record of this running: it never arrived, or the console restarted meanwhile. Check the app\'s status above, then try again if needed.');
+        }
+        showOut(s
+          ? 'Still working on the server (' + mins + ' min). This can take several minutes; you can leave this page.'
+          : 'No answer from the server right now. Trying again…');
+        await new Promise((ok) => setTimeout(ok, 5000));
+      }
+      throw new Error('stopped watching after 45 minutes. Check the app\'s status above and the enable-app log.');
     }
 
     // ---------- host-action polling (Sentinel lifecycle) ----------

@@ -192,3 +192,13 @@ test('no per-app template blanks out a key the appliance Email & SMS settings sa
     assert.deepEqual(hits, [], `${f}: blank shared key(s) would override appliance.env: ${hits.join(', ')}`);
   }
 });
+
+// Vibe Calculators refuses to start on a blank VIBE_AI_TOKEN, so without the
+// AI Router the line is left out, also where an older version wrote it blank.
+test('a blank VIBE_AI_TOKEN is not carried forward; a real one is', () => {
+  const manifest = { slug: 'x', env: {} };
+  const fresh = 'VIBE_AI_MODE=direct\n';
+  assert.doesNotMatch(merge({ old: 'VIBE_AI_TOKEN=\nKEEP=\n', fresh, manifest }), /VIBE_AI_TOKEN/);
+  assert.match(merge({ old: 'VIBE_AI_TOKEN=\nKEEP=\n', fresh, manifest }), /^KEEP=$/m);
+  assert.match(merge({ old: 'VIBE_AI_TOKEN=abc\n', fresh, manifest }), /^VIBE_AI_TOKEN=abc$/m);
+});

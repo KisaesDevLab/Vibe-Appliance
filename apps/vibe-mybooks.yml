@@ -47,7 +47,10 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      # Vibe-MyBooks's api responds at /health (not /api/v1/health) on 3001.
+      # /api/v1/ping, not /health: /health also waits for the worker, and the
+      # worker below waits for this check, so /health here would leave both
+      # waiting for good. The api listens only once its migrations are done;
+      # enable-app then waits for /health (the manifest's), worker included.
       # A cold first boot runs every migration before /health answers, and
       # on a loaded box that took longer than the old 30 s + 12 x 10 s:
       # docker marked the api unhealthy, the web tier's depends_on failed
@@ -57,7 +60,7 @@ services:
       # tests/manifests/validate-manifests.test.js. A probe that passes
       # inside start_period still marks it healthy at once, so a fast boot
       # is not slowed down.
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/api/v1/ping || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 20
