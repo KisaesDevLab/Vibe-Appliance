@@ -144,3 +144,14 @@ test('the worker and the api mount the same /data tree, including its root', () 
   assert.deepEqual(mounts('vibe-mybooks-api'), want);
   assert.deepEqual(mounts('vibe-mybooks-worker'), want);
 });
+
+test('the api container check does not wait for the worker, which waits for it', () => {
+  // It used /health, which needs the worker (EXPECT_WORKER=true), while the
+  // worker starts only after the api is healthy: no enable could finish.
+  const overlay = fs.readFileSync(path.join(REPO, 'apps', 'vibe-mybooks.yml'), 'utf8').replace(/\r\n/g, '\n');
+  const service = (name) => overlay.split(`\n  ${name}:\n`)[1].split(/\n  [a-z]/)[0];
+  assert.match(service('vibe-mybooks-worker'), /vibe-mybooks-api:\n\s+condition: service_healthy/);
+  const probe = service('vibe-mybooks-api').match(/^\s+test: (.*)$/m)[1];
+  assert.match(probe, /\/api\/v1\/ping/);
+  assert.doesNotMatch(probe, /\/health/);
+});
