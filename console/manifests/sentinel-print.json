@@ -27,7 +27,7 @@
   "ingress": {
     "via": "mesh",
     "origin": "http",
-    "hostname": "print"
+    "hostname": "sentinel-print"
   },
   "preUninstallExport": {
     "command": [
