@@ -141,7 +141,7 @@ test('every secret setting in the shipped templates is treated as secret', () =>
     .filter((f) => f.endsWith('.tmpl'));
   const keys = new Set(files.flatMap((f) =>
     [...fs.readFileSync(path.join(dir, f), 'utf8').matchAll(/^#? ?([A-Z][A-Z0-9_]+)=/gm)].map((m) => m[1])));
-  const sensitive = [...keys].filter((k) => /PASSWORD|_PASS$|PASSPHRASE|SECRET|TOKEN$|_KEY$|SALT/.test(k) && k !== 'LICENSE_PUBLIC_KEY');
+  const sensitive = [...keys].filter((k) => /PASSWORD|_PASS$|PASSPHRASE|SECRET|TOKEN$|_KEY$|SALT/.test(k));
   assert.ok(sensitive.length > 20);
   assert.deepEqual(sensitive.filter((k) => !R.isSecretKey(k)), []);
 });
