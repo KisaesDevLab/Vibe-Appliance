@@ -121,6 +121,15 @@ test("the broker's block lands in Sentinel's .env; nothing else there changes", 
   }
 });
 
+test("the broker's container-only address is left out: Sentinel is not on that network", () => {
+  const fx = fixture();
+  const block = `'{"env":{"VIBE_OIDC_CLIENT_ID":"cid","VIBE_OIDC_INTERNAL_BASE":"http://vibe-auth-authentik-server:9000"}}'`;
+  run(fx, `_id_env_set sentinel-core VIBE_OIDC_INTERNAL_BASE http://old:9000; _id_write_env_block sentinel-core ${block}`);
+  assert.match(envOf(fx), /^VIBE_OIDC_INTERNAL_BASE=$/m);
+  run(fx, `_id_write_env_block vibe-tb ${block}`);
+  assert.match(fs.readFileSync(path.join(fx.dir, 'appliance.calls'), 'utf8'), /VIBE_OIDC_INTERNAL_BASE http:\/\/vibe-auth-authentik-server:9000/);
+});
+
 test("only VIBE_AUTH_MODE and VIBE_OIDC_* may be written into Sentinel's .env", () => {
   const fx = fixture();
   assert.throws(() => run(fx, '_id_env_set sentinel-core SMTP_HOST evil.example'), /refusing to write SMTP_HOST/);

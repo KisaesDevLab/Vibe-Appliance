@@ -393,6 +393,10 @@ _id_write_env_block() {
       log_info "keeping operator-set ${k} for ${slug}; the broker's value is ignored" slug="$slug"
       continue
     fi
+    # The broker's internal address is a container on vibe_net. Sentinel runs
+    # on its own network, so with it Sentinel never reached Authentik and every
+    # sign-in answered 503. Blank: it uses the public issuer.
+    if [[ "$k" == "VIBE_OIDC_INTERNAL_BASE" ]] && _id_is_sentinel "$slug"; then v=""; fi
     _id_env_set "$slug" "$k" "$v"
   done < <(python3 -c 'import json,sys; e=json.load(sys.stdin).get("env",{}); [print(k, v, sep="\t") for k,v in e.items() if k.startswith("VIBE_OIDC_")]' <<< "$json")
 }
