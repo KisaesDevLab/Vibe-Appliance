@@ -29,7 +29,8 @@
   },
   "disableRequires": "compensating-control",
   "ingress": {
-    "via": "mesh",
+    "via": "tunnel",
+    "access": "protect",
     "origin": "http",
     "hostname": "status"
   },

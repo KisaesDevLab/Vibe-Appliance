@@ -30,6 +30,26 @@ function sentinelInstalled(manifests, stateApps, hostServices) {
     (m) => runtimeOf(m) === 'sentinel' && apps[m.slug] && apps[m.slug].enabled === true);
 }
 
+// --- addresses ---------------------------------------------------------
+
+// The firm's domain, as the host read it from Sentinel's own settings
+// (state.host_services.sentinel.detail; the console cannot see them).
+const DOMAIN_RE = /^(?=.{4,253}$)([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/i;
+
+function ingressHost(manifest, hostServices) {
+  const name = runtimeOf(manifest) === 'sentinel' && manifest.ingress && manifest.ingress.hostname;
+  const domain = ((hostServices || {}).sentinel || {}).detail;
+  return name && DOMAIN_RE.test(domain || '') ? `${name}.${domain}` : null;
+}
+
+// A link only for a page on the tunnel. A mesh-only name opens just for
+// computers on the mesh, and an http2 origin is for programs (NetBird's gRPC).
+function ingressUrl(manifest, hostServices) {
+  const host = ingressHost(manifest, hostServices);
+  return host && manifest.ingress.via === 'tunnel' && manifest.ingress.origin !== 'http2'
+    ? `https://${host}/` : null;
+}
+
 // --- answers -----------------------------------------------------------
 
 const COMP_CONTROL_MIN_LEN = 15;
@@ -142,7 +162,7 @@ function requiredScopes(scopesDoc, modules, vaultwardenMode) {
 }
 
 const api = {
-  sentinelInstalled,
+  sentinelInstalled, ingressHost, ingressUrl,
   COMP_CONTROL_MIN_LEN, COMP_CONTROL_EXAMPLES, compControlProblem,
   checkCidr, subnetProblems,
   normalizeVibeAuthUrl, vibeAuthVerdict,

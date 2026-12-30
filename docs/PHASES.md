@@ -3272,3 +3272,18 @@ Append to this list as phases complete. Format:
   - **Not verified.** No real server, Cloudflare, Tailscale or mail. The memory
     size was faked for Sentinel's check. Not run: Falco, Greenbone, a sign-in
     to Sentinel through Vibe Auth in a browser.
+- **2026-12-29 — Sentinel cards link to Sentinel (fix).**
+  - Each Sentinel card offered `http://<server>/<module>/` as a backup address.
+    This appliance has no route there, so every one answered "Not found". The
+    card now links to the module's own address, such as `https://vault.<domain>/`.
+  - The host records the firm's domain from `/etc/vibe-sentinel/config.json`
+    when bootstrap, doctor or a Sentinel action runs. Until then the card
+    shows `<your-domain>`.
+  - `sentinel-pulse` said mesh only; its page is published through the tunnel.
+    `vibe-sentinel-installer` puts it behind Cloudflare Access.
+  - The Single sign-on panel said to enable Vibe Auth here even when the firm
+    runs it on another server. It now says not to, and names the command that
+    connects Sentinel to that one (`vibe-sentinel-installer`,
+    `modules/core/connect-vibe-auth.sh`). Other apps still need Vibe Auth on
+    their own server.
+  - **Not verified.** On a real server, or against a real Vibe Auth.

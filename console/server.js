@@ -2108,6 +2108,11 @@ app.get('/api/v1/apps', requireAdmin, async (_req, res) => {
         // purpose — the admin UI links it on whatever host the operator
         // is already using.
         url: appProxyUrl(m) || appPublicUrl(m, state.config || {}, live),
+        // Where a unit of another installer is served: the full host name once
+        // the host has recorded the firm's domain, and a link when a browser
+        // can open it. Null for this appliance's own apps.
+        ingressHost: sentinelSetup.ingressHost(m, state.host_services),
+        ingressUrl:  sentinelSetup.ingressUrl(m, state.host_services),
         // LAN-fallback URL (http://<host_ip>/<prefix>/ via Caddy) — what
         // the app card's "backup" row uses. Caddy-routed; works when
         // mDNS / vibe.local is the failure point.
@@ -8306,6 +8311,9 @@ function appExtraSurfaces(manifest) {
 // on a fresh install before bootstrap's host-IP detector runs, or on
 // hosts where the detector couldn't pick a sensible primary IP.
 function appLanFallbackUrl(manifest, config) {
+  // Another installer's unit: this appliance's Caddy has no route to it, so the
+  // path answers "Not found". Its address is ingressUrl.
+  if (appRuntime(manifest) !== 'appliance') return null;
   const ip = config.host_ip;
   if (!ip) return null;
   // subdomain-per-app: apps serve at a root base (VITE_BASE_PATH=/), so
@@ -8326,6 +8334,7 @@ function appLanFallbackUrl(manifest, config) {
 // HTTPS Certificates to be enabled in the tailnet admin. Traffic
 // stays encrypted inside the WireGuard tunnel.
 function appTailnetUrl(manifest, config, live) {
+  if (appRuntime(manifest) !== 'appliance') return null;  // see appLanFallbackUrl
   if (!live || live.backendState !== 'Running' || !live.ip) return null;
   // subdomain-per-app in domain mode: the :80 catch-all emits no app
   // path handlers (root-base bundles), so a tailnet /<prefix>/ hit 404s.
@@ -8350,6 +8359,7 @@ function appTailnetUrl(manifest, config, live) {
 // Hidden by default; appears once `tailscale serve status` reports
 // configured rules.
 function appTailnetHostnameUrl(manifest, config, live) {
+  if (appRuntime(manifest) !== 'appliance') return null;  // see appLanFallbackUrl
   if (!live || live.backendState !== 'Running' || !live.hostname) return null;
   if (!live.serve_configured) return null;
   if (config.mode === 'domain' && applianceRoutingMode() === 'subdomain-per-app') {
