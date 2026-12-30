@@ -28,6 +28,25 @@ test('Sentinel counts as installed when the host says so, or a unit is enabled',
   assert.equal(S.sentinelInstalled(MANIFESTS, { 'sentinel-core': { enabled: true } }, { sentinel: { status: 'absent' } }), true);
 });
 
+test('a card shows the real address, and links only what a browser can open', () => {
+  const unit = (ingress, runtime = 'sentinel') => ({ slug: 'x', runtime, ingress });
+  const host = { sentinel: { status: 'installed', detail: 'firm.example' } };
+  const web = unit({ via: 'tunnel', origin: 'http', hostname: 'vault' });
+  assert.equal(S.ingressUrl(web, host), 'https://vault.firm.example/');
+  // Only computers on the mesh, or only programs: a name, not a link.
+  for (const i of [{ via: 'mesh', origin: 'http', hostname: 'p' }, { via: 'tunnel', origin: 'http2', hostname: 'p' }]) {
+    assert.equal(S.ingressHost(unit(i), host), 'p.firm.example');
+    assert.equal(S.ingressUrl(unit(i), host), null);
+  }
+  // No domain recorded, or not one: nothing is made up.
+  for (const detail of [undefined, '', 'localhost', 'a.example/x', 'javascript:alert(1)', 'a.example\nb']) {
+    assert.equal(S.ingressUrl(web, { sentinel: { status: 'installed', detail } }), null, String(detail));
+  }
+  assert.equal(S.ingressUrl(web, undefined), null);
+  assert.equal(S.ingressHost(unit({ via: 'none' }), host), null);
+  assert.equal(S.ingressHost(unit(web.ingress, 'appliance'), host), null);
+});
+
 test('a compensating control must say what the firm uses', () => {
   assert.match(S.compControlProblem('keys', ''), /required/);
   assert.match(S.compControlProblem('keys', '   '), /required/);

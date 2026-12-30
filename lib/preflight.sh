@@ -602,12 +602,15 @@ preflight_sentinel_host_prereqs() {
   # host-action runner records it as "incomplete", which stands until the
   # installer's own finished mark appears, so Set up can be pressed again.
   # An install from before that mark existed was never recorded incomplete.
-  local setc="${VIBE_SENTINEL_ETC:-/etc/vibe-sentinel}"
+  local setc="${VIBE_SENTINEL_ETC:-/etc/vibe-sentinel}" sdom
+  # The firm's domain goes along, so the cards show Sentinel's real addresses.
+  sdom="$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("firm") or {}).get("domain") or "")' \
+    "$setc/config.json" 2>/dev/null || true)"
   if [[ -s "$setc/compose.yml" && ! -e "$setc/.install-complete" \
         && "$(state_get_host_service sentinel status)" == "incomplete" ]]; then
-    state_set_host_service sentinel incomplete
+    state_set_host_service sentinel incomplete "$sdom"
   elif [[ -s "$setc/compose.yml" ]]; then
-    state_set_host_service sentinel installed
+    state_set_host_service sentinel installed "$sdom"
     # Sentinel's single sign-on status, for the console's panel (it cannot
     # read /etc/vibe-sentinel): one fact per Sentinel unit that declares sso.
     bash "${APPLIANCE_DIR:-/opt/vibe/appliance}/lib/identity.sh" report-sentinel >/dev/null 2>&1 </dev/null || true

@@ -20,6 +20,7 @@ cat >"$VIBE_DIR/state.json" <<'JSON'
   "config": { "mode": "domain", "domain": "firm.com",
               "tunnel_subdomain": "vibe", "host_ip": "10.0.0.9" },
   "phases": {},
+  "host_services": { "sentinel": { "status": "installed", "detail": "firm.com" } },
   "apps": {
     "vibe-tb":        { "enabled": true,  "status": "running" },
     "sentinel-core":  { "enabled": false, "status": "not-installed" },
@@ -77,6 +78,7 @@ import json
 p = "/tmp/vibe/state.json"
 s = json.load(open(p))
 s["apps"]["sentinel-keys"]["enabled"] = False
+s["host_services"]["sentinel"]["status"] = "absent"
 json.dump(s, open(p, "w"))
 PY
 curl -s -u admin:probe-pass -X POST -H 'Content-Type: application/json' -d '{}' \
@@ -106,7 +108,7 @@ foreign = [a for a in apps if a.get('runtime', 'appliance') != 'appliance']
 
 print('apps returned: %d  (%d appliance, %d sentinel)' % (len(apps), len(own), len(foreign)))
 check(len(foreign) == 9, 'all nine Sentinel modules present', 'expected 9 sentinel rows, got %d' % len(foreign))
-check(len(own) == 13, 'all thirteen Vibe apps present', 'expected 13 vibe rows, got %d' % len(own))
+check(len(own) == 16, 'all sixteen Vibe apps present', 'expected 16 vibe rows, got %d' % len(own))
 
 core = by.get('sentinel-core')
 if not core:
@@ -128,8 +130,15 @@ else:
           'no setup guide claimed for a foreign unit',
           'sentinel-core guide should be null, got %r' % core.get('guide'))
 
+dead = [a['slug'] for a in foreign if a.get('lanFallbackUrl') or a.get('tailnetUrl') or a.get('tailnetHostnameUrl')]
+check(not dead, 'no path on this appliance advertised for a Sentinel module', 'dead links on: %r' % dead)
+check((by.get('vibe-tb') or {}).get('lanFallbackUrl', '').startswith('http://10.0.0.9/'),
+      'a Vibe app keeps its LAN address', 'vibe-tb lost its LAN address')
+
 keys = by.get('sentinel-keys')
 if keys:
+    check(keys.get('ingressUrl') == 'https://vault.firm.com/',
+          'Sentinel module links to its real address', 'keys ingressUrl wrong: %r' % keys.get('ingressUrl'))
     check(keys.get('disableRequires') == 'compensating-control',
           'keys flagged Security Six', 'keys disableRequires wrong: %r' % keys.get('disableRequires'))
     check(keys.get('image_digest_short') is None,

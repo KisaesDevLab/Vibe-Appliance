@@ -1310,8 +1310,14 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
             }${a.image_created ? ' <span class="muted">· built ' + escapeHtml(new Date(a.image_created).toLocaleString()) + '</span>' : ''}</dd>`}
             ${foreign
               ? (a.ingress && a.ingress.hostname
-                  ? '<dt>served at</dt><dd class="mono">' + escapeHtml(a.ingress.hostname) +
-                    '.&lt;your-domain&gt;<div class="muted">published by Sentinel\'s own ingress, not by this appliance</div></dd>'
+                  ? '<dt>served at</dt><dd class="mono">' +
+                    (a.ingressUrl && _sentinelInstalled
+                      ? '<a href="' + escapeHtml(a.ingressUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(a.ingressUrl) + '</a>'
+                      : a.ingressHost ? escapeHtml(a.ingressHost)
+                      : escapeHtml(a.ingress.hostname) + '.&lt;your-domain&gt;') +
+                    '<div class="muted">' + (a.ingress.via === 'mesh'
+                      ? 'opens only on computers joined to Sentinel\'s private network'
+                      : 'published by Sentinel through Cloudflare, not by this appliance') + '</div></dd>'
                   : '<dt>served at</dt><dd class="muted">no public surface \u2014 reached over the private network</dd>')
               : `<dt>url</dt><dd>${a.enabled && a.status === 'running' && (a.url.startsWith('http') || a.url.startsWith('/'))
                               ? '<a href="' + escapeHtml(a.url) + '">' + escapeHtml(a.url) + '</a>'

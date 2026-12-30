@@ -53,12 +53,13 @@ test('an install that stops before that is not', { skip }, () => {
 
 // The console refuses Set up while the host fact says "installed". A setup that
 // failed after writing its compose file must not count as that.
-function hostFact({ fact, compose, mark, apps = {}, whole = false }) {
+function hostFact({ fact, compose, mark, config, apps = {}, whole = false }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'si-fact-'));
   const etc = path.join(root, 'etc');
   fs.mkdirSync(etc);
   if (compose) fs.writeFileSync(path.join(etc, 'compose.yml'), 'services: {}\n');
   if (mark) fs.writeFileSync(path.join(etc, '.install-complete'), '');
+  if (config !== undefined) fs.writeFileSync(path.join(etc, 'config.json'), config);
   const state = path.join(root, 'state.json');
   fs.writeFileSync(state, JSON.stringify({ schemaVersion: 1, config: {}, phases: {}, apps, host_services: fact ? { sentinel: { status: fact } } : {} }));
   const r = spawnSync('bash', ['-c', '. "$R/lib/log.sh"; . "$R/lib/state.sh"; . "$R/lib/preflight.sh"; preflight_sentinel_host_prereqs'], { encoding: 'utf8',
@@ -75,6 +76,16 @@ test('a setup that failed part-way stays incomplete until the installer finishes
   // Installed before the finished mark existed.
   assert.equal(hostFact({ compose: true }), 'installed');
   assert.equal(hostFact({ fact: 'installed', compose: true }), 'installed');
+});
+
+test('the firm domain is recorded with the fact, for the addresses on the cards', { skip }, () => {
+  const detail = (o) => hostFact({ whole: true, ...o }).host_services.sentinel.detail;
+  const config = '{"firm":{"domain":"firm.example","qi_email":"qi@firm.example"}}';
+  assert.equal(detail({ compose: true, config }), 'firm.example');
+  assert.equal(detail({ fact: 'incomplete', compose: true, config }), 'firm.example');
+  assert.equal(detail({ compose: true }), undefined);
+  assert.equal(detail({ compose: true, config: 'not json' }), undefined);
+  assert.equal(detail({ config }), undefined);
 });
 
 test('only a failed setup is recorded as incomplete, and that allows Set up again', { skip }, () => {

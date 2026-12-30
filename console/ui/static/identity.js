@@ -66,7 +66,10 @@
     if (!v.enabled) {
       state = '<span class="badge badge--muted">not installed</span>';
       body = '<p class="muted">Enable <strong>' + esc(v.displayName) + '</strong> in the Apps list ' +
-             'above, then come back here to register apps.</p>';
+             'above, then come back here to register apps.</p>' +
+             '<p class="muted"><strong>Vibe Auth already runs on another server?</strong> Do not enable a second one here. ' +
+             'This panel only reaches the Vibe Auth on its own server. To connect Vibe Sentinel to the other one, run on this server: ' +
+             '<span class="mono">sudo bash /opt/vibe-sentinel-installer/modules/core/connect-vibe-auth.sh</span></p>';
     } else if (!v.healthy) {
       state = '<span class="badge badge--bad">unhealthy</span>';
       body = '<p class="muted">The broker container is up but its <span class="mono">/health</span> ' +
