@@ -432,6 +432,10 @@ else:
         lines.append(f"  stick-table type ip size 1m expire 60s store http_req_rate(10s)")
         lines.append(f"  http-request track-sc0 src")
         lines.append(f"  http-request deny deny_status 429 if {{ sc_http_req_rate(0) gt 300 }}")
+        # Drop the client's own X-Forwarded-For. `option forwardfor` ADDS a
+        # header with the connecting address and leaves the client's in front,
+        # so an app that trusts two hops (Vibe 1099) read the made-up one.
+        lines.append(f"  http-request del-header X-Forwarded-For")
         # Exact-path match on `/` only: everything else still reaches the
         # backend. Emitted after the rate-limit deny so a flood can't be
         # cheaply amplified into redirects.

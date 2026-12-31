@@ -3325,6 +3325,9 @@ Append to this list as phases complete. Format:
     authorization was the connector's.
   - New manifest key `routing.tunnelClientAddress` (`docs/MANIFEST_SCHEMA.md`),
     set for vibe-1099 only. Every other app's routing is unchanged.
+  - Emergency ports, every app: HAProxy kept an `X-Forwarded-For` the client
+    sent in front of its own. An office PC could choose the address Vibe 1099
+    saw, which its staff allowlist and limits use. HAProxy now drops it.
   - **Check on upgrade.** A Staff API IP allowlist that lists the docker network
     to let tunnel staff in must list the office's public address instead.
   - **Other repo.** `vibe-sentinel-installer` vendors the manifest schema, which

@@ -528,7 +528,9 @@ an address of their own at the front of the list, so never set it for an app
 that trusts every hop or reads the first entry. Other clients cannot choose
 the header: Caddy still replaces it, and it drops the one sent from vibe_net's
 gateway (docker's port proxy). `X-Forwarded-Host` and `-Proto` are always
-Caddy's own. It works with an `emergencyPort`. If the renderer cannot read
+Caddy's own. It works with an
+`emergencyPort`: HAProxy drops the client's `X-Forwarded-For` and writes the
+connecting address. If the renderer cannot read
 vibe_net from docker, it warns and leaves the setting off.
 
 Every site's access log already keeps only the path of a URL: the query

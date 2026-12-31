@@ -82,3 +82,21 @@ test('vibe_net or its gateway unknown: nothing is trusted, and the render says s
   assert.doesNotMatch(caddy, /trusted_proxies|docker_gateway/);
   assert.match(stderr, /WARNING: could not read vibe_net's subnet and gateway/);
 });
+
+test('emergency ports: every frontend drops the client\'s own X-Forwarded-For', () => {
+  // `option forwardfor` only adds a header; the client's stayed in front of it,
+  // and Vibe 1099 (two trusted hops) took it as the visitor's address.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-haproxy-ip-'));
+  const pyFile = path.join(dir, 'haproxy.py');
+  fs.writeFileSync(pyFile, extractPyeof(path.join(REPO, 'lib', 'render-haproxy.sh'), 'frontend fe_'));
+  const state = path.join(dir, 'state.json');
+  fs.writeFileSync(state, JSON.stringify({ schemaVersion: 1, config: { mode: 'lan' }, apps: { 'vibe-1099': { enabled: true, status: 'running' } } }));
+  const out = path.join(dir, 'haproxy.cfg');
+  const r = spawnSync('python3', [pyFile, MANIFESTS, state, out], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const cfg = fs.readFileSync(out, 'utf8');
+  assert.match(cfg, /\n {2}option forwardfor\n/);
+  const frontends = cfg.split(/\n(?=frontend )/).filter((b) => b.startsWith('frontend fe_')).map((b) => b.split('\nbackend ')[0]);
+  assert.ok(frontends.some((b) => b.startsWith('frontend fe_vibe')), cfg);
+  for (const b of frontends) assert.match(b, /\n {2}http-request del-header X-Forwarded-For\n/, b);
+});
