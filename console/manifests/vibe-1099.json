@@ -25,6 +25,7 @@
   },
   "routing": {
     "default_upstream": "vibe1099-web:8211",
+    "tunnelClientAddress": true,
     "matchers": [
       {
         "name": "api",
@@ -152,7 +153,7 @@
       },
       {
         "name": "STAFF_IP_ALLOWLIST",
-        "doc": "Comma-separated IPs/CIDRs allowed to reach staff APIs. Belt-and-braces for the split-exposure model: staff endpoints refuse tunnel-origin traffic even if a route leaks. Empty = no IP restriction (rely on auth). See the app's docs/appliance-integration.md.",
+        "doc": "Comma-separated IPs/CIDRs allowed to reach staff APIs. Compared with the visitor's own address, through the Cloudflare Tunnel too (routing.tunnelClientAddress), so list the office's PUBLIC address if staff use the tunnel hostname. Empty = no IP restriction (rely on auth). See the app's docs/appliance-integration.md.",
         "ui": {
           "tier": 1,
           "category": "Network",

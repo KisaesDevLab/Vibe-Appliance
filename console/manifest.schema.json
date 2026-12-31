@@ -248,6 +248,10 @@
           "maxLength": 64,
           "description": "Request header the app reads the visitor's address from (e.g. CF-Connecting-IP), for per-address limits. Emitted only on the app's ROOT-SERVED vhost: Caddy overwrites the header with the connecting address, except behind the Cloudflare Tunnel for requests from the connector on vibe_net, where Cloudflare set it and a client cannot. Declare no emergencyPort with it: HAProxy proxies straight to the app and would pass a client's own header through. Vibe-Portal is the motivating case."
         },
+        "tunnelClientAddress": {
+          "type": "boolean",
+          "description": "For an app that takes the visitor's address from X-Forwarded-For, counting TWO trusted hops (Express `trust proxy` 2). True: on the app's ROOT-SERVED vhost, a request from the Cloudflare Tunnel connector on vibe_net keeps the X-Forwarded-For Cloudflare wrote; without it the app sees every tunnel visitor as the connector's own address. Any other client's X-Forwarded-For is still replaced by Caddy, and X-Forwarded-Host / -Proto are always Caddy's own. Safe with an emergencyPort, unlike clientIpHeader: HAProxy appends the connecting address and the app's nginx is the second hop. Do NOT set it for an app that trusts every hop or reads the leftmost entry: a visitor can choose that one. No effect while the tunnel is off. vibe-1099 is the motivating case."
+        },
         "logRedact": {
           "type": "object",
           "additionalProperties": false,

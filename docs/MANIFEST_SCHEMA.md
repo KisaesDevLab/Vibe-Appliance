@@ -518,6 +518,19 @@ declares it must have **no** `emergencyPort`, because HAProxy proxies
 straight to the app and would pass a client's own header through. A test
 enforces this, and such an app is reachable in domain mode only.
 
+`routing.tunnelClientAddress: true` is the other way to give an app its
+visitors' addresses, for one that reads `X-Forwarded-For` and trusts exactly
+**two** hops (Vibe 1099: Express `trust proxy` 2). Behind the tunnel, Caddy
+normally replaces `X-Forwarded-For` with the connector's address, so every
+visitor looks the same. With this set, a request from vibe_net keeps the list
+Cloudflare wrote, and Caddy adds the connector to the end. A visitor can put
+an address of their own at the front of the list, so never set it for an app
+that trusts every hop or reads the first entry. Other clients cannot choose
+the header: Caddy still replaces it, and it drops the one sent from vibe_net's
+gateway (docker's port proxy). `X-Forwarded-Host` and `-Proto` are always
+Caddy's own. It works with an `emergencyPort`. If the renderer cannot read
+vibe_net from docker, it warns and leaves the setting off.
+
 Every site's access log already keeps only the path of a URL: the query
 and fragment of the request URI, the `Referer` and the `Location` response
 header become `?[REDACTED]` / `#[REDACTED]` (OIDC codes, magic-link
