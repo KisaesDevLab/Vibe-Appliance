@@ -88,6 +88,12 @@ curl -s -u admin:probe-pass -X POST -H 'Content-Type: application/json' -d '{}' 
   -o /tmp/sentinel.enroll -w '%{http_code}' \
   "http://127.0.0.1:39117/api/v1/sentinel/enroll" > /tmp/sentinel.enroll.code 2>/dev/null || true
 
+curl -s -u admin:probe-pass -X POST -H 'Content-Type: application/json' -d '{"code":"VSP1-e30"}' \
+  "http://127.0.0.1:39117/api/v1/sentinel/enroll" > /tmp/sentinel.badcode 2>/dev/null || true
+_code="VSP1-$(printf '{"m":"https://nb.firm.test","k":"AAAA-BBBB-1","w":"100.64.0.5","p":"pw"}' | base64 -w0 | tr '+/' '-_' | tr -d '=')"
+curl -s -u admin:probe-pass -X POST -H 'Content-Type: application/json' -d "{\"code\":\"$_code\"}" \
+  "http://127.0.0.1:39117/api/v1/sentinel/enroll" > /tmp/sentinel.goodcode 2>/dev/null || true
+
 python3 - <<'PY'
 import json, sys
 apps = json.load(open('/tmp/apps.json'))['apps']
@@ -226,6 +232,13 @@ try:
           'enroll answered HTTP %s body %r' % (code, enr))
 except Exception as exc:
     check(False, '', 'sentinel enroll probe failed: %s' % exc)
+try:
+    bad = json.load(open('/tmp/sentinel.badcode')); good = json.load(open('/tmp/sentinel.goodcode'))
+    check('incomplete' in ' '.join(bad.get('errors', [])) and good.get('queued') and good.get('action_id'),
+          'sentinel enroll takes a pairing code, and names a cut-off one',
+          'pairing code answers: %r / %r' % (bad, good))
+except Exception as exc:
+    check(False, '', 'pairing code probe failed: %s' % exc)
 
 try:
     head = open('/tmp/guide.pdf', 'rb').read(5)

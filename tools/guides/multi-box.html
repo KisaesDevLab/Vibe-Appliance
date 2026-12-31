@@ -51,16 +51,14 @@ is not.</p>
 <h2>3. Connect another appliance box (from its own console)</h2>
 <p>On each additional appliance/app box, the admin console does this for you:</p>
 <ol>
-<li><strong>On the Sentinel box</strong>, generate enrollment credentials:
-<pre><code>sudo bash /opt/vibe-sentinel-installer/lite/generate-lite.sh --platform linux --role docker-host</code></pre>
-The output includes the four values the next step asks for: the NetBird
-management URL, a <strong>one-time setup key</strong> (single-use, expires in
-48&nbsp;hours — generate it when you're ready), the Wazuh manager's mesh
-hostname, and the agent-enrollment password.</li>
+<li><strong>On the Sentinel box</strong>, make a pairing code:
+<pre><code>sudo bash /opt/vibe-sentinel-installer/modules/mesh/pair-appliance.sh</code></pre>
+The first time, it asks for a NetBird token and says how to make one, and joins
+the Sentinel box itself to the mesh. The code connects <strong>one</strong>
+appliance and works for one day. Treat it like a password.</li>
 <li><strong>On the app box's console</strong>: Apps → the Security &amp;
 Compliance section → <strong>Connect this box to the firm's Sentinel…</strong>
-Paste the four values, pick the role (<code>docker-host</code> for an
-appliance), click Connect. The box joins the mesh first, health-checks it,
+Paste the code and click Connect. The box joins the mesh first, health-checks it,
 then installs and enrolls the agent — the transcript streams into the page,
 and every failure names the step and the fix. Re-running is safe; it
 converges.</li>
@@ -104,12 +102,12 @@ firm domain — one place to see the estate from any box.</li>
 <section>
 <h2>6. If something goes wrong</h2>
 <ul>
-<li><strong>Mesh joined but the agent won't confirm:</strong> almost always the
-wrong manager hostname, a wrong enrollment password, or 1514/1515 closed on
-the Sentinel host's mesh interface. The Connect transcript's last step says
+<li><strong>Mesh joined but the agent won't confirm:</strong> almost always
+1514/1515 closed on the Sentinel host's mesh interface, or values typed by hand
+with a mistake in them. The Connect transcript's last step says
 which; fix and re-run — it converges.</li>
 <li><strong>"Setup key rejected":</strong> keys are one-time and short-lived by
-design. Generate a fresh one on the Sentinel box and try again.</li>
+design. Make a new pairing code on the Sentinel box and try again.</li>
 <li><strong>A box stops reporting:</strong> check its Host services panel
 (Sentinel enrollment row), then <code>sudo netbird status</code> and
 <code>sudo systemctl status wazuh-agent</code> on that box. The Sentinel side

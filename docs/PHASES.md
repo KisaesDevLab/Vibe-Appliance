@@ -3287,3 +3287,15 @@ Append to this list as phases complete. Format:
     `modules/core/connect-vibe-auth.sh`). Other apps still need Vibe Auth on
     their own server.
   - **Not verified.** On a real server, or against a real Vibe Auth.
+- **2026-12-30 — Connect another box to Sentinel with one pairing code (feat).**
+  - "Connect this box to the firm's Sentinel" asked for four values from two
+    places. It now takes one code, printed on the Sentinel server by
+    `modules/mesh/pair-appliance.sh` (`vibe-sentinel-installer`). Typing the
+    values by hand still works.
+  - A code connects one appliance, works for one day and holds a password. The
+    console does not log it and clears it from the page once it is accepted.
+  - **Needs the other repo.** `pair-appliance.sh` must be on the Sentinel server.
+  - **Verified.** Console suite: 912 pass, 1 skipped. `api-shape.sh`: no FAIL.
+    The mesh join is tested in `vibe-sentinel-installer` against real NetBird.
+  - **Not verified.** The form in a browser, two real servers, or a Wazuh
+    agent reporting across the mesh.

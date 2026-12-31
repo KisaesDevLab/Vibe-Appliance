@@ -1783,6 +1783,7 @@ app.put('/api/v1/admin/custom-cards', requireAdmin, testRateLimit, (req, res) =>
 // lib/custom-tools.js. Nothing in this feature executes on the server.
 
 const customTools = require('./lib/custom-tools');
+const { decodePairingCode } = require('./lib/sentinel-code');
 
 // react/react-dom/@babel/standalone/etc. are in package.json solely so
 // their dist bundles can be served below — server.js never require()s
@@ -2612,12 +2613,17 @@ app.post('/api/v1/sentinel/install', requireAdmin, testRateLimit, (req, res) => 
 // Connect THIS box to a firm's Sentinel running on ANOTHER host: join
 // the NetBird mesh (identity + encryption; Sentinel's services bind the
 // mesh interface only, deliberately not the LAN), then enroll a Wazuh
-// agent over it. Values come from the Sentinel box (printed by its
-// lite/generate-lite.sh, or its NetBird/Wazuh dashboards). Executed by
+// agent over it. Values come from the Sentinel box: as one pairing code
+// (its modules/mesh/pair-appliance.sh), or typed by hand. Executed by
 // lib/sentinel-enroll.sh via the host runner; secrets travel in the
 // payload file, never in logs.
 app.post('/api/v1/sentinel/enroll', requireAdmin, testRateLimit, (req, res) => {
-  const b = req.body || {};
+  let b = req.body || {};
+  if (b.code) {
+    const decoded = decodePairingCode(b.code);
+    if (decoded.error) return res.status(400).json({ error: 'validation', errors: [decoded.error] });
+    b = { ...decoded.values, role: b.role };
+  }
   const errors = [];
   const management_url = typeof b.management_url === 'string' ? b.management_url.trim().replace(/\/$/, '') : '';
   if (!/^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(management_url)) {

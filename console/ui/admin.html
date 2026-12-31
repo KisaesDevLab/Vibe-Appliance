@@ -248,18 +248,21 @@
     <dialog id="sentinel-connect" style="max-width:40rem;width:92%;border:1px solid #0f172a33;border-radius:10px;padding:1.2rem 1.4rem;">
       <form method="dialog" id="sc-form">
         <h3 style="margin-top:0">Connect this box to the firm's Sentinel</h3>
-        <p class="muted small">All four values come from the <strong>Sentinel box</strong>: run
-          <span class="mono">sudo bash /opt/vibe-sentinel-installer/lite/generate-lite.sh --platform linux --role docker-host</span>
-          there and copy them from its output (they're also visible in Sentinel's NetBird and Wazuh dashboards).
-          The setup key is <strong>one-time and expires</strong> — generate it when you're ready to use it.
-          Even on the same office network this goes over the mesh: Sentinel's services deliberately
-          listen only there (it is the identity and encryption layer, and same-LAN peers connect
-          directly, so it costs nothing).</p>
+        <p class="muted small">On the <strong>Sentinel server</strong>, run
+          <span class="mono">sudo bash /opt/vibe-sentinel-installer/modules/mesh/pair-appliance.sh</span>
+          and paste the code it prints. A code connects one appliance and works for one day.
+          The two servers talk over the firm's private network (NetBird), also when they
+          stand in the same office.</p>
         <div id="sc-errors" class="error-banner" hidden></div>
-        <label>NetBird management URL <input id="sc-management_url" required placeholder="https://nb.firm.com"></label>
-        <label>One-time setup key <input id="sc-setup_key" required></label>
-        <label>Wazuh manager (mesh hostname or mesh IP of the Sentinel box) <input id="sc-wazuh_manager" required></label>
-        <label>Agent enrollment password <input id="sc-wazuh_password" type="password"></label>
+        <label>Pairing code
+          <textarea id="sc-code" rows="4" spellcheck="false" autocomplete="off" placeholder="VSP1-…" style="width:100%;box-sizing:border-box;font-family:monospace"></textarea></label>
+        <details id="sc-by-hand">
+          <summary>Enter the values by hand instead</summary>
+          <label>NetBird management URL <input id="sc-management_url" placeholder="https://nb.firm.com"></label>
+          <label>One-time setup key <input id="sc-setup_key"></label>
+          <label>Sentinel's address on the private network <input id="sc-wazuh_manager" placeholder="100.x.x.x"></label>
+          <label>Agent enrollment password <input id="sc-wazuh_password" type="password"></label>
+        </details>
         <label>This box's role
           <select id="sc-role">
             <option value="docker-host" selected>docker-host (an appliance/app server)</option>
@@ -2013,6 +2016,7 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
     document.getElementById('sentinel-connect-btn').addEventListener('click', () => {
       document.getElementById('sc-errors').hidden = true;
       document.getElementById('sentinel-connect').showModal();
+      document.getElementById('sc-code').focus();
     });
 
     document.getElementById('sc-form').addEventListener('submit', async (ev) => {
@@ -2024,12 +2028,14 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         r = await fetch('/api/v1/sentinel/enroll', {
           method: 'POST', credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            management_url: val('management_url'), setup_key: val('setup_key'),
-            wazuh_manager: val('wazuh_manager'),
-            wazuh_password: document.getElementById('sc-wazuh_password').value,
-            role: val('role'),
-          }),
+          body: JSON.stringify(val('code') || !document.getElementById('sc-by-hand').open
+            ? { code: val('code') || ' ', role: val('role') }
+            : {
+              management_url: val('management_url'), setup_key: val('setup_key'),
+              wazuh_manager: val('wazuh_manager'),
+              wazuh_password: document.getElementById('sc-wazuh_password').value,
+              role: val('role'),
+            }),
         });
         data = await r.json();
       } catch (err) { data = { error: 'request failed: ' + err.message }; }
@@ -2040,6 +2046,8 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         return;
       }
       document.getElementById('sentinel-connect').close();
+      // The code works once and holds a password: do not leave it in the page.
+      document.getElementById('sc-code').value = '';
       const out = document.getElementById('sentinel-connect-out');
       const show = (t) => { out.hidden = false; out.textContent = t; };
       show('enrollment queued — waiting for the host runner…');
