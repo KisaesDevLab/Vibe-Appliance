@@ -1205,11 +1205,12 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         // firm hosts is a second box, and saying so before the click beats a
         // failed install.
         let resourceHint = '';
-        if (foreign && a.resources && _hostCapacity) {
+        // Not for one that runs: it has already taken its share of the memory.
+        if (foreign && !a.enabled && a.resources && _hostCapacity) {
           const needC = a.resources.cores || 0, needM = a.resources.ramMb || 0;
           const haveC = _hostCapacity.cores || 0, haveM = _hostCapacity.memAvailableMb || 0;
           if (haveC < needC || haveM < needM) {
-            enableDisabled = !a.enabled;
+            enableDisabled = true;
             enableTitle = 'This host is too small for this module';
             resourceHint =
               '<div class="error-banner">This host has ' + haveC + ' cores and ' +
@@ -1348,6 +1349,8 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
               : ''}
             ${foreign && !_sentinelInstalled
               ? '<span class="muted" style="align-self:center">Not installed — use Set up Sentinel above.</span>'
+              : foreign && a.enabled && (a.neededBy || []).length
+              ? '<span class="muted" style="align-self:center" title="' + escapeHtml(a.neededBy.join(', ')) + '">Always on: the other modules need it.</span>'
               : a.enabled
               ? '<button class="btn btn--ghost" data-action="disable" data-slug="' + escapeHtml(a.slug) + '"' +
                   (a.disableRequires === 'compensating-control'
@@ -1358,6 +1361,9 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
               ? '<button class="btn btn--ghost" data-action="rollback" data-slug="' + escapeHtml(a.slug) + '">Roll back</button>'
               : ''}
 
+            ${foreign && _sentinelInstalled && a.enabled && a.status === 'failed'
+              ? '<button class="btn" data-action="enable" data-slug="' + escapeHtml(a.slug) + '">Try again</button>'
+              : ''}
             ${foreign && a.enabled
               ? '<span class="muted" style="align-self:center">Updates run through the Sentinel installer\'s own harness-gated upgrade.</span>'
               : ''}`}

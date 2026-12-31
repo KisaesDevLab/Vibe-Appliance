@@ -2058,6 +2058,11 @@ app.get('/api/v1/apps', requireAdmin, async (_req, res) => {
         ingress: m.ingress || null,
         // Non-null when turning it off needs a recorded compensating control.
         disableRequires: m.disableRequires || null,
+        // Names of the units that are on and cannot run without this one. Its
+        // own installer refuses to turn it off while they are.
+        neededBy: Object.values(MANIFESTS)
+          .filter((o) => (o.requiredApps || []).includes(m.slug) && (stateApps[o.slug] || {}).enabled === true)
+          .map((o) => o.displayName),
         // The SAME product shipped by another installer (vibe-printer /
         // sentinel-print run one image). The card renders "enable one,
         // not both" and the UI confirms before enabling the second copy.

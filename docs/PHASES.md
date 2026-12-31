@@ -3299,3 +3299,22 @@ Append to this list as phases complete. Format:
     The mesh join is tested in `vibe-sentinel-installer` against real NetBird.
   - **Not verified.** The form in a browser, two real servers, or a Wazuh
     agent reporting across the mesh.
+- **2026-12-31 — Sentinel cards show what is really switched on (fix).**
+  - The console knew only what was done through the console. A setup finished
+    in a terminal, or a module switched with `modules/module.sh`, left the
+    cards on "Not installed" with no Enable or Disable.
+  - Each refresh of the host facts (bootstrap, `doctor.sh`, a Sentinel action)
+    now takes on and off from the installer's own record, `modules.selected`
+    in `/etc/vibe-sentinel/config.json`. A module new to this catalog is shown
+    as running only if its own health check passes; otherwise as failed, with
+    a Try again button.
+  - Sentinel Core has no Disable while another module needs it. The installer
+    refused that before, after the click.
+  - A module that runs no longer says the server is too small for it, and the
+    "Set up Sentinel" row is gone once Sentinel is installed.
+  - **Needs the other repo.** `vibe-sentinel-installer` asks for the refresh
+    after a setup or a switch in a terminal. Without that, the cards
+    catch up at the next bootstrap or `doctor.sh`.
+  - **Verified.** Console suite: 914 pass, 1 skipped. `api-shape.sh`: no FAIL.
+    The console page in a browser, with a stand-in Sentinel, before and after.
+  - **Not verified.** On a real server with Sentinel running.
