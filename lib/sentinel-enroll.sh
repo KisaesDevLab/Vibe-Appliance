@@ -17,8 +17,9 @@
 # file the console's "Connect this box to Sentinel" form wrote; also
 # runnable by hand:  sudo bash lib/sentinel-enroll.sh --config <json>
 #
-# Config JSON (all values come from the Sentinel box — printed by
-# lite/generate-lite.sh, or read from its NetBird/Wazuh dashboards):
+# Config JSON (all values come from the Sentinel box — the console
+# reads them from the pairing code its modules/mesh/pair-appliance.sh prints,
+# or takes them typed by hand):
 #   management_url   https://... (the firm's self-hosted NetBird management)
 #   setup_key        one-time NetBird setup key (single-use, short-lived)
 #   wazuh_manager    the Sentinel host's MESH hostname or mesh IP
@@ -127,7 +128,7 @@ else
     "Could not join the mesh." \
     "cause:    the one-time setup key may be spent or expired — they are single-use by design
 diagnose: netbird status; journalctl -u netbird --no-pager -n 30
-fix:      generate a fresh key on the Sentinel box (lite/generate-lite.sh) and retry."
+fix:      make a new pairing code on the Sentinel server (sudo bash /opt/vibe-sentinel-installer/modules/mesh/pair-appliance.sh) and retry."
 fi
 
 log_step "waiting for the mesh to come up (60s)"

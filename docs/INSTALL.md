@@ -1020,9 +1020,12 @@ tunnel.
 others connect to it?**
 Each additional appliance box connects from its own admin console: Apps →
 Security & Compliance → **Connect this box to the firm's Sentinel…** (paste
-the four values printed by `lite/generate-lite.sh` on the Sentinel box; the
-box joins the mesh first, then enrolls its monitoring agent, with the
-transcript streaming into the page). Workstations use the per-platform
+the pairing code printed by `sudo bash
+/opt/vibe-sentinel-installer/modules/mesh/pair-appliance.sh` on the Sentinel
+box; it connects one appliance and works for one day. The box joins the mesh
+first, then enrolls its monitoring agent, with the transcript streaming into
+the page). The first run on the Sentinel box asks for a NetBird token, once,
+and says how to make it. Workstations use the per-platform
 Sentinel Lite bundles from the same generator. The **multi-box guide (PDF)**
 — linked beside that button and served at `/guides/multi-box.pdf` — covers
 the whole topology, including why the mesh is used even when every box sits
