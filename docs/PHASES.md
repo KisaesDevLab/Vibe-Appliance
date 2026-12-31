@@ -3310,6 +3310,8 @@ Append to this list as phases complete. Format:
     a Try again button.
   - Sentinel Core has no Disable while another module needs it. The installer
     refused that before, after the click.
+  - A module that runs no longer says the server is too small for it, and the
+    "Set up Sentinel" row is gone once Sentinel is installed.
   - **Needs the other repo.** `vibe-sentinel-installer` asks for the refresh
     after a setup or a switch in a terminal. Without that, the cards
     catch up at the next bootstrap or `doctor.sh`.

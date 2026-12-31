@@ -1205,11 +1205,12 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
         // firm hosts is a second box, and saying so before the click beats a
         // failed install.
         let resourceHint = '';
-        if (foreign && a.resources && _hostCapacity) {
+        // Not for one that runs: it has already taken its share of the memory.
+        if (foreign && !a.enabled && a.resources && _hostCapacity) {
           const needC = a.resources.cores || 0, needM = a.resources.ramMb || 0;
           const haveC = _hostCapacity.cores || 0, haveM = _hostCapacity.memAvailableMb || 0;
           if (haveC < needC || haveM < needM) {
-            enableDisabled = !a.enabled;
+            enableDisabled = true;
             enableTitle = 'This host is too small for this module';
             resourceHint =
               '<div class="error-banner">This host has ' + haveC + ' cores and ' +
