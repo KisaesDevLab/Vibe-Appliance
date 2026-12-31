@@ -53,13 +53,17 @@ test('an install that stops before that is not', { skip }, () => {
 
 // The console refuses Set up while the host fact says "installed". A setup that
 // failed after writing its compose file must not count as that.
-function hostFact({ fact, compose, mark, config, apps = {}, whole = false }) {
+function hostFact({ fact, compose, mark, config, health = {}, apps = {}, whole = false }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'si-fact-'));
   const etc = path.join(root, 'etc');
   fs.mkdirSync(etc);
   if (compose) fs.writeFileSync(path.join(etc, 'compose.yml'), 'services: {}\n');
   if (mark) fs.writeFileSync(path.join(etc, '.install-complete'), '');
   if (config !== undefined) fs.writeFileSync(path.join(etc, 'config.json'), config);
+  for (const [mod, body] of Object.entries(health)) {
+    fs.mkdirSync(path.join(etc, 'modules', mod), { recursive: true });
+    fs.writeFileSync(path.join(etc, 'modules', mod, 'healthcheck.sh'), body);
+  }
   const state = path.join(root, 'state.json');
   fs.writeFileSync(state, JSON.stringify({ schemaVersion: 1, config: {}, phases: {}, apps, host_services: fact ? { sentinel: { status: fact } } : {} }));
   const r = spawnSync('bash', ['-c', '. "$R/lib/log.sh"; . "$R/lib/state.sh"; . "$R/lib/preflight.sh"; preflight_sentinel_host_prereqs'], { encoding: 'utf8',
@@ -105,4 +109,46 @@ test('after Sentinel is removed its modules read as off, and no other app change
   assert.equal(gone.apps['sentinel-core'].enabled, false);
   assert.deepEqual(gone.apps['vibe-tb'], apps['vibe-tb']);
   assert.equal(hostFact({ compose: true, apps, whole: true }).apps['sentinel-core'].enabled, true);
+});
+
+// The state that left every card without its buttons: a console setup failed,
+// a terminal finished it, and nothing told this appliance.
+test('a setup finished in a terminal gives its modules their on and off state', { skip }, () => {
+  const S = require('../../console/lib/sentinel-setup.js');
+  const config = JSON.stringify({ firm: { domain: 'firm.example' }, modules: { selected: ['core', 'keys', 'edge', 'ai', 'pulse', 'mesh', 'gone'] } });
+  const apps = {
+    'sentinel-core': { status: 'blocked', error: 'too small' },
+    'sentinel-edge': { enabled: true, status: 'running', at: 'x' },
+    'sentinel-pulse': { status: 'enabling' },
+    'sentinel-scan': { enabled: true, status: 'running' },
+    'vibe-tb': { enabled: false, status: 'stopped' },
+  };
+  const health = { core: 'exit 0', keys: 'exit 1', edge: 'exit 1', pulse: 'exit 0', mesh: 'exit 0' };
+  const st = hostFact({ fact: 'incomplete', compose: true, mark: true, config, health, apps, whole: true });
+  const on = (slug) => [st.apps[slug].enabled, st.apps[slug].status];
+  assert.equal(S.sentinelInstalled({}, {}, st.host_services), true);
+  assert.deepEqual(on('sentinel-core'), [true, 'running']);
+  assert.equal(st.apps['sentinel-core'].error, '');
+  assert.deepEqual(on('sentinel-mesh'), [true, 'running']);
+  assert.deepEqual(on('sentinel-ai'), [true, 'running'], 'it declares no health check');
+  assert.deepEqual(on('sentinel-keys'), [true, 'failed'], 'on, but never called running without its health check');
+  assert.match(st.apps['sentinel-keys'].error, /module\.sh health keys/);
+  assert.deepEqual(st.apps['sentinel-edge'], apps['sentinel-edge'], 'already known as running: left alone');
+  assert.deepEqual(st.apps['sentinel-pulse'], apps['sentinel-pulse'], 'being switched right now: left alone');
+  assert.deepEqual(on('sentinel-scan'), [false, 'stopped'], 'switched off in a terminal');
+  assert.deepEqual(st.apps['vibe-tb'], apps['vibe-tb']);
+  assert.equal(st.apps['sentinel-gone'], undefined);
+
+  // Again: nothing changes. Once its health check passes, the failed one is well.
+  const again = hostFact({ compose: true, mark: true, config, health, apps: st.apps, whole: true });
+  assert.deepEqual(again.apps, st.apps);
+  const well = hostFact({ compose: true, mark: true, config, health: { ...health, keys: 'exit 0' }, apps: st.apps, whole: true });
+  assert.equal(well.apps['sentinel-keys'].status, 'running');
+});
+
+test('an unfinished setup, or a config that cannot be read, switches nothing', { skip }, () => {
+  const apps = { 'sentinel-core': { enabled: true, status: 'running' } };
+  const config = JSON.stringify({ modules: { selected: ['keys'] } });
+  assert.deepEqual(hostFact({ fact: 'incomplete', compose: true, config, apps, whole: true }).apps, apps);
+  assert.deepEqual(hostFact({ compose: true, mark: true, config: 'not json', apps, whole: true }).apps, apps);
 });

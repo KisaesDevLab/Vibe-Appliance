@@ -1348,6 +1348,8 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
               : ''}
             ${foreign && !_sentinelInstalled
               ? '<span class="muted" style="align-self:center">Not installed — use Set up Sentinel above.</span>'
+              : foreign && a.enabled && (a.neededBy || []).length
+              ? '<span class="muted" style="align-self:center" title="' + escapeHtml(a.neededBy.join(', ')) + '">Always on: the other modules need it.</span>'
               : a.enabled
               ? '<button class="btn btn--ghost" data-action="disable" data-slug="' + escapeHtml(a.slug) + '"' +
                   (a.disableRequires === 'compensating-control'
@@ -1358,6 +1360,9 @@ CLOUDFLARE_TUNNEL_PUBLISH=vibe-tb,vibe-mybooks</pre>
               ? '<button class="btn btn--ghost" data-action="rollback" data-slug="' + escapeHtml(a.slug) + '">Roll back</button>'
               : ''}
 
+            ${foreign && _sentinelInstalled && a.enabled && a.status === 'failed'
+              ? '<button class="btn" data-action="enable" data-slug="' + escapeHtml(a.slug) + '">Try again</button>'
+              : ''}
             ${foreign && a.enabled
               ? '<span class="muted" style="align-self:center">Updates run through the Sentinel installer\'s own harness-gated upgrade.</span>'
               : ''}`}

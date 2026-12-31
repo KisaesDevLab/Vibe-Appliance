@@ -540,25 +540,93 @@ preflight_https_soft() {
   return 0
 }
 
-# Sentinel was removed with its own uninstaller, which does not know this
-# state file: its modules are off. While one still reads as on, the console
-# takes Sentinel for installed and refuses to set it up again.
-_pf_sentinel_modules_off() { # <manifest dir>
-  python3 - "$VIBE_STATE_FILE" "$1" <<'PYEOF'
-import fcntl, json, os, sys
-path, mdir = sys.argv[1:3]
+# The catalog's on/off state for every Sentinel module, taken from the installer's
+# own record: `modules.selected` in its config.json. A setup finished in a
+# terminal, or a module switched with modules/module.sh, never passes through
+# this appliance, and the console then offered no working Enable or Disable.
+# With no config file given, Sentinel is gone and every module is off.
+#
+# A module this catalog did not already know as running is asked for its health
+# first: selected is not the same as running. One that is being switched right
+# now is left to the action that is doing it. Converges; a second run changes
+# nothing. An unreadable config changes nothing.
+_pf_sentinel_modules_sync() { # <manifest dir> [config.json]
+  python3 - "$VIBE_STATE_FILE" "$1" "${2:-}" "${SENTINEL_INSTALLER_DIR:-/opt/vibe-sentinel-installer}" <<'PYEOF'
+import fcntl, json, os, subprocess, sys, time
+path, mdir, config, installer = sys.argv[1:5]
+
+selected = set()
+if config:
+    try:
+        selected = set(json.load(open(config))["modules"]["selected"])
+    except (OSError, ValueError, KeyError, TypeError):
+        sys.exit(0)
+
+mods = {}
+for f in sorted(os.listdir(mdir)):
+    if not f.endswith(".json"):
+        continue
+    try:
+        m = json.load(open(os.path.join(mdir, f), encoding="utf-8"))
+    except (OSError, ValueError):
+        continue
+    if isinstance(m, dict) and m.get("runtime") == "sentinel":
+        mods[f[:-5]] = m
+
+BUSY = ("enabling", "stopping")
+mid = lambda slug: slug[len("sentinel-"):] if slug.startswith("sentinel-") else slug
+known = lambda a: a.get("enabled") is True and a.get("status") == "running"
+
+def script(slug):
+    h = mods[slug].get("health")
+    name = h.get("script") if isinstance(h, dict) else None
+    for base in (os.path.join(os.path.dirname(config), "modules"), os.path.join(installer, "modules")):
+        p = os.path.join(base, mid(slug), name or "")
+        if name and os.path.isfile(p):
+            return p
+    return None
+
+# Health first, all at once and outside the lock: other writers must not wait.
+with open(path) as f:
+    apps = json.load(f).get("apps") or {}
+checks, healthy = {}, {}
+for slug in mods:
+    a = apps.get(slug) or {}
+    if mid(slug) in selected and not known(a) and a.get("status") not in BUSY:
+        p = script(slug)
+        healthy[slug] = p is None
+        if p:
+            checks[slug] = subprocess.Popen(["bash", p], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+deadline = time.monotonic() + 60
+for slug, c in checks.items():
+    try:
+        healthy[slug] = c.wait(max(0.1, deadline - time.monotonic())) == 0
+    except subprocess.TimeoutExpired:
+        c.kill()
+
 with open(path + ".lock", "w") as lk:
     fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
     with open(path) as f:
         s = json.load(f)
-    changed = False
-    for slug, a in (s.get("apps") or {}).items():
-        try:
-            m = json.load(open(os.path.join(mdir, slug + ".json")))
-        except (OSError, ValueError):
+    apps, changed = s.setdefault("apps", {}), False
+    for slug in mods:
+        a = apps.get(slug) or {}
+        if config and a.get("status") in BUSY:
             continue
-        if m.get("runtime") == "sentinel" and a.get("enabled") is True:
-            a.update(enabled=False, status="not-installed", error="")
+        if mid(slug) in selected:
+            if known(a) or slug not in healthy:
+                continue
+            new = dict(enabled=True, status="running", error="") if healthy[slug] else dict(
+                enabled=True, status="failed",
+                error="This module is switched on, but its health check does not pass. See why: sudo bash "
+                      + installer + "/modules/module.sh health " + mid(slug) + " - then press Try again.")
+        elif a.get("enabled") is True:
+            new = dict(enabled=False, status="stopped" if config else "not-installed", error="")
+        else:
+            continue
+        if any(a.get(k) != v for k, v in new.items()):
+            apps[slug] = dict(a, **new)
             changed = True
     if changed:
         with open(path + ".tmp", "w") as f:
@@ -611,12 +679,13 @@ preflight_sentinel_host_prereqs() {
     state_set_host_service sentinel incomplete "$sdom"
   elif [[ -s "$setc/compose.yml" ]]; then
     state_set_host_service sentinel installed "$sdom"
+    _pf_sentinel_modules_sync "$mdir" "$setc/config.json" || true
     # Sentinel's single sign-on status, for the console's panel (it cannot
     # read /etc/vibe-sentinel): one fact per Sentinel unit that declares sso.
     bash "${APPLIANCE_DIR:-/opt/vibe/appliance}/lib/identity.sh" report-sentinel >/dev/null 2>&1 </dev/null || true
   else
     state_set_host_service sentinel absent
-    _pf_sentinel_modules_off "$mdir" || true
+    _pf_sentinel_modules_sync "$mdir" || true
   fi
   local reqs
   reqs="$(python3 - "$mdir" <<'PYEOF' 2>/dev/null
