@@ -3318,3 +3318,17 @@ Append to this list as phases complete. Format:
   - **Verified.** Console suite: 914 pass, 1 skipped. `api-shape.sh`: no FAIL.
     The console page in a browser, with a stand-in Sentinel, before and after.
   - **Not verified.** On a real server with Sentinel running.
+- **2026-12-31 — Vibe 1099 sees its visitors' real addresses behind the tunnel (fix).**
+  - Every visitor through the Cloudflare Tunnel reached Vibe 1099 as the
+    connector's own address (172.18.0.30 on a live box). Its per-address limits
+    were shared by all of them, and the address saved with a client's e-file
+    authorization was the connector's.
+  - New manifest key `routing.tunnelClientAddress` (`docs/MANIFEST_SCHEMA.md`),
+    set for vibe-1099 only. Every other app's routing is unchanged.
+  - Emergency ports, every app: HAProxy kept an `X-Forwarded-For` the client
+    sent in front of its own. An office PC could choose the address Vibe 1099
+    saw, which its staff allowlist and limits use. HAProxy now drops it.
+  - **Check on upgrade.** A Staff API IP allowlist that lists the docker network
+    to let tunnel staff in must list the office's public address instead.
+  - **Other repo.** `vibe-sentinel-installer` vendors the manifest schema, which
+    gained this optional key.

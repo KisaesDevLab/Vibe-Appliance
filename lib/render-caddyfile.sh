@@ -192,6 +192,9 @@ def list_enabled_apps(state, manifests_dir):
 # arrives from. Consulted by client_ip_lines.
 TUNNEL_ACTIVE = False
 TUNNEL_PEER_RANGES = []
+# (subnets, gateways) of vibe_net for routing.tunnelClientAddress, or None when
+# the tunnel is off or docker cannot be read. Consulted by app_proxy_lines.
+TUNNEL_NET = None
 
 # Docker's default address pool for bridge networks. Used only when vibe_net's
 # own subnet cannot be read (no docker CLI where the renderer runs).
@@ -248,6 +251,83 @@ def client_ip_lines(manifest, indent):
     else:
         out.append(f"{indent}request_header {header} {{remote_host}}")
     return out
+
+
+def vibe_net_addresses():
+    """vibe_net's (subnets, gateways), or None when docker cannot be read.
+
+    VIBE_NET_SUBNETS + VIBE_NET_GATEWAYS (space-separated) override, for tests.
+    No fallback pool here, unlike vibe_net_ranges: what this feeds decides
+    whose forwarded address an app believes, so an unknown network means the
+    app keeps seeing the connector's address, never one a client could forge."""
+    subnets = os.environ.get("VIBE_NET_SUBNETS", "").split()
+    gateways = os.environ.get("VIBE_NET_GATEWAYS", "").split()
+    if not subnets:
+        try:
+            import subprocess
+            r = subprocess.run(
+                ["docker", "network", "inspect", "vibe_net", "-f",
+                 "{{range .IPAM.Config}}{{.Subnet}}|{{.Gateway}} {{end}}"],
+                capture_output=True, text=True, timeout=10)
+            pairs = [p.split("|") for p in r.stdout.split()] if r.returncode == 0 else []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pairs = []
+        subnets = [p[0] for p in pairs]
+        gateways = [p[1].split("/")[0] for p in pairs if len(p) > 1]
+    subnets = [s for s in subnets if re.match(r"^[0-9a-fA-F:.]+/[0-9]+$", s)]
+    gateways = [g for g in gateways if re.match(r"^[0-9a-fA-F:.]+$", g)]
+    # Every subnet needs its gateway: forwarded_header_lines must exclude it.
+    if subnets and len(gateways) == len(subnets):
+        return subnets, gateways
+    print("# WARNING: could not read vibe_net's subnet and gateway; apps with "
+          "routing.tunnelClientAddress see the tunnel's address instead of "
+          "their visitors'", file=sys.stderr)
+    return None
+
+
+def keeps_tunnel_address(manifest):
+    return bool(TUNNEL_NET) and (manifest.get("routing") or {}).get("tunnelClientAddress") is True
+
+
+def forwarded_header_lines(manifest, indent):
+    """`routing.tunnelClientAddress`, vhost part: clean the forwarded headers
+    before app_proxy_lines lets the tunnel connector's X-Forwarded-For through.
+
+    Trusting the connector makes Caddy keep ALL its X-Forwarded-* headers, and
+    Cloudflare passes on an X-Forwarded-Host a visitor made up, so host and
+    scheme are removed here and Caddy writes its own. The network's gateway is
+    where docker's own port proxy (IPv6 clients, the host itself) connects
+    from: those are direct clients, so their X-Forwarded-For is dropped."""
+    if not keeps_tunnel_address(manifest):
+        return []
+    return [
+        f"{indent}# The visitor's address behind the tunnel (routing.tunnelClientAddress).",
+        f"{indent}request_header -X-Forwarded-Host",
+        f"{indent}request_header -X-Forwarded-Proto",
+        f"{indent}@docker_gateway remote_ip {' '.join(TUNNEL_NET[1])}",
+        f"{indent}request_header @docker_gateway -X-Forwarded-For",
+    ]
+
+
+def app_proxy_lines(manifest, upstream, indent, streaming=False):
+    """reverse_proxy to one of the app's own upstreams, on its root-served vhost.
+
+    `routing.tunnelClientAddress`: requests from vibe_net (the tunnel connector)
+    keep the X-Forwarded-For Cloudflare wrote, and Caddy adds the connector's
+    address after it. Without it Caddy discards the list and the app sees every
+    tunnel visitor as the connector. For any other peer Caddy still replaces
+    the header with the connecting address."""
+    opts = []
+    if keeps_tunnel_address(manifest):
+        opts.append(f"{indent}    trusted_proxies {' '.join(TUNNEL_NET[0])}")
+    if streaming:
+        opts += [f"{indent}    flush_interval -1",
+                 f"{indent}    transport http {{",
+                 f"{indent}        read_timeout 3600s",
+                 f"{indent}    }}"]
+    if not opts:
+        return [f"{indent}reverse_proxy {upstream}"]
+    return [f"{indent}reverse_proxy {upstream} {{", *opts, f"{indent}}}"]
 
 
 # Access-log redaction, on every site block (access_log_lines). Query strings
@@ -381,6 +461,10 @@ def render_vhost(slug, manifest, host, tls_internal=False):
     if client_ip:
         lines.extend(client_ip)
         lines.append("")
+    forwarded = forwarded_header_lines(manifest, "    ")
+    if forwarded:
+        lines.extend(forwarded)
+        lines.append("")
     lines.append("    handle /caddy-health {")
     lines.append("        respond \"ok\" 200")
     lines.append("    }")
@@ -418,15 +502,7 @@ def render_vhost(slug, manifest, host, tls_internal=False):
     # Per-matcher handles.
     for m in matchers:
         lines.append(f"    handle @{m['name']} {{")
-        if m.get("streaming"):
-            lines.append(f"        reverse_proxy {m['upstream']} {{")
-            lines.append("            flush_interval -1")
-            lines.append("            transport http {")
-            lines.append("                read_timeout 3600s")
-            lines.append("            }")
-            lines.append("        }")
-        else:
-            lines.append(f"        reverse_proxy {m['upstream']}")
+        lines.extend(app_proxy_lines(manifest, m["upstream"], "        ", bool(m.get("streaming"))))
         lines.append("    }")
     if matchers:
         lines.append("")
@@ -449,7 +525,7 @@ def render_vhost(slug, manifest, host, tls_internal=False):
 
     # Default handler — root path goes to the SPA upstream.
     lines.append("    handle {")
-    lines.append(f"        reverse_proxy {default_upstream}")
+    lines.extend(app_proxy_lines(manifest, default_upstream, "        "))
     lines.append("    }")
     lines.append("}")
     return "\n".join(lines) + "\n"
@@ -1333,11 +1409,14 @@ def main():
     appliance_env = _read_appliance_env("/opt/vibe/env/appliance.env")
     tunnel_active = (appliance_env.get("CLOUDFLARE_TUNNEL_ENABLED", "")
                      .strip().lower() == "true")
-    global TUNNEL_ACTIVE, TUNNEL_PEER_RANGES
+    global TUNNEL_ACTIVE, TUNNEL_PEER_RANGES, TUNNEL_NET
     TUNNEL_ACTIVE = tunnel_active
     if tunnel_active and any((m.get("routing") or {}).get("clientIpHeader")
                              for _s, m in list_enabled_apps(state, manifests_dir)):
         TUNNEL_PEER_RANGES = vibe_net_ranges()
+    if tunnel_active and any((m.get("routing") or {}).get("tunnelClientAddress") is True
+                             for _s, m in list_enabled_apps(state, manifests_dir)):
+        TUNNEL_NET = vibe_net_addresses()
 
     # Every hostname this render emits comes from lib/vibe_hosts.py — the
     # main host (state.config.tunnel_subdomain, default 'vibe'), each
